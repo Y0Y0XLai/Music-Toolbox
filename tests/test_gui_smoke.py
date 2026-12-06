@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import os
-from io import BytesIO
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PIL import Image
 from PySide6.QtWidgets import QApplication
 
 from music_toolbox.app import APP_QSS
+from music_toolbox.image_ops import make_solid_image_bytes
 from music_toolbox.lyrics_service import format_lddc_lyrics_orig_only
 from music_toolbox.models import AppSettings, AudioQualityInfo, CoverArt, GDTrack, LyricResult, LyricsStyle, TrackBundle
 from music_toolbox.ui.main_window import MainWindow
@@ -28,10 +27,8 @@ def _get_app() -> QApplication:
 
 
 def _dummy_cover() -> CoverArt:
-    img = Image.new("RGB", (500, 500), color=(32, 96, 192))
-    buf = BytesIO()
-    img.save(buf, format="JPEG")
-    return CoverArt(data=buf.getvalue(), mime="image/jpeg", width=500, height=500)
+    data = make_solid_image_bytes(500, 500, (32, 96, 192), fmt="JPEG")
+    return CoverArt(data=data, mime="image/jpeg", width=500, height=500)
 
 
 def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
@@ -218,11 +215,9 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     # Theme switching + adaptive cover accent extraction
     from music_toolbox.ui.theme import extract_cover_accent
 
-    blue_buf = BytesIO()
-    Image.new("RGB", (64, 64), color=(30, 100, 220)).save(blue_buf, format="JPEG")
-    red_buf = BytesIO()
-    Image.new("RGB", (64, 64), color=(215, 45, 50)).save(red_buf, format="JPEG")
-    assert extract_cover_accent(blue_buf.getvalue(), is_dark=False) != extract_cover_accent(red_buf.getvalue(), is_dark=True)
+    blue_bytes = make_solid_image_bytes(64, 64, (30, 100, 220), fmt="JPEG")
+    red_bytes = make_solid_image_bytes(64, 64, (215, 45, 50), fmt="JPEG")
+    assert extract_cover_accent(blue_bytes, is_dark=False) != extract_cover_accent(red_bytes, is_dark=True)
 
     win._cycle_theme_mode()  # system -> light
     assert win.settings.theme_mode == "light"

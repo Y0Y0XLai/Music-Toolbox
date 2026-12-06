@@ -19,6 +19,7 @@ from ..lyrics_service import (
 from ..models import CoverArt, GDTrack, LyricResult, LyricsStyle, TrackBundle, gd_quality_label
 from ..tagger import load_cover_from_file, sanitize_filename
 from .dialogs import CoverLightboxDialog
+from .dpi_utils import render_hidpi_cover_pixmap
 from .icons import make_icon
 from .theme import lyric_highlight_colors
 
@@ -300,6 +301,13 @@ class _InspectorMixin:
             if self._lyric_ts_cache is None:
                 self._lyric_ts_cache = parse_lyric_timestamps(self.lyrics_edit.toPlainText())
             self._highlight_lyric_line(find_active_lyric_line_from_index(self._lyric_ts_cache, pos_sec))
+            lview = getattr(self, "lyrics_view", None)
+            if lview is not None:
+                lview.set_playback_position(pos_sec)
+
+    def _on_lyrics_preview_seek(self, pos_sec: float) -> None:
+        if self._preview_source and self.audio_player.state in ("playing", "paused"):
+            self.audio_player.seek(pos_sec)
 
     def _highlight_lyric_line(self, line_idx: int | None) -> None:
         if line_idx == self._last_highlighted_line:
@@ -474,9 +482,20 @@ class _InspectorMixin:
             self.cover_dim_label.setText("—")
             self.cover_label.setCursor(Qt.CursorShape.ArrowCursor)
         else:
-            pix = QPixmap()
-            if pix.loadFromData(cover.data):
-                self.cover_label.setPixmap(self._rounded_cover_pixmap(pix, size=self.cover_label.width(), radius=12))
+            rendered = QPixmap()
+            try:
+                rendered = render_hidpi_cover_pixmap(
+                    cover.data,
+                    logical_size=max(32, self.cover_label.width()),
+                    radius=12.0,
+                    widget=self.cover_label,
+                )
+            except Exception:
+                pix = QPixmap()
+                if pix.loadFromData(cover.data):
+                    rendered = self._rounded_cover_pixmap(pix, size=self.cover_label.width(), radius=12)
+            if not rendered.isNull():
+                self.cover_label.setPixmap(rendered)
                 self.cover_label.setText("")
                 fmt = cover.mime.split("/")[-1].upper()
                 self.cover_dim_label.setText(f"{cover.width}×{cover.height} {fmt}")

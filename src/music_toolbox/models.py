@@ -52,6 +52,9 @@ def gd_source_label(source: str) -> str:
     if key.endswith("_album"):
         base = key[:-6]
         return f"{_GD_SOURCE_LABELS.get(base, base)}（專輯）"
+    if key.endswith("_playlist"):
+        base = key[:-9]
+        return f"{_GD_SOURCE_LABELS.get(base, base)}（歌單）"
     return str(source or "")
 
 

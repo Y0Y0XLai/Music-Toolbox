@@ -31,13 +31,24 @@ def _get_app() -> QApplication:
 def test_qss_static_base_cached_and_dynamic_accent_overlay() -> None:
     _get_app()
     get_static_base_qss.cache_clear()
-    q1 = compose_fast_theme_qss(is_dark=True, accent_hex="#2563EB", preset="default", base_font_px=14)
+    base = get_static_base_qss(is_dark=True, preset="default", base_font_px=14)
+    q1 = compose_fast_theme_qss(is_dark=True, accent_hex="#8B5CF6", preset="default", base_font_px=14)
     q2 = compose_fast_theme_qss(is_dark=True, accent_hex="#EF4444", preset="default", base_font_px=14)
-    assert get_static_base_qss.cache_info().hits >= 1
-    assert "#2563EB" in q1 and "#EF4444" in q2
+    assert get_static_base_qss.cache_info().hits >= 2
+    assert "#8B5CF6" in q1 and "#EF4444" in q2
+    assert "#8B5CF6" not in q2
+    assert "#0A84FF" not in q2
     overlay = build_accent_overlay_qss(accent_hex="#10B981", is_dark=False)
-    assert len(overlay) < 1500
+    assert len(overlay) < len(base) // 3
     assert "#10B981" in overlay
+    for selector in (
+        'QLabel#NavTitle[active="true"]',
+        "QPushButton#PrimaryButton:disabled",
+        "QCheckBox::indicator:checked",
+        "QTableWidget::item:selected",
+        "QPushButton#ModePillBtn:checked",
+    ):
+        assert selector in overlay
 
 
 def test_compact_cover_and_audio_badges() -> None:

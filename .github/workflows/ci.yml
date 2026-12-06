@@ -28,5 +28,8 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --group dev
 
+      - name: Run ruff lint
+        run: uvx ruff check src tests
+
       - name: Run pytest
         run: uv run --no-sync pytest -v

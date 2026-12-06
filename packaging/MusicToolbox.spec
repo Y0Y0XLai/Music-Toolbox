@@ -62,8 +62,7 @@ excludes = [
     "wheel",
     "PIL",
     "Pillow",
-    "sqlite3",
-    "_sqlite3",
+    # Keep sqlite3/_sqlite3: LDDC.core.api.lyrics -> diskcache requires sqlite3 at runtime.
     "PySide6.QtQml",
     "PySide6.QtQuick",
     "PySide6.QtQuickWidgets",
@@ -111,12 +110,6 @@ _DROP_BINARY_FRAGMENTS = (
     "qwbmp.dll",
     "qtuiotouchplugin.dll",
     "qmodernwindowsstyle.dll",
-    "sqlite3.dll",
-    "_sqlite3.pyd",
-    "_avif",
-    "_imagingft",
-    "_imagingcms",
-    "_imagingtk",
 )
 
 

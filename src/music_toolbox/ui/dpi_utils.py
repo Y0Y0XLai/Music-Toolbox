@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QGuiApplication, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
 from ..image_ops import load_qimage
@@ -62,5 +62,9 @@ def render_hidpi_cover_pixmap(
     clip.addRoundedRect(0.0, 0.0, float(size), float(size), float(radius), float(radius))
     painter.setClipPath(clip)
     painter.drawImage(QRectF(0.0, 0.0, float(size), float(size)), cropped)
+    painter.setClipping(False)
+    painter.setPen(QPen(QColor(128, 128, 128, 42), 1.0))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRoundedRect(QRectF(0.5, 0.5, float(size) - 1.0, float(size) - 1.0), float(radius), float(radius))
     painter.end()
     return out

@@ -34,12 +34,12 @@ from .icons import (
     make_text_check_icon,
 )
 from .main_window_builders import BRAND_SLOT_WIDTH, NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH
+from .theme_accent import compose_fast_theme_qss
 from .theme import (
     ACCENT_COLOR_OPTIONS,
     UNIFIED_THEME_OPTIONS,
     ThemePalette,
     accent_fg_hex,
-    build_app_qss,
     build_qt_palette,
     resolve_effective_accent,
     resolve_is_dark,
@@ -799,7 +799,7 @@ class _ChromeMixin:
             self._last_theme_key = theme_key
             qapp.setPalette(build_qt_palette(pal))
             qapp.setStyleSheet(
-                build_app_qss(
+                compose_fast_theme_qss(
                     is_dark=self._is_dark,
                     accent_hex=self._current_accent,
                     preset=self.settings.theme_preset,
@@ -830,6 +830,13 @@ class _ChromeMixin:
             warning_hex=pal.warning,
             error_hex=pal.error,
         )
+        cap = getattr(self, "api_quota_capsule", None)
+        if cap is not None:
+            cap.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
+        lview = getattr(self, "lyrics_view", None)
+        if lview is not None:
+            lview.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
+            lview.set_font_pixel_size(font_px)
         lyr_font = self.lyrics_edit.font()
         if lyr_font.pixelSize() != font_px:
             lyr_font.setPixelSize(font_px)

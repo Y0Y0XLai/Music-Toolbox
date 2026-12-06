@@ -15,6 +15,7 @@ import httpx
 
 from .audio_probe import parse_filename_query, read_local_audio_info
 from .formatting import SpeedTracker
+from .duplicate_guard import build_local_search_query
 from .gd_client import DownloadCancelledError, GDClient
 from .lyrics_service import fetch_best_lyrics
 from .matcher import is_same_song, score_gd_candidate, select_best_audio_candidate
@@ -182,7 +183,10 @@ class MusicPipeline:
         gd_client: GDClient | None = None,
     ) -> None:
         self.settings = settings or AppSettings()
-        self.gd_client = gd_client or GDClient(min_interval_sec=self.settings.gd_min_interval_sec)
+        self.gd_client = gd_client or GDClient(
+            min_interval_sec=self.settings.gd_min_interval_sec,
+            rate_limit_state_path=Path(tempfile.gettempdir()) / "music_toolbox_rate_limit.json",
+        )
 
     def update_settings(self, settings: AppSettings) -> None:
         self.settings = settings
@@ -383,20 +387,24 @@ class MusicPipeline:
 
         if status_cb:
             status_cb("正在取得高解析封面...")
+        best_alb_key = f"{best_track.artist_str}|{best_track.album}" if best_track.album.strip() else None
         cover = self.gd_client.get_best_cover(
             best_track.source,
             best_track.pic_id,
             cancel_event=cancel_event,
             wait_cb=wait_cb,
+            album_key=best_alb_key,
         )
         if cover is None:
             for alt in counterparts:
                 if alt.pic_id and (alt.source != best_track.source or alt.pic_id != best_track.pic_id):
+                    alt_alb_key = f"{alt.artist_str}|{alt.album}" if alt.album.strip() else None
                     cover = self.gd_client.get_best_cover(
                         alt.source,
                         alt.pic_id,
                         cancel_event=cancel_event,
                         wait_cb=wait_cb,
+                        album_key=alt_alb_key,
                     )
                     if cover is not None:
                         break
@@ -447,11 +455,13 @@ class MusicPipeline:
 
         if status_cb:
             status_cb("正在取得高解析封面...")
+        sel_alb_key = f"{selected.artist_str}|{selected.album}" if selected.album.strip() else None
         cover = self.gd_client.get_best_cover(
             selected.source,
             selected.pic_id,
             cancel_event=cancel_event,
             wait_cb=wait_cb,
+            album_key=sel_alb_key,
         )
 
         if status_cb:
@@ -491,10 +501,19 @@ class MusicPipeline:
         status_cb: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> TrackBundle:
-        """Auto-search GD from filename and prepare a complete local TrackBundle."""
-        query, exp_artist, exp_title = parse_filename_query(local_path)
+        """Auto-search GD prioritizing clean embedded tags, falling back to filename parsing."""
+        existing_meta: dict[str, str] = {}
+        try:
+            _, existing_meta = read_local_audio_info(local_path)
+        except Exception:
+            existing_meta = {}
+        query, exp_artist, exp_title, _origin = build_local_search_query(
+            local_path,
+            existing_meta,
+            parse_filename_query,
+        )
         if not query:
-            raise ValueError(f"檔名無法辨識搜尋關鍵字: {local_path.name}")
+            raise ValueError(f"無法從標籤或檔名辨識搜尋關鍵字: {local_path.name}")
 
         wait_cb = (
             (lambda sec: status_cb(f"GD API 達頻率限制，等待 {int(sec)} 秒後自動繼續..."))
@@ -639,20 +658,49 @@ class MusicPipeline:
         only_indices: set[int] | None = None,
     ) -> tuple[int, int]:
         """Sequentially resolve hi-res streams, fetch lyrics, download, and embed each queued GD track."""
-        targets = [
-            (idx, item)
-            for idx, item in enumerate(queue_items)
-            if (idx in only_indices if only_indices is not None else not item.status.startswith("已完成"))
-        ]
-        total = len(targets)
+        allowed_ids: set[str] | None = (
+            {queue_items[i].task_id for i in only_indices if 0 <= i < len(queue_items)}
+            if only_indices is not None
+            else None
+        )
+        processed_ids: set[str] = set()
         ok = 0
         failed = 0
+        pos = -1
         tracker = SpeedTracker()
 
+        def _next_target() -> tuple[int, GDQueueItem] | None:
+            for cur_idx, cur_item in enumerate(list(queue_items)):
+                if cur_item.task_id in processed_ids:
+                    continue
+                if allowed_ids is not None:
+                    if cur_item.task_id in allowed_ids:
+                        return cur_idx, cur_item
+                elif not cur_item.status.startswith("已完成") and not cur_item.status.startswith("已跳過"):
+                    return cur_idx, cur_item
+            return None
+
         try:
-            for pos, (idx, item) in enumerate(targets):
+            while True:
                 if cancel_event is not None and cancel_event.is_set():
                     break
+                nxt = _next_target()
+                if nxt is None:
+                    break
+                idx, item = nxt
+                processed_ids.add(item.task_id)
+                pos += 1
+                remaining = sum(
+                    1
+                    for it in list(queue_items)
+                    if it.task_id not in processed_ids
+                    and (
+                        (it.task_id in allowed_ids)
+                        if allowed_ids is not None
+                        else (not it.status.startswith("已完成") and not it.status.startswith("已跳過"))
+                    )
+                )
+                total = pos + 1 + remaining
                 item.status = "處理中..."
                 item.error = ""
                 item.progress = 3

@@ -57,21 +57,21 @@ class ApiQuotaCapsule(QFrame):
         self._accent_hex = "#2563EB"
         self._state = "normal"
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 3, 10, 3)
-        layout.setSpacing(2)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setSpacing(6)
+        self.setFixedHeight(24)
 
         self.label = QLabel("API 0/45")
-        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.label.setStyleSheet("font-size: 11px; font-weight: 600; background: transparent;")
+        self.label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.label)
 
         self.bar = QProgressBar()
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(3)
-        layout.addWidget(self.bar)
+        self.bar.setFixedSize(36, 4)
+        layout.addWidget(self.bar, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._bar_anim = QPropertyAnimation(self.bar, b"value", self)
         self._bar_anim.setDuration(160)
@@ -151,11 +151,11 @@ class ApiQuotaCapsule(QFrame):
                 bg = "rgba(148, 163, 184, 0.12)" if self._is_dark else "rgba(15, 23, 42, 0.05)"
                 chunk = self._accent_hex
 
-        self.setStyleSheet(f"QFrame#ApiQuotaCapsule {{ background: {bg}; border-radius: 10px; }}")
-        self.label.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {fg}; background: transparent;")
+        self.setStyleSheet(f"QFrame#ApiQuotaCapsule {{ background: {bg}; border-radius: 8px; }}")
+        self.label.setStyleSheet(f"font-size: 12px; font-weight: 500; color: {fg}; background: transparent;")
         self.bar.setStyleSheet(
-            "QProgressBar { border: none; border-radius: 1px; background: rgba(128, 128, 128, 0.22); }"
-            f"QProgressBar::chunk {{ border-radius: 1px; background: {chunk}; }}"
+            "QProgressBar { border: none; border-radius: 2px; background: rgba(128, 128, 128, 0.22); }"
+            f"QProgressBar::chunk {{ border-radius: 2px; background: {chunk}; }}"
         )
 
 
@@ -264,8 +264,8 @@ class SearchModeCapsuleBar(QFrame):
         self._mode = "track"
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
+        row.setContentsMargins(12, 6, 12, 6)
+        row.setSpacing(4)
 
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
@@ -274,7 +274,7 @@ class SearchModeCapsuleBar(QFrame):
         for key, label in (("track", "單曲"), ("album", "專輯"), ("playlist", "歌單")):
             btn = QPushButton(label)
             btn.setCheckable(True)
-            btn.setFixedHeight(28)
+            btn.setFixedHeight(24)
             btn.setObjectName("ModePillBtn")
             btn.clicked.connect(lambda _checked=False, k=key: self.set_mode(k))
             self._group.addButton(btn)
@@ -282,10 +282,12 @@ class SearchModeCapsuleBar(QFrame):
             row.addWidget(btn)
 
         self._buttons["track"].setChecked(True)
+        row.addStretch(1)
 
         self.import_json_btn = QPushButton("匯入 JSON")
-        self.import_json_btn.setFixedHeight(28)
-        self.import_json_btn.setToolTip("匯入或拖放 GD 網頁版／Solara 匯出的歌單與設定 JSON")
+        self.import_json_btn.setObjectName("ModeImportBtn")
+        self.import_json_btn.setFixedHeight(24)
+        self.import_json_btn.setToolTip("匯入或拖放 GD 網頁版／Solara JSON")
         self.import_json_btn.clicked.connect(self.import_json_requested.emit)
         row.addWidget(self.import_json_btn)
 

@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import struct
 import threading
-from io import BytesIO
 from pathlib import Path
 
-from PIL import Image
-
+from music_toolbox.image_ops import make_solid_image_bytes
 from music_toolbox.models import AppSettings, AudioQualityInfo, BatchItem, CoverArt, GDTrack, LyricResult, TrackBundle
 from music_toolbox.pipeline import MusicPipeline, scan_audio_folder
 from music_toolbox.tagger import verify_embedded_file
@@ -23,10 +21,8 @@ def _write_minimal_flac(path: Path, sr: int = 48000, bps: int = 24) -> None:
 
 
 def _dummy_cover() -> CoverArt:
-    img = Image.new("RGB", (400, 400), color=(20, 80, 160))
-    buf = BytesIO()
-    img.save(buf, format="JPEG")
-    return CoverArt(data=buf.getvalue(), mime="image/jpeg", width=400, height=400)
+    data = make_solid_image_bytes(400, 400, (20, 80, 160), fmt="JPEG")
+    return CoverArt(data=data, mime="image/jpeg", width=400, height=400)
 
 
 def test_scan_audio_folder_flat_and_recursive(tmp_path: Path) -> None:

@@ -101,3 +101,22 @@ def test_queue_item_state_recognizes_active_vs_pending() -> None:
     assert _queue_item_state(GDQueueItem(track=tr, candidates=[tr], status="下載中...")) == "active"
     assert _queue_item_state(GDQueueItem(track=tr, candidates=[tr], status="處理中...")) == "active"
     assert _queue_item_state(GDQueueItem(track=tr, candidates=[tr], status="已完成")) == "done"
+
+
+def test_main_window_search_mode_bar_not_clipped_at_min_width() -> None:
+    from music_toolbox.models import AppSettings, CloseBehavior
+    from music_toolbox.ui.main_window import MainWindow
+
+    app = _get_app()
+    win = MainWindow(AppSettings(close_behavior=CloseBehavior.EXIT, check_update_on_startup=False))
+    try:
+        win.resize(1080, 720)
+        win.show()
+        app.processEvents()
+        assert win.search_mode_bar.isVisible()
+        assert win.search_mode_bar.import_json_btn.geometry().right() <= win.search_mode_bar.width()
+        win.set_mode("local")
+        app.processEvents()
+        assert not win.search_mode_bar.isVisible()
+    finally:
+        win._quit_completely()

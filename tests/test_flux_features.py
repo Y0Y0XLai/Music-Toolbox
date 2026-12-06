@@ -8,19 +8,18 @@ import os
 import re
 import struct
 import symtable
-from io import BytesIO
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PIL import Image
 from PySide6.QtCore import QPoint, QSize, Qt
 from PySide6.QtGui import QImage, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from music_toolbox.config import get_resource_path, load_settings, save_settings
+from music_toolbox.image_ops import make_solid_image_bytes
 from music_toolbox.models import (
     AppSettings,
     AudioQualityInfo,
@@ -79,10 +78,8 @@ def _write_minimal_flac(path: Path) -> None:
 
 
 def _dummy_cover() -> CoverArt:
-    img = Image.new("RGB", (200, 200), color=(90, 60, 200))
-    buf = BytesIO()
-    img.save(buf, format="JPEG")
-    return CoverArt(data=buf.getvalue(), mime="image/jpeg", width=200, height=200)
+    data = make_solid_image_bytes(200, 200, (90, 60, 200), fmt="JPEG")
+    return CoverArt(data=data, mime="image/jpeg", width=200, height=200)
 
 
 def test_speed_tracker_and_formatters() -> None:
@@ -616,10 +613,9 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     # Iconless Cover & Lyrics download buttons (including CoverLightboxDialog)
     assert win.save_cover_btn.icon().isNull() is True
     assert win.save_lyrics_btn.icon().isNull() is True
-    cov_buf = BytesIO()
-    Image.new("RGB", (64, 64), color=(24, 100, 220)).save(cov_buf, format="JPEG")
+    cov_bytes = make_solid_image_bytes(64, 64, (24, 100, 220), fmt="JPEG")
     lightbox = CoverLightboxDialog(
-        CoverArt(data=cov_buf.getvalue(), mime="image/jpeg", width=64, height=64),
+        CoverArt(data=cov_bytes, mime="image/jpeg", width=64, height=64),
         win._palette,
         parent=win,
     )
@@ -1023,6 +1019,7 @@ def test_source_modules_have_no_undefined_globals_or_excluded_qt() -> None:
         "QtQuick",
         "QtSql",
         "QtXml",
+        "PIL",
         "ImageDraw",
         "ImageFont",
         "ImageCms",

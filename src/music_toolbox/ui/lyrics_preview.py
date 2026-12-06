@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QModelIndex, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QLabel,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QStackedWidget,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -22,6 +25,7 @@ from .theme import lyric_highlight_colors
 _LINE_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
 _WORD_TS_RE = re.compile(r"<\d{1,3}:\d{2}(?:\.\d{1,3})?>")
 _META_TAG_RE = re.compile(r"^\[(?:ti|ar|al|by|offset|re|ve):.*\]$", re.IGNORECASE)
+_ROLE_ACTIVE = int(Qt.ItemDataRole.UserRole) + 1
 
 
 def parse_clean_lyric_lines(raw_lrc: str) -> list[tuple[float | None, str]]:
@@ -46,6 +50,43 @@ def parse_clean_lyric_lines(raw_lrc: str) -> list[tuple[float | None, str]]:
     return lines
 
 
+class _LyricLineDelegate(QStyledItemDelegate):
+    """Paints crisp rounded active-line highlight pills without QSS item-background interference."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._bg_col, self._fg_col = lyric_highlight_colors(is_dark=False, accent_hex="#007AFF")
+
+    def set_highlight_colors(self, bg_col: QColor, fg_col: QColor) -> None:
+        self._bg_col = bg_col
+        self._fg_col = fg_col
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        is_active = bool(index.data(_ROLE_ACTIVE))
+        if not is_active:
+            super().paint(painter, option, index)
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(option.rect).adjusted(1.0, 1.0, -1.0, -1.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._bg_col)
+        painter.drawRoundedRect(rect, 4.0, 4.0)
+
+        font = option.font
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(self._fg_col)
+        text_rect = option.rect.adjusted(8, 4, -8, -4)
+        painter.drawText(
+            text_rect,
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap),
+            str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
+        )
+        painter.restore()
+
+
 class DualModeLyricsView(QWidget):
     """Lyrics pane offering one-click toggle between clean synced preview and raw timestamp editing."""
 
@@ -68,19 +109,19 @@ class DualModeLyricsView(QWidget):
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(6)
+        header.setSpacing(4)
         header.addStretch(1)
 
         self.preview_btn = QPushButton("純淨預覽")
         self.preview_btn.setCheckable(True)
         self.preview_btn.setChecked(True)
-        self.preview_btn.setFixedHeight(26)
+        self.preview_btn.setFixedHeight(24)
         self.preview_btn.setObjectName("ModePillBtn")
         self.preview_btn.clicked.connect(lambda: self.set_view_mode("preview"))
 
         self.edit_btn = QPushButton("原始碼編輯")
         self.edit_btn.setCheckable(True)
-        self.edit_btn.setFixedHeight(26)
+        self.edit_btn.setFixedHeight(24)
         self.edit_btn.setObjectName("ModePillBtn")
         self.edit_btn.clicked.connect(lambda: self.set_view_mode("edit"))
 
@@ -89,16 +130,31 @@ class DualModeLyricsView(QWidget):
         layout.addLayout(header)
 
         self.stack = QStackedWidget()
+
+        self._preview_stack = QStackedWidget()
+        self.preview_empty_label = QLabel("尚無歌詞")
+        self.preview_empty_label.setObjectName("LyricsEmptyLabel")
+        self.preview_empty_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+
         self.preview_list = QListWidget()
+        self.preview_list.setObjectName("LyricsPreviewList")
         self.preview_list.setWordWrap(True)
         self.preview_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self.preview_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.preview_list.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._delegate = _LyricLineDelegate(self.preview_list)
+        self.preview_list.setItemDelegate(self._delegate)
         self.preview_list.itemClicked.connect(self._on_preview_item_clicked)
+
+        self._preview_stack.addWidget(self.preview_empty_label)
+        self._preview_stack.addWidget(self.preview_list)
+        self._preview_stack.setCurrentIndex(0)
 
         self.raw_editor = QPlainTextEdit()
         self.raw_editor.setPlaceholderText("在此檢視或編輯含時間軸的 LRC / 逐字歌詞...")
         self.raw_editor.textChanged.connect(self._on_editor_text_changed)
 
-        self.stack.addWidget(self.preview_list)
+        self.stack.addWidget(self._preview_stack)
         self.stack.addWidget(self.raw_editor)
         layout.addWidget(self.stack, 1)
 
@@ -110,6 +166,14 @@ class DualModeLyricsView(QWidget):
         self._is_dark = is_dark
         self._accent_hex = accent_hex
         self._apply_active_highlight()
+
+    def set_font_pixel_size(self, font_px: int) -> None:
+        px = 14 if font_px >= 14 else 12
+        for widget in (self.preview_list, self.preview_empty_label):
+            f = widget.font()
+            if f.pixelSize() != px:
+                f.setPixelSize(px)
+                widget.setFont(f)
 
     def set_view_mode(self, mode: str) -> None:
         if mode not in ("preview", "edit"):
@@ -149,7 +213,9 @@ class DualModeLyricsView(QWidget):
         for ts, text in self._parsed_lines:
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, ts)
+            item.setData(_ROLE_ACTIVE, False)
             self.preview_list.addItem(item)
+        self._preview_stack.setCurrentIndex(1 if self._parsed_lines else 0)
 
     def _on_preview_item_clicked(self, item: QListWidgetItem) -> None:
         ts = item.data(Qt.ItemDataRole.UserRole)
@@ -174,6 +240,7 @@ class DualModeLyricsView(QWidget):
 
     def _apply_active_highlight(self) -> None:
         bg_col, fg_col = lyric_highlight_colors(is_dark=self._is_dark, accent_hex=self._accent_hex)
+        self._delegate.set_highlight_colors(bg_col, fg_col)
         clear_bg = QColor(0, 0, 0, 0)
         for idx in range(self.preview_list.count()):
             item = self.preview_list.item(idx)
@@ -183,10 +250,13 @@ class DualModeLyricsView(QWidget):
             if idx == self._active_row:
                 font.setBold(True)
                 item.setFont(font)
+                item.setData(_ROLE_ACTIVE, True)
                 item.setBackground(bg_col)
                 item.setForeground(fg_col)
             else:
                 font.setBold(False)
                 item.setFont(font)
+                item.setData(_ROLE_ACTIVE, False)
                 item.setBackground(clear_bg)
                 item.setData(Qt.ItemDataRole.ForegroundRole, None)
+        self.preview_list.viewport().update()

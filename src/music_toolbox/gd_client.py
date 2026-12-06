@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import json
+import random
+import re
 import threading
 import time
 import unicodedata
 from collections import OrderedDict, deque
 from dataclasses import replace
-from io import BytesIO
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
+from urllib.parse import urlparse
 
 import httpx
-from PIL import Image
 
 from .audio_probe import probe_remote_audio
+from .gd_import import extract_netease_playlist_id
+from .image_ops import validate_and_probe_image
+from .io_utils import atomic_write_json
 from .matcher import score_gd_candidate
 from .models import (
     GD_SOURCE_CATALOG,
@@ -27,6 +33,10 @@ from .models import (
 
 GD_API_URL = "https://music-api.gdstudio.xyz/api.php"
 _DEAD_URL_STATUS_CODES = (403, 404, 410)
+_RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
+_QOBUZ_SIZE_RE = re.compile(r"_(?:230|300|600|max)\.jpg$", re.IGNORECASE)
+_APPLE_SIZE_RE = re.compile(r"/\d+x\d+bb\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
+_TIDAL_SIZE_RE = re.compile(r"/\d+x\d+\.jpg$", re.IGNORECASE)
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -34,20 +44,123 @@ DEFAULT_UA = (
 
 
 class RateLimiter:
-    """Thread-safe spacing and sliding 5-minute window limiter for GD Studio API."""
+    """Observable, host-bucketed sliding 5-minute window limiter with optional cross-restart persistence."""
 
     def __init__(
         self,
         min_interval_sec: float = 1.2,
         max_per_window: int = 45,
         window_sec: float = 300.0,
+        *,
+        state_path: Path | None = None,
     ) -> None:
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.max_per_window = max(1, int(max_per_window))
         self.window_sec = max(1.0, float(window_sec))
+        self._state_path = state_path
         self._lock = threading.Lock()
-        self._timestamps: deque[float] = deque()
-        self._last_request_at = 0.0
+        self._buckets: dict[str, deque[float]] = {"default": deque()}
+        self._last_request_by_bucket: dict[str, float] = {}
+        self._cooldown_until_by_bucket: dict[str, float] = {}
+        self._listeners: list[Callable[[int, int, float], None]] = []
+        if self._state_path is not None:
+            self._load_state()
+
+    @property
+    def _timestamps(self) -> deque[float]:
+        """Backward-compatible alias to the default bucket timestamps."""
+        return self._buckets.setdefault("default", deque())
+
+    def add_listener(self, callback: Callable[[int, int, float], None]) -> None:
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[int, int, float], None]) -> None:
+        with self._lock:
+            if callback in self._listeners:
+                self._listeners.remove(callback)
+
+    def _prune_locked(self, bucket: str, now_epoch: float) -> deque[float]:
+        q = self._buckets.setdefault(bucket, deque())
+        cutoff = now_epoch - self.window_sec
+        while q and q[0] <= cutoff:
+            q.popleft()
+        return q
+
+    def _status_locked(self, bucket: str, now_epoch: float) -> tuple[int, int, float]:
+        q = self._prune_locked(bucket, now_epoch)
+        cooldown = max(0.0, self._cooldown_until_by_bucket.get(bucket, 0.0) - now_epoch)
+        if len(q) >= self.max_per_window:
+            window_cd = max(0.0, q[0] + self.window_sec - now_epoch)
+            cooldown = max(cooldown, window_cd)
+        return len(q), self.max_per_window, round(cooldown, 2)
+
+    def _notify_listeners(self, status: tuple[int, int, float]) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb(status[0], status[1], status[2])
+            except Exception:
+                pass
+
+    def _load_state(self) -> None:
+        if self._state_path is None or not self._state_path.is_file():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        now_epoch = time.time()
+        cutoff = now_epoch - self.window_sec
+        buckets_raw = raw.get("buckets")
+        if isinstance(buckets_raw, dict):
+            for bname, ts_list in buckets_raw.items():
+                if not isinstance(bname, str) or not isinstance(ts_list, list):
+                    continue
+                valid_ts = sorted(
+                    float(t)
+                    for t in ts_list
+                    if isinstance(t, (int, float)) and cutoff < float(t) <= now_epoch + 5.0
+                )
+                self._buckets[bname] = deque(valid_ts[-self.max_per_window :])
+
+    def _persist_state_locked(self) -> None:
+        if self._state_path is None:
+            return
+        payload = {
+            "schema_version": 1,
+            "buckets": {b: list(q) for b, q in self._buckets.items() if q},
+        }
+        try:
+            atomic_write_json(self._state_path, payload, prefix=".mtb_rl_", fsync=False)
+        except Exception:
+            pass
+
+    def get_status(self, bucket: str = "default") -> tuple[int, int, float]:
+        """Return ``(used, limit, cooldown_sec)`` for the given host/source bucket."""
+        with self._lock:
+            return self._status_locked(bucket, time.time())
+
+    def record_server_cooldown(self, seconds: float, *, bucket: str = "default") -> None:
+        """Record a server-mandated cooldown (e.g. HTTP 429 Retry-After) and notify observers."""
+        with self._lock:
+            now_epoch = time.time()
+            until = now_epoch + max(0.0, float(seconds))
+            if until > self._cooldown_until_by_bucket.get(bucket, 0.0):
+                self._cooldown_until_by_bucket[bucket] = until
+            status = self._status_locked(bucket, now_epoch)
+        self._notify_listeners(status)
+
+    def clear_server_cooldown(self, *, bucket: str = "default") -> None:
+        """Clear an elapsed server cooldown and notify observers."""
+        with self._lock:
+            self._cooldown_until_by_bucket.pop(bucket, None)
+            status = self._status_locked(bucket, time.time())
+        self._notify_listeners(status)
 
     @staticmethod
     def _sleep_cancellable(
@@ -67,32 +180,49 @@ class RateLimiter:
         self,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
+        *,
+        bucket: str = "default",
     ) -> None:
-        """Block until both minimum spacing and 5-minute window limits allow a request."""
+        """Block until minimum spacing, server cooldown, and 5-minute window limits allow a request."""
         last_notified = 0.0
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelledError("已取消")
             wait_for = 0.0
             window_wait = 0.0
+            status_to_emit: tuple[int, int, float] | None = None
             with self._lock:
-                now = time.monotonic()
-                cutoff = now - self.window_sec
-                while self._timestamps and self._timestamps[0] <= cutoff:
-                    self._timestamps.popleft()
+                now_epoch = time.time()
+                now_mono = time.monotonic()
+                q = self._prune_locked(bucket, now_epoch)
 
-                if len(self._timestamps) >= self.max_per_window:
-                    window_wait = self._timestamps[0] + self.window_sec - now + 0.05
-                    wait_for = max(wait_for, window_wait)
+                srv_cd = self._cooldown_until_by_bucket.get(bucket, 0.0) - now_epoch
+                if srv_cd > 0:
+                    window_wait = max(window_wait, srv_cd)
+                    wait_for = max(wait_for, srv_cd)
 
-                since_last = now - self._last_request_at
-                if self._last_request_at > 0 and since_last < self.min_interval_sec:
+                if len(q) >= self.max_per_window:
+                    win_cd = q[0] + self.window_sec - now_epoch + 0.05
+                    window_wait = max(window_wait, win_cd)
+                    wait_for = max(wait_for, win_cd)
+
+                last_req = self._last_request_by_bucket.get(bucket, 0.0)
+                since_last = now_mono - last_req
+                if last_req > 0 and since_last < self.min_interval_sec:
                     wait_for = max(wait_for, self.min_interval_sec - since_last)
 
                 if wait_for <= 0:
-                    self._last_request_at = now
-                    self._timestamps.append(now)
-                    return
+                    self._last_request_by_bucket[bucket] = now_mono
+                    q.append(now_epoch)
+                    self._persist_state_locked()
+                    status_to_emit = self._status_locked(bucket, now_epoch)
+                else:
+                    status_to_emit = self._status_locked(bucket, now_epoch)
+
+            if status_to_emit is not None:
+                self._notify_listeners(status_to_emit)
+            if wait_for <= 0:
+                return
 
             if wait_cb is not None and window_wait > 2.0:
                 now_m = time.monotonic()
@@ -106,6 +236,7 @@ class RateLimiter:
 class GDClient:
     """Client for GD Studio's official public music API (default joox & netease, plus custom sources)."""
 
+    API_BUCKET: str = urlparse(GD_API_URL).netloc or "default"
     SUPPORTED_SOURCES = ("joox", "netease")
     KNOWN_SOURCES = tuple(sid for sid, _, _ in GD_SOURCE_CATALOG)
 
@@ -118,8 +249,9 @@ class GDClient:
         cdn_client: httpx.Client | None = None,
         max_cache_entries: int = 256,
         max_cover_entries: int = 32,
+        rate_limit_state_path: Path | None = None,
     ) -> None:
-        self.rate_limiter = RateLimiter(min_interval_sec=min_interval_sec)
+        self.rate_limiter = RateLimiter(min_interval_sec=min_interval_sec, state_path=rate_limit_state_path)
         self.cache_ttl_sec = cache_ttl_sec
         self.url_cache_ttl_sec = min(float(cache_ttl_sec), max(1.0, float(url_cache_ttl_sec)))
         self._max_cache_entries = max(16, int(max_cache_entries))
@@ -157,6 +289,10 @@ class GDClient:
             self.api_client.close()
         if self._owns_cdn:
             self.cdn_client.close()
+
+    def get_quota_status(self) -> tuple[int, int, float]:
+        """Return ``(used, limit, cooldown_sec)`` for the active GD API rate-limit bucket."""
+        return self.rate_limiter.get_status(bucket=self.API_BUCKET)
 
     def _cache_store_for(self, key: tuple[Any, ...]) -> tuple[OrderedDict[tuple[Any, ...], tuple[float, Any]], int]:
         if key and key[0] == "cover":
@@ -233,9 +369,10 @@ class GDClient:
                 return cached, True
 
         backoffs = (2.0, 5.0, 10.0)
+        bucket = self.API_BUCKET
         last_exc: Exception | None = None
         for attempt in range(len(backoffs) + 1):
-            self.rate_limiter.acquire(cancel_event=cancel_event, wait_cb=wait_cb)
+            self.rate_limiter.acquire(cancel_event=cancel_event, wait_cb=wait_cb, bucket=bucket)
             # Re-check cache in case a concurrent caller populated the same key while waiting
             if not bypass_cache:
                 cached = self._cache_get(cache_key)
@@ -243,8 +380,15 @@ class GDClient:
                     return cached, True
             try:
                 resp = self.api_client.get(GD_API_URL, params=params)
-                if resp.status_code == 503 and attempt < len(backoffs):
-                    RateLimiter._sleep_cancellable(backoffs[attempt], cancel_event)
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < len(backoffs):
+                    delay = self._compute_retry_delay(resp, backoffs[attempt])
+                    if resp.status_code == 429:
+                        self.rate_limiter.record_server_cooldown(delay, bucket=bucket)
+                    if wait_cb is not None and delay >= 1.5:
+                        wait_cb(delay)
+                    RateLimiter._sleep_cancellable(delay, cancel_event)
+                    if resp.status_code == 429:
+                        self.rate_limiter.clear_server_cooldown(bucket=bucket)
                     continue
                 resp.raise_for_status()
                 data = resp.json()
@@ -253,19 +397,46 @@ class GDClient:
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt < len(backoffs):
-                    RateLimiter._sleep_cancellable(backoffs[attempt], cancel_event)
+                    delay = backoffs[attempt] * random.uniform(0.85, 1.15)
+                    RateLimiter._sleep_cancellable(delay, cancel_event)
                     continue
                 raise
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
-                if exc.response.status_code == 503 and attempt < len(backoffs):
-                    RateLimiter._sleep_cancellable(backoffs[attempt], cancel_event)
+                if exc.response.status_code in _RETRYABLE_STATUS_CODES and attempt < len(backoffs):
+                    delay = self._compute_retry_delay(exc.response, backoffs[attempt])
+                    if exc.response.status_code == 429:
+                        self.rate_limiter.record_server_cooldown(delay, bucket=bucket)
+                    if wait_cb is not None and delay >= 1.5:
+                        wait_cb(delay)
+                    RateLimiter._sleep_cancellable(delay, cancel_event)
+                    if exc.response.status_code == 429:
+                        self.rate_limiter.clear_server_cooldown(bucket=bucket)
                     continue
                 raise
 
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("GD API request failed unexpectedly")
+
+    @staticmethod
+    def _compute_retry_delay(resp: httpx.Response, base_backoff: float) -> float:
+        raw_ra = resp.headers.get("Retry-After")
+        if raw_ra:
+            cleaned = raw_ra.strip()
+            try:
+                sec = float(cleaned)
+                if sec >= 0:
+                    return min(sec, 60.0)
+            except ValueError:
+                try:
+                    dt = parsedate_to_datetime(cleaned)
+                    delta = dt.timestamp() - time.time()
+                    if delta > 0:
+                        return min(delta, 60.0)
+                except Exception:
+                    pass
+        return base_backoff * random.uniform(0.85, 1.15)
 
     def _request_json(
         self,
@@ -332,6 +503,12 @@ class GDClient:
             else:
                 artists = []
 
+            fallback_source = clean_source
+            if fallback_source.endswith("_album"):
+                fallback_source = fallback_source[:-6]
+            elif fallback_source.endswith("_playlist"):
+                fallback_source = fallback_source[:-9]
+
             tracks.append(
                 GDTrack(
                     id=str(item.get("id") or ""),
@@ -340,10 +517,58 @@ class GDClient:
                     album=unicodedata.normalize("NFC", str(item.get("album") or "")),
                     pic_id=str(item.get("pic_id") or ""),
                     lyric_id=str(item.get("lyric_id") or item.get("id") or ""),
-                    source=str(item.get("source") or clean_source),
+                    source=str(item.get("source") or fallback_source),
                 )
             )
         return tracks
+
+    def search_album(
+        self,
+        keyword: str,
+        source: str = "netease",
+        count: int = 20,
+        page: int = 1,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+    ) -> list[GDTrack]:
+        """Search and expand full album tracklists via GD API ``*_album`` endpoints."""
+        clean_source = normalize_gd_source_id(source)
+        if not clean_source:
+            raise ValueError(f"不支援的 GD 音源代碼: {source}")
+        album_source = clean_source if clean_source.endswith("_album") else f"{clean_source}_album"
+        return self.search(
+            keyword,
+            source=album_source,
+            count=count,
+            page=page,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
+
+    def fetch_playlist(
+        self,
+        playlist_id_or_url: str,
+        *,
+        source: str = "netease",
+        count: int = 100,
+        page: int = 1,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+    ) -> list[GDTrack]:
+        """Fetch playlist tracks via GD API ``netease_playlist`` (accepting URL or numeric ID)."""
+        clean_source = normalize_gd_source_id(source) or "netease"
+        playlist_id = extract_netease_playlist_id(playlist_id_or_url) or str(playlist_id_or_url or "").strip()
+        if not playlist_id:
+            return []
+        playlist_source = clean_source if clean_source.endswith("_playlist") else f"{clean_source}_playlist"
+        return self.search(
+            playlist_id,
+            source=playlist_source,
+            count=count,
+            page=page,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
 
     def search_sources(
         self,
@@ -726,36 +951,53 @@ class GDClient:
             raise
 
     @staticmethod
-    def _upgrade_cover_url(source: str, url: str) -> str | None:
+    def _upgrade_cover_urls(source: str, url: str) -> list[str]:
+        """Return ordered high-resolution cover URL candidates for each supported platform."""
         if not url:
-            return None
-        if source == "netease" and "?param=" in url:
-            return url.split("?param=", 1)[0]
-        if source == "joox" and (url.endswith("/500") or url.endswith("/300")):
-            return url.rsplit("/", 1)[0] + "/1000"
-        if source == "qobuz" and url.endswith("_230.jpg"):
-            return url[:-8] + "_600.jpg"
-        return None
+            return []
+        src = str(source or "").strip().lower()
+        if src.endswith("_album"):
+            src = src[:-6]
+        candidates: list[str] = []
 
-    def _download_valid_cover(self, url: str) -> CoverArt | None:
+        if src == "qobuz" and _QOBUZ_SIZE_RE.search(url):
+            for suffix in ("_org.jpg", "_max.jpg", "_600.jpg"):
+                cand = _QOBUZ_SIZE_RE.sub(suffix, url)
+                if cand != url and cand not in candidates:
+                    candidates.append(cand)
+        elif src == "netease" and "?param=" in url:
+            candidates.append(url.split("?param=", 1)[0])
+        elif src == "joox" and (url.endswith("/500") or url.endswith("/300")):
+            candidates.append(url.rsplit("/", 1)[0] + "/1000")
+        elif src == "apple" and _APPLE_SIZE_RE.search(url):
+            for spec in ("/3000x3000bb.jpg", "/10000x10000bb.jpg"):
+                cand = _APPLE_SIZE_RE.sub(spec, url)
+                if cand != url and cand not in candidates:
+                    candidates.append(cand)
+        elif src == "tidal" and _TIDAL_SIZE_RE.search(url):
+            cand = _TIDAL_SIZE_RE.sub("/1280x1280.jpg", url)
+            if cand != url:
+                candidates.append(cand)
+        return candidates
+
+    @staticmethod
+    def _upgrade_cover_url(source: str, url: str) -> str | None:
+        urls = GDClient._upgrade_cover_urls(source, url)
+        return urls[0] if urls else None
+
+    def _download_valid_cover(self, url: str, *, min_dim: int = 64) -> CoverArt | None:
         try:
             resp = self.cdn_client.get(url, follow_redirects=True)
             resp.raise_for_status()
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if ctype and not ctype.startswith("image/") and "octet-stream" not in ctype:
+                return None
             raw = resp.content
             if not raw:
                 return None
-            with Image.open(BytesIO(raw)) as img:
-                img.verify()
-            with Image.open(BytesIO(raw)) as img:
-                width, height = img.size
-                fmt = (img.format or "JPEG").upper()
-            mime = {
-                "JPEG": "image/jpeg",
-                "JPG": "image/jpeg",
-                "PNG": "image/png",
-                "WEBP": "image/webp",
-                "GIF": "image/gif",
-            }.get(fmt, "image/jpeg")
+            _, mime, width, height = validate_and_probe_image(raw)
+            if width < min_dim or height < min_dim:
+                return None
             return CoverArt(data=raw, mime=mime, width=width, height=height, source_url=url)
         except Exception:
             return None
@@ -766,14 +1008,22 @@ class GDClient:
         pic_id: str,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
+        *,
+        album_key: str | None = None,
     ) -> CoverArt | None:
-        """Fetch cover URL via GD API and upgrade to full-resolution cover when available."""
+        """Fetch cover URL via GD API and upgrade to highest native original resolution with album caching."""
         if not pic_id:
             return None
         cache_key = ("cover", source, pic_id)
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
+        album_cache_key = ("cover", "album", source, album_key.strip().lower()) if album_key and album_key.strip() else None
+        if album_cache_key is not None:
+            alb_cached = self._cache_get(album_cache_key)
+            if alb_cached is not None:
+                self._cache_set(cache_key, alb_cached)
+                return alb_cached
 
         try:
             data = self._request_json(
@@ -794,19 +1044,23 @@ class GDClient:
         if not base_url:
             return None
 
-        upgraded_url = self._upgrade_cover_url(source, base_url)
         art: CoverArt | None = None
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelledError("已取消")
-        if upgraded_url:
-            art = self._download_valid_cover(upgraded_url)
+        for upgraded_url in self._upgrade_cover_urls(source, base_url):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+            art = self._download_valid_cover(upgraded_url, min_dim=200)
+            if art is not None:
+                break
+
         if art is None:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelledError("已取消")
-            art = self._download_valid_cover(base_url)
+            art = self._download_valid_cover(base_url, min_dim=32)
 
         if art is not None:
             self._cache_set(cache_key, art)
+            if album_cache_key is not None:
+                self._cache_set(album_cache_key, art)
         return art
 
     def get_original_lyric(

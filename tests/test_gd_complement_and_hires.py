@@ -150,7 +150,7 @@ def test_full_platform_original_cover_url_upgraders() -> None:
     ]
 
 
-def test_search_album_and_fetch_playlist_endpoints() -> None:
+def test_search_album_and_fetch_playlist_endpoints(tmp_path: Path) -> None:
     seen_params: list[dict[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -159,25 +159,39 @@ def test_search_album_and_fetch_playlist_endpoints() -> None:
         return httpx.Response(
             200,
             json=[
-                {"id": "101", "name": "Track 1", "artist": ["YOASOBI"], "album": "THE BOOK", "pic_id": "p1", "source": "netease"},
+                {"id": "101", "name": "Track 1", "artist": ["YOASOBI"], "album": "THE BOOK", "pic_id": "p1"},
                 {"id": "102", "name": "Track 2", "artist": ["YOASOBI"], "album": "THE BOOK", "pic_id": "p1", "source": "netease"},
             ],
             request=request,
         )
 
+    rl_path = tmp_path / "rl_bucket.json"
     api = httpx.Client(transport=httpx.MockTransport(handler))
-    client = GDClient(min_interval_sec=0.0, api_client=api, cdn_client=api)
+    client = GDClient(min_interval_sec=0.0, api_client=api, cdn_client=api, rate_limit_state_path=rl_path)
     try:
         alb = client.search_album("THE BOOK", source="netease", count=20)
         assert len(alb) == 2
         assert seen_params[0]["source"] == "netease_album"
+        assert alb[0].source == "netease"
 
         pl = client.fetch_playlist("https://music.163.com/#/playlist?id=987654321")
         assert len(pl) == 2
         assert seen_params[1]["source"] == "netease_playlist"
         assert seen_params[1]["name"] == "987654321"
+        assert pl[0].source == "netease"
+
+        used, limit, _cd = client.get_quota_status()
+        assert used == 2 and limit == 45
     finally:
         client.close()
+
+    # Rehydrated client must immediately report persisted API_BUCKET usage on startup
+    api2 = httpx.Client(transport=httpx.MockTransport(handler))
+    client2 = GDClient(min_interval_sec=0.0, api_client=api2, cdn_client=api2, rate_limit_state_path=rl_path)
+    try:
+        assert client2.get_quota_status()[0] == 2
+    finally:
+        client2.close()
 
 
 def test_gd_import_parses_solara_and_playlist_json(tmp_path: Path) -> None:
@@ -222,7 +236,9 @@ def test_local_tag_first_and_variant_aware_duplicate_guard(tmp_path: Path) -> No
     assert is_valid_embedded_tag("Unknown Artist") is False
 
     dummy = tmp_path / "01_random_name.flac"
-    fallback = lambda _p: ("fallback query", "FallbackArtist", "FallbackTitle")
+
+    def fallback(_p: Path) -> tuple[str, str | None, str | None]:
+        return ("fallback query", "FallbackArtist", "FallbackTitle")
 
     q, art, tit, origin = build_local_search_query(dummy, {"title": "群青", "artist": "YOASOBI"}, fallback)
     assert (q, art, tit, origin) == ("YOASOBI 群青", "YOASOBI", "群青", "tags")
