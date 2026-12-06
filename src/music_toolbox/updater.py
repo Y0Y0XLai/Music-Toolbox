@@ -304,7 +304,7 @@ def build_windows_restart_script(
     relaunch_exe: Path,
     relaunch_args: list[str] | None = None,
     *,
-    preserve_names: tuple[str, ...] = ("settings.json", "tasks.json", "output", ".venv"),
+    preserve_names: tuple[str, ...] = ("settings.json", "tasks.json", "output", "logs", ".venv"),
     cleanup_dir: Path | None = None,
 ) -> str:
     """Build a PowerShell script that waits for PID exit, atomically swaps updated files, and relaunches."""

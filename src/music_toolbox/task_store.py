@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from .config import get_app_root
+from .io_utils import atomic_write_json
 from .models import AudioQualityInfo, GDQueueItem, GDTrack
+
+TASKS_SCHEMA_VERSION = 1
 
 
 def _quality_to_dict(quality: AudioQualityInfo | None) -> dict[str, Any] | None:
@@ -151,6 +152,17 @@ def _dict_to_queue_item(data: Any) -> GDQueueItem | None:
     return GDQueueItem(**kwargs)
 
 
+def migrate_task_payload(payload: Any) -> list[dict[str, Any]]:
+    """Normalize both legacy v0 bare-list tasks.json and v1 schema-versioned payloads."""
+    if isinstance(payload, list):
+        return [entry for entry in payload if isinstance(entry, dict)]
+    if isinstance(payload, dict):
+        raw_items = payload.get("items")
+        if isinstance(raw_items, list):
+            return [entry for entry in raw_items if isinstance(entry, dict)]
+    return []
+
+
 def load_task_queue(path: Path | None = None) -> list[GDQueueItem]:
     """Load persisted GD task items from JSON, returning [] cleanly if missing or malformed."""
     target = path or (get_app_root() / "tasks.json")
@@ -161,10 +173,9 @@ def load_task_queue(path: Path | None = None) -> list[GDQueueItem]:
         payload = json.loads(raw)
     except Exception:
         return []
-    if not isinstance(payload, list):
-        return []
+    raw_entries = migrate_task_payload(payload)
     items: list[GDQueueItem] = []
-    for entry in payload:
+    for entry in raw_entries:
         parsed = _dict_to_queue_item(entry)
         if parsed is not None:
             items.append(parsed)
@@ -172,19 +183,10 @@ def load_task_queue(path: Path | None = None) -> list[GDQueueItem]:
 
 
 def save_task_queue(items: list[GDQueueItem], path: Path | None = None) -> Path:
-    """Atomically persist GDQueueItem list as UTF-8 JSON."""
+    """Atomically persist GDQueueItem list as schema-versioned UTF-8 JSON."""
     target = path or (get_app_root() / "tasks.json")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    data = [queue_item_to_dict(it) for it in items]
-    content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".mtb_tasks_", suffix=".json", dir=target.parent)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, target)
-        return target
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+    payload = {
+        "schema_version": TASKS_SCHEMA_VERSION,
+        "items": [queue_item_to_dict(it) for it in items],
+    }
+    return atomic_write_json(target, payload, prefix=".mtb_tasks_")

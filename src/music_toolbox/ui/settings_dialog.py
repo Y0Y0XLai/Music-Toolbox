@@ -6,7 +6,8 @@ import inspect
 from dataclasses import replace
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from ..config import clear_app_caches, resolve_app_icon_path
 from ..formatting import format_bytes
+from ..logging_setup import get_log_dir
 from ..models import (
     GD_QUALITY_OPTIONS,
     AppSettings,
@@ -577,6 +579,15 @@ class SettingsDialog(ThemedDialog):
             "清理暫存與快取",
             p5_cache_ctrl,
             description="僅清除暫存圖示與歌詞快取，不影響設定與音檔",
+            is_last=False,
+        )
+        self.open_logs_btn = QPushButton("開啟日誌資料夾")
+        self.open_logs_btn.setAccessibleName("開啟應用程式日誌資料夾")
+        self.open_logs_btn.clicked.connect(self._handle_open_logs_dir)
+        p5_r_logs = _build_setting_row(
+            "診斷與錯誤日誌",
+            self.open_logs_btn,
+            description="檢視 logs/app.log 以便回報異常或排錯",
             is_last=True,
         )
         p5_r5 = _build_setting_row(
@@ -599,6 +610,7 @@ class SettingsDialog(ThemedDialog):
                         (p5_r3, "自動 檢查 更新 啟動"),
                         (p5_r4, "GitHub repo 儲存庫 更新"),
                         (p5_r_cache, "清理快取 清理暫存 清理 快取 暫存 cache 移除 空間"),
+                        (p5_r_logs, "日誌 log logs 診斷 錯誤 排錯 資料夾"),
                     ],
                 ),
                 (
@@ -692,6 +704,11 @@ class SettingsDialog(ThemedDialog):
             msg = "目前無待清理快取"
         self.cache_status_label.setText(msg)
         self.cache_status_label.setVisible(True)
+
+    def _handle_open_logs_dir(self) -> None:
+        log_dir = get_log_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir)))
 
     def _on_accent_swatch_changed(self, hex_color: str) -> None:
         if hex_color and self.adaptive_accent_cb.isChecked():

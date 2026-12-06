@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -30,6 +29,8 @@ from ..config import resolve_app_icon_path
 from ..models import GD_QUALITY_OPTIONS, LyricsStyle
 from ..updater import APP_VERSION
 from .icons import load_rounded_icon_pixmap
+from .lyrics_preview import DualModeLyricsView
+from .quota_widgets import ApiQuotaCapsule, SearchModeCapsuleBar
 from .widgets import (
     AutoFitTableColumns,
     ClipDrawerFrame,
@@ -446,6 +447,11 @@ class _WindowBuilderMixin:
         self.candidate_table.itemSelectionChanged.connect(self._on_candidate_selected)
         self.candidate_table.customContextMenuRequested.connect(self._on_candidate_context_menu)
 
+        self.search_mode_bar = SearchModeCapsuleBar()
+        self.search_mode_bar.mode_changed.connect(self._on_gd_search_mode_changed)
+        self.search_mode_bar.import_json_requested.connect(self._prompt_import_gd_json)
+        self.search_mode_bar.json_file_dropped.connect(self._import_gd_json_file)
+
         self.cand_filter_bar = FilterPillBar()
         self.cand_filter_bar.setVisible(False)
         self.cand_table_wrap = TableWithEmptyState(self.candidate_table)
@@ -454,6 +460,7 @@ class _WindowBuilderMixin:
         cand_vbox = QVBoxLayout(cand_pane)
         cand_vbox.setContentsMargins(0, 0, 0, 0)
         cand_vbox.setSpacing(0)
+        cand_vbox.addWidget(self.search_mode_bar)
         cand_vbox.addWidget(self.cand_filter_bar)
         cand_vbox.addWidget(self.cand_table_wrap, 1)
         self.left_table_stack.addWidget(cand_pane)
@@ -826,7 +833,9 @@ class _WindowBuilderMixin:
         lyric_row2.addWidget(self.lyric_offset_spin, 0)
         right_layout.addLayout(lyric_row2)
 
-        self.lyrics_edit = QPlainTextEdit()
+        self.lyrics_view = DualModeLyricsView()
+        self.lyrics_view.seek_requested.connect(self._on_lyrics_preview_seek)
+        self.lyrics_edit = self.lyrics_view.raw_editor
         self.lyrics_edit.setAccessibleName("逐字歌詞編輯區")
         mono = QFont("Cascadia Mono")
         if not mono.exactMatch():
@@ -835,7 +844,7 @@ class _WindowBuilderMixin:
         self.lyrics_edit.setFont(mono)
         self.lyrics_edit.setPlaceholderText("尚無歌詞")
         self.lyrics_edit.textChanged.connect(self._on_lyrics_text_changed)
-        right_layout.addWidget(self.lyrics_edit, 1)
+        right_layout.addWidget(self.lyrics_view, 1)
         insp_outer.addWidget(insp_body, 1)
 
         self.inspector_footer = QFrame()
@@ -935,7 +944,9 @@ class _WindowBuilderMixin:
         sb_row.addWidget(self.speed_label)
         sb_row.addWidget(self.status_label, 1)
         sb_row.addWidget(self.progress_bar)
+        self.api_quota_capsule = ApiQuotaCapsule()
         sb_row.addWidget(self.cancel_btn)
+        sb_row.addWidget(self.api_quota_capsule)
         sb_row.addWidget(self.open_output_btn)
         sb_row.addWidget(self.status_24bit_pill)
         sb_row.addWidget(self.status_preset_pill)

@@ -10,7 +10,6 @@ dependencies = [
     "LDDC @ git+https://github.com/chenmozhijin/LDDC.git@84631e8cd011fcc3f71ca0ae017e2c9758958ffc",
     "httpx[brotli,http2]>=0.27",
     "mutagen>=1.47",
-    "Pillow>=11.0",
 ]
 
 [dependency-groups]
@@ -43,3 +42,16 @@ packages = ["src/music_toolbox"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F"]
+ignore = ["E501", "E402"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/music_toolbox/ui/main_window.py" = ["F401"]
+"tests/*" = ["F401", "F841"]

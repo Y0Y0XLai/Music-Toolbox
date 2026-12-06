@@ -6,14 +6,12 @@ import os
 import threading
 import time
 import zipfile
-from io import BytesIO
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from LDDC.common.models import Artist, LyricInfo, Lyrics, LyricsData, LyricsLine, LyricsType, LyricsWord, SongInfo, Source
-from PIL import Image
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QWheelEvent
 from PySide6.QtWidgets import QApplication, QHeaderView
@@ -21,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QHeaderView
 from music_toolbox import lyrics_service
 from music_toolbox.config import clear_app_caches
 from music_toolbox.gd_client import GDClient
+from music_toolbox.image_ops import make_solid_image_bytes
 from music_toolbox.lyrics_service import (
     fetch_best_lyrics,
     find_active_lyric_line,
@@ -53,10 +52,8 @@ def _get_app() -> QApplication:
 
 
 def _make_cover(rgb: tuple[int, int, int] = (40, 120, 210)) -> CoverArt:
-    img = Image.new("RGB", (64, 64), color=rgb)
-    buf = BytesIO()
-    img.save(buf, format="JPEG")
-    return CoverArt(data=buf.getvalue(), mime="image/jpeg", width=64, height=64)
+    data = make_solid_image_bytes(64, 64, rgb, fmt="JPEG")
+    return CoverArt(data=data, mime="image/jpeg", width=64, height=64)
 
 
 def test_gd_client_keepalive_lru_cache_and_cancel() -> None:

@@ -6,15 +6,15 @@ import json
 import os
 import sys
 import threading
-from io import BytesIO
 from pathlib import Path
 
 import certifi
-from PIL import Image
 from PySide6.QtGui import QFont, QIcon, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from .config import get_app_root, load_settings, resolve_app_icon_path
+from .image_ops import make_solid_image_bytes, validate_and_probe_image
+from .logging_setup import setup_logging
 from .single_instance import SingleInstanceGuard
 from .ui.main_window import MainWindow
 from .ui.theme import (
@@ -61,16 +61,23 @@ def _parse_smoke_args(args: list[str]) -> tuple[bool, Path | None]:
 
 
 def _verify_image_pipeline() -> bool:
-    """Verify bundled Pillow JPEG/PNG and Qt QPixmap codecs inside frozen builds."""
+    """Verify bundled pure-Qt JPEG/PNG image codecs and QPixmap loading inside frozen builds."""
     try:
-        buf_jpg = BytesIO()
-        buf_png = BytesIO()
-        sample = Image.new("RGB", (64, 64), color=(220, 68, 55))
-        sample.save(buf_jpg, format="JPEG", quality=90)
-        sample.save(buf_png, format="PNG")
-        accent = extract_cover_accent(buf_jpg.getvalue(), is_dark=False)
+        jpg_bytes = make_solid_image_bytes(64, 64, (220, 68, 55), fmt="JPEG", quality=90)
+        png_bytes = make_solid_image_bytes(64, 64, (220, 68, 55), fmt="PNG")
+        jpg_fmt, _, jw, jh = validate_and_probe_image(jpg_bytes)
+        png_fmt, _, pw, ph = validate_and_probe_image(png_bytes)
+        accent = extract_cover_accent(jpg_bytes, is_dark=False)
         pix = QPixmap()
-        return accent.startswith("#") and pix.loadFromData(buf_jpg.getvalue()) and not pix.isNull()
+        return (
+            jpg_fmt == "JPEG"
+            and png_fmt == "PNG"
+            and (jw, jh) == (64, 64)
+            and (pw, ph) == (64, 64)
+            and accent.startswith("#")
+            and pix.loadFromData(jpg_bytes)
+            and not pix.isNull()
+        )
     except Exception:
         return False
 
@@ -78,6 +85,7 @@ def _verify_image_pipeline() -> bool:
 def main(argv: list[str] | None = None) -> int:
     cli_args = list(argv) if argv is not None else list(sys.argv[1:])
     smoke, report_path = _parse_smoke_args(cli_args)
+    setup_logging(install_excepthook=not smoke)
 
     guard: SingleInstanceGuard | None = None
     if not smoke and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":

@@ -2,30 +2,35 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import os
 import struct
 import sys
 import wave
-from io import BytesIO
 from pathlib import Path
 
 import pytest
-from PIL import Image
-
 from mutagen.flac import FLAC
 
 from music_toolbox.config import load_settings, save_settings
+from music_toolbox.image_ops import (
+    inspect_image_header,
+    make_rgba_noise_png_bytes,
+    make_solid_image_bytes,
+)
 from music_toolbox.models import AppSettings, CoverArt
 from music_toolbox.tagger import embed_all_metadata, prepare_cover_bytes, verify_embedded_file
 
+_SAMPLE_PROGRESSIVE_JPEG = base64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wgARCAAgACADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAT/xAAWAQEBAQAAAAAAAAAAAAAAAAAAAgb/2gAMAwEAAhADEAAAAZBeoAAA/8QAFBABAAAAAAAAAAAAAAAAAAAAQP/aAAgBAQABBQIH/8QAFBEBAAAAAAAAAAAAAAAAAAAAIP/aAAgBAwEBPwEf/8QAFBEBAAAAAAAAAAAAAAAAAAAAIP/aAAgBAgEBPwEf/8QAFBABAAAAAAAAAAAAAAAAAAAAQP/aAAgBAQAGPwIH/8QAFBABAAAAAAAAAAAAAAAAAAAAQP/aAAgBAQABPyEH/9oADAMBAAIAAwAAABDzzzz/xAAUEQEAAAAAAAAAAAAAAAAAAAAg/9oACAEDAQE/EB//xAAUEQEAAAAAAAAAAAAAAAAAAAAg/9oACAECAQE/EB//xAAUEAEAAAAAAAAAAAAAAAAAAABA/9oACAEBAAE/EAf/2Q==")
+_SAMPLE_CMYK_JPEG = base64.b64decode("/9j/7gAOQWRvYmUAZAAAAAAA/9sAQwAGBAUGBQQGBgUGBwcGCAoQCgoJCQoUDg8MEBcUGBgXFBYWGh0lHxobIxwWFiAsICMmJykqKRkfLTAtKDAlKCko/8AAFAgAIAAgBEMRAE0RAFkRAEsRAP/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/aAA4EQwBNAFkASwAAPwD6przivHq+qaKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK//2Q==")
+_SAMPLE_WEBP = base64.b64decode("UklGRkgAAABXRUJQVlA4IDwAAABQAwCdASogACAAPm00lkekIyIhKAgAgA2JZQDLWoAAYt/sAAD7jv9CjZRMU//6aR/xpH/GkfKmah/oAAA=")
+
 
 def _make_cover(width: int, height: int, fmt: str = "JPEG") -> CoverArt:
-    img = Image.new("RGB", (width, height), color=(40, 120, 210))
-    buf = BytesIO()
-    img.save(buf, format=fmt)
+    data = make_solid_image_bytes(width, height, (40, 120, 210), fmt=fmt)
     mime = "image/png" if fmt == "PNG" else ("image/webp" if fmt == "WEBP" else "image/jpeg")
-    return CoverArt(data=buf.getvalue(), mime=mime, width=width, height=height)
+    return CoverArt(data=data, mime=mime, width=width, height=height)
 
 
 def _write_minimal_flac(path: Path, sr: int = 48000, bps: int = 24) -> None:
@@ -182,10 +187,7 @@ def test_atomic_error_leaves_original_untouched(tmp_path: Path) -> None:
 
 
 def test_prepare_cover_compresses_oversized_png_under_byte_limit() -> None:
-    noise = Image.frombytes("RGBA", (1200, 1200), os.urandom(1200 * 1200 * 4))
-    buf = BytesIO()
-    noise.save(buf, format="PNG")
-    raw_png = buf.getvalue()
+    raw_png = make_rgba_noise_png_bytes(1200, 1200, os.urandom(1200 * 1200 * 4))
     assert len(raw_png) > 1_500_000
 
     out_bytes, mime, w, h = prepare_cover_bytes(raw_png, "image/png")
@@ -230,10 +232,8 @@ def test_embedded_flac_with_oversized_png_remains_playable_in_windows_mf(tmp_pat
     dest = tmp_path / "embedded.flac"
     _write_playable_silent_flac(src)
 
-    noise = Image.frombytes("RGBA", (1200, 1200), os.urandom(1200 * 1200 * 4))
-    buf = BytesIO()
-    noise.save(buf, format="PNG")
-    cover = CoverArt(data=buf.getvalue(), mime="image/png", width=1200, height=1200)
+    raw_png = make_rgba_noise_png_bytes(1200, 1200, os.urandom(1200 * 1200 * 4))
+    cover = CoverArt(data=raw_png, mime="image/png", width=1200, height=1200)
 
     embed_all_metadata(
         src,
@@ -265,10 +265,7 @@ def test_preserve_original_cover_embeds_oversized_png_verbatim_and_persists_sett
     dest = tmp_path / "raw_cover.flac"
     _write_playable_silent_flac(src)
 
-    noise = Image.frombytes("RGBA", (1200, 1200), os.urandom(1200 * 1200 * 4))
-    buf = BytesIO()
-    noise.save(buf, format="PNG")
-    raw_png = buf.getvalue()
+    raw_png = make_rgba_noise_png_bytes(1200, 1200, os.urandom(1200 * 1200 * 4))
     assert len(raw_png) > 4_000_000
 
     cover = CoverArt(data=raw_png, mime="image/png", width=1200, height=1200)
@@ -301,33 +298,29 @@ def test_mp3_and_wav_id3v23_apic_and_cross_format_cover_compatibility(tmp_path: 
     from mutagen.mp3 import MP3
 
     # 1. Progressive JPEG and CMYK JPEG normalize to baseline RGB JPEG when preserve_original=False
-    prog_buf = BytesIO()
-    Image.new("RGB", (600, 600), color=(210, 60, 120)).save(prog_buf, format="JPEG", progressive=True)
-    out_prog, mime_p, _, _ = prepare_cover_bytes(prog_buf.getvalue(), "image/jpeg", preserve_original=False)
+    assert inspect_image_header(_SAMPLE_PROGRESSIVE_JPEG).is_progressive is True
+    out_prog, mime_p, _, _ = prepare_cover_bytes(_SAMPLE_PROGRESSIVE_JPEG, "image/jpeg", preserve_original=False)
     assert mime_p == "image/jpeg"
-    with Image.open(BytesIO(out_prog)) as im_p:
-        assert im_p.mode == "RGB"
-        assert not im_p.info.get("progressive")
+    hdr_p = inspect_image_header(out_prog)
+    assert hdr_p.fmt == "JPEG"
+    assert hdr_p.is_progressive is False
+    assert hdr_p.is_cmyk is False
 
-    cmyk_buf = BytesIO()
-    Image.new("CMYK", (600, 600), color=(0, 180, 200, 0)).save(cmyk_buf, format="JPEG")
-    out_cmyk, mime_c, _, _ = prepare_cover_bytes(cmyk_buf.getvalue(), "image/jpeg", preserve_original=False)
+    assert inspect_image_header(_SAMPLE_CMYK_JPEG).is_cmyk is True
+    out_cmyk, mime_c, _, _ = prepare_cover_bytes(_SAMPLE_CMYK_JPEG, "image/jpeg", preserve_original=False)
     assert mime_c == "image/jpeg"
-    with Image.open(BytesIO(out_cmyk)) as im_c:
-        assert im_c.mode == "RGB"
+    hdr_c = inspect_image_header(out_cmyk)
+    assert hdr_c.fmt == "JPEG"
+    assert hdr_c.is_cmyk is False
 
     # 2. WEBP with preserve_original=True transcodes losslessly to PNG so Windows/Apple/MP4 containers can read it
-    webp_buf = BytesIO()
-    Image.new("RGB", (512, 512), color=(40, 190, 90)).save(webp_buf, format="WEBP")
-    out_webp, mime_w, w_w, h_w = prepare_cover_bytes(webp_buf.getvalue(), "image/webp", preserve_original=True)
-    assert (mime_w, w_w, h_w) == ("image/png", 512, 512)
+    out_webp, mime_w, w_w, h_w = prepare_cover_bytes(_SAMPLE_WEBP, "image/webp", preserve_original=True)
+    assert (mime_w, w_w, h_w) == ("image/png", 32, 32)
     assert out_webp[:8] == b"\x89PNG\r\n\x1a\n"
 
     # 3. MP3 and WAV write ID3v2.3 (not ID3v2.4) with APIC(encoding=0, desc="") and UTF-16 text frames
-    noise = Image.frombytes("RGBA", (1200, 1200), os.urandom(1200 * 1200 * 4))
-    png_buf = BytesIO()
-    noise.save(png_buf, format="PNG")
-    compressed_cover = CoverArt(data=png_buf.getvalue(), mime="image/png", width=1200, height=1200)
+    raw_png = make_rgba_noise_png_bytes(1200, 1200, os.urandom(1200 * 1200 * 4))
+    compressed_cover = CoverArt(data=raw_png, mime="image/png", width=1200, height=1200)
 
     mp3_src = tmp_path / "src.mp3"
     mp3_out = tmp_path / "out.mp3"
@@ -405,7 +398,7 @@ def test_mp3_and_wav_id3v23_apic_and_cross_format_cover_compatibility(tmp_path: 
         flac_src = tmp_path / "src.flac"
         flac_out = tmp_path / "out_webp.flac"
         _write_minimal_flac(flac_src)
-        webp_cover = CoverArt(data=webp_buf.getvalue(), mime="image/webp", width=512, height=512)
+        webp_cover = CoverArt(data=_SAMPLE_WEBP, mime="image/webp", width=32, height=32)
         embed_all_metadata(
             flac_src,
             flac_out,

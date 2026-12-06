@@ -5,10 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import re
-import shutil
-import tempfile
 import unicodedata
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +17,15 @@ from mutagen.mp4 import MP4, MP4Cover
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
-from PIL import Image
 
+from .image_ops import (
+    encode_qimage,
+    inspect_image_header,
+    load_qimage,
+    scale_down_keep_aspect,
+    to_rgb_qimage,
+)
+from .io_utils import atomic_copy_and_transform
 from .models import CoverArt
 
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -33,20 +37,6 @@ def sanitize_filename(name: str) -> str:
     return cleaned or "untitled"
 
 
-def _to_rgb_image(img: Image.Image) -> Image.Image:
-    """Convert any image mode (including RGBA/LA/PA transparency) cleanly to RGB over white."""
-    if img.mode == "RGB":
-        return img
-    if img.mode == "P" and "transparency" in img.info:
-        img = img.convert("RGBA")
-    if "A" in img.mode:
-        rgba = img.convert("RGBA")
-        bg = Image.new("RGB", rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=rgba.getchannel("A"))
-        return bg
-    return img.convert("RGB")
-
-
 def prepare_cover_bytes(
     raw_bytes: bytes,
     mime: str | None = None,
@@ -54,65 +44,64 @@ def prepare_cover_bytes(
     max_bytes: int = 1_500_000,
     preserve_original: bool = False,
 ) -> tuple[bytes, str, int, int]:
-    """Validate cover image; normalize to player-safe JPEG/PNG and shrink unless preserve_original is True."""
-    with Image.open(BytesIO(raw_bytes)) as img:
-        img.load()
-        width, height = img.size
-        src_fmt = (img.format or "").upper()
-        is_jpeg = src_fmt in ("JPEG", "JPG")
-        is_png = src_fmt == "PNG"
+    """Validate cover image via pure Qt; normalize to player-safe JPEG/PNG unless preserve_original is True."""
+    hdr = inspect_image_header(raw_bytes)
+    img = load_qimage(raw_bytes)
+    width, height = img.width(), img.height()
+    src_fmt = hdr.fmt
+    if not src_fmt and mime:
+        m_low = mime.lower()
+        if "png" in m_low:
+            src_fmt = "PNG"
+        elif "jpeg" in m_low or "jpg" in m_low:
+            src_fmt = "JPEG"
+        elif "webp" in m_low:
+            src_fmt = "WEBP"
+    is_jpeg = src_fmt in ("JPEG", "JPG")
+    is_png = src_fmt == "PNG"
 
-        if preserve_original:
-            if is_jpeg or is_png:
-                raw_mime = "image/png" if is_png else "image/jpeg"
-                return raw_bytes, raw_mime, width, height
-            # Windows Explorer / Media Player / MP4 atoms cannot decode WEBP/GIF inside audio tags;
-            # transcode losslessly to PNG to preserve full resolution and quality.
-            png_buf = BytesIO()
-            img.save(png_buf, format="PNG")
-            return png_buf.getvalue(), "image/png", width, height
+    if preserve_original:
+        if is_jpeg or is_png:
+            raw_mime = "image/png" if is_png else "image/jpeg"
+            return raw_bytes, raw_mime, width, height
+        # Windows Explorer / Media Player / MP4 atoms cannot decode WEBP/GIF inside audio tags;
+        # transcode losslessly to PNG to preserve full resolution and quality.
+        png_bytes = encode_qimage(img, fmt="PNG")
+        return png_bytes, "image/png", width, height
 
-        needs_resize = max(width, height) > max_dim
-        needs_convert = not (is_jpeg or is_png)
-        needs_shrink = len(raw_bytes) > max_bytes
-        # Baseline RGB JPEG avoids decoder failures on progressive or CMYK JPEGs in Windows/hardware players.
-        needs_jpeg_compat = is_jpeg and (bool(img.info.get("progressive")) or img.mode != "RGB")
+    needs_resize = max(width, height) > max_dim
+    needs_convert = not (is_jpeg or is_png)
+    needs_shrink = len(raw_bytes) > max_bytes
+    # Baseline RGB JPEG avoids decoder failures on progressive or CMYK JPEGs in Windows/hardware players.
+    needs_jpeg_compat = is_jpeg and (hdr.is_progressive or hdr.is_cmyk)
 
-        if not needs_resize and not needs_convert and not needs_shrink and not needs_jpeg_compat:
-            out_mime = "image/png" if is_png else "image/jpeg"
-            return raw_bytes, out_mime, width, height
+    if not needs_resize and not needs_convert and not needs_shrink and not needs_jpeg_compat:
+        out_mime = "image/png" if is_png else "image/jpeg"
+        return raw_bytes, out_mime, width, height
 
-        working = img.copy()
-        if needs_resize:
-            working.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-        new_w, new_h = working.size
+    working = scale_down_keep_aspect(img, max_dim) if needs_resize else img
+    new_w, new_h = working.width(), working.height()
 
-        if is_png and not needs_convert:
-            png_buf = BytesIO()
-            working.save(png_buf, format="PNG", optimize=True)
-            png_bytes = png_buf.getvalue()
-            if len(png_bytes) <= max_bytes:
-                return png_bytes, "image/png", new_w, new_h
+    if is_png and not needs_convert:
+        png_bytes = encode_qimage(working, fmt="PNG")
+        if len(png_bytes) <= max_bytes:
+            return png_bytes, "image/png", new_w, new_h
 
-        rgb_img = _to_rgb_image(working)
-        best_bytes = b""
-        best_size = rgb_img.size
+    rgb_img = to_rgb_qimage(working)
+    best_bytes = b""
+    best_size = (rgb_img.width(), rgb_img.height())
 
-        for dim_cap in (None, 1400, 1000):
-            candidate = rgb_img
-            if dim_cap is not None and max(candidate.size) > dim_cap:
-                candidate = rgb_img.copy()
-                candidate.thumbnail((dim_cap, dim_cap), Image.Resampling.LANCZOS)
-            for quality in (92, 85, 78, 70):
-                jpg_buf = BytesIO()
-                candidate.save(jpg_buf, format="JPEG", quality=quality, optimize=True, progressive=False)
-                data = jpg_buf.getvalue()
-                best_bytes = data
-                best_size = candidate.size
-                if len(data) <= max_bytes:
-                    return data, "image/jpeg", best_size[0], best_size[1]
+    for dim_cap in (None, 1400, 1000):
+        candidate = scale_down_keep_aspect(rgb_img, dim_cap) if dim_cap is not None else rgb_img
+        cand_size = (candidate.width(), candidate.height())
+        for quality in (92, 85, 78, 70):
+            data = encode_qimage(candidate, fmt="JPEG", quality=quality)
+            best_bytes = data
+            best_size = cand_size
+            if len(data) <= max_bytes:
+                return data, "image/jpeg", best_size[0], best_size[1]
 
-        return best_bytes, "image/jpeg", best_size[0], best_size[1]
+    return best_bytes, "image/jpeg", best_size[0], best_size[1]
 
 
 def load_cover_from_file(path: Path) -> CoverArt:
@@ -136,10 +125,8 @@ def _make_flac_picture(cover: CoverArt, preserve_original: bool = False) -> Pict
         preserve_original=preserve_original,
     )
     depth = 24
-    if mime == "image/png":
-        with Image.open(BytesIO(pic_bytes)) as pic_img:
-            if pic_img.mode in ("RGBA", "LA"):
-                depth = 32
+    if mime == "image/png" and inspect_image_header(pic_bytes).has_alpha:
+        depth = 32
     pic = Picture()
     pic.type = 3  # Front cover
     pic.mime = mime
@@ -455,18 +442,7 @@ def embed_all_metadata(
     if not src_audio_path.is_file():
         raise FileNotFoundError(f"找不到來源音訊檔: {src_audio_path}")
 
-    dest_audio_path.parent.mkdir(parents=True, exist_ok=True)
-    suffix = dest_audio_path.suffix or src_audio_path.suffix
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".mtb_tmp_",
-        suffix=suffix,
-        dir=dest_audio_path.parent,
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-
-    try:
-        shutil.copyfile(src_audio_path, tmp_path)
+    def _transform(tmp_path: Path) -> None:
         _embed_into_path(
             tmp_path,
             title=unicodedata.normalize("NFC", title).strip(),
@@ -486,9 +462,5 @@ def embed_all_metadata(
                 raise ValueError(
                     f"FLAC 中繼資料過大 ({meta_bytes} bytes)，超出播放器相容上限，已中止覆寫"
                 )
-        os.replace(tmp_path, dest_audio_path)
-        return dest_audio_path
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+
+    return atomic_copy_and_transform(src_audio_path, dest_audio_path, _transform, prefix=".mtb_tmp_")

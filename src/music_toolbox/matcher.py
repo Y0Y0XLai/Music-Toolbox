@@ -86,7 +86,6 @@ _TRAD_TO_SIMP = str.maketrans(
         "會": "会",
         "翻": "翻",
         "演": "演",
-        "會": "会",
         "歲": "岁",
         "還": "还",
         "邊": "边",
@@ -170,6 +169,27 @@ _BENIGN_WORDS = {
     "数字专辑",
 }
 
+SOURCE_QUALITY_PRIORITY: dict[str, int] = {
+    "qobuz": 50,
+    "tidal": 45,
+    "joox": 35,
+    "tencent": 35,
+    "apple": 30,
+    "netease": 25,
+    "kuwo": 20,
+    "spotify": 15,
+    "ytmusic": 10,
+    "bilibili": 5,
+}
+
+
+def source_quality_priority(source: str) -> int:
+    """Return high-res tie-breaker priority for a GD source (Qobuz > Tidal > JOOX/QQ > NetEase)."""
+    base = str(source or "").strip().lower()
+    if base.endswith("_album"):
+        base = base[:-6]
+    return SOURCE_QUALITY_PRIORITY.get(base, 0)
+
 
 def normalize_text(text: str) -> str:
     """Normalize text with NFKC, lowercase, CJK variant folding, and collapsed whitespace."""
@@ -248,10 +268,8 @@ def _title_similarity(query_title: str, candidate_title: str) -> float:
     if q_compact == c_compact:
         return 100.0
 
-    # Handle queries that include both artist and title when expected_title wasn't split
     seq = max(_sim_ratio(q_norm, c_norm), _sim_ratio(q_compact, c_compact)) * 100.0
     if q_compact in c_compact:
-        # Penalize extra variant or subtitle words proportionally
         len_ratio = len(q_compact) / len(c_compact)
         return max(seq, 72.0 + 25.0 * len_ratio)
     if c_compact in q_compact:
@@ -314,7 +332,6 @@ def score_gd_candidate(
         artist_score = _artist_similarity(expected_artist, track.artists)
         score = title_score * 0.65 + artist_score * 0.35
     else:
-        # Reward if query explicitly contains one of the candidate's artist names
         q_compact = normalize_compact(query)
         artist_bonus = 0.0
         for art in track.artists:
@@ -331,7 +348,6 @@ def score_gd_candidate(
     if penalized:
         score -= 40.0
 
-    # Slight preference for cleaner original track when title scores tie (no extra subtitle)
     if not penalized and normalize_compact(strip_benign_edition(track.name)) == normalize_compact(title_target):
         score += 5.0
 
@@ -369,7 +385,6 @@ def is_same_song(a: GDTrack, b: GDTrack) -> bool:
     if not _artists_overlap(a, b):
         return False
 
-    # Never pair a studio recording with a Remix/Live/Cover/Instrumental
     if detect_variant_tokens(a.name) != detect_variant_tokens(b.name):
         return False
 
@@ -386,20 +401,21 @@ def is_same_song(a: GDTrack, b: GDTrack) -> bool:
 
 
 def select_best_audio_candidate(candidates: list[GDTrack], strict_24bit: bool) -> GDTrack | None:
-    """Pick the highest-quality, then largest-file candidate among verified same-song counterparts."""
+    """Pick the highest-quality, then top-source-priority, then largest-file candidate."""
     valid = [c for c in candidates if c.audio_url and c.quality is not None]
     if strict_24bit:
         valid = [c for c in valid if c.quality is not None and c.quality.is_24bit_lossless]
     if not valid:
         return None
 
-    def _rank_key(track: GDTrack) -> tuple[int, int, int, int]:
+    def _rank_key(track: GDTrack) -> tuple[int, int, int, int, int]:
         q = track.quality
         assert q is not None
         tier = 2 if q.is_24bit_lossless else (1 if q.is_flac else 0)
         return (
             tier,
             q.sample_rate_hz or 0,
+            source_quality_priority(track.source),
             q.total_bytes or 0,
             q.reported_br or 0,
         )

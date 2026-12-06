@@ -8,10 +8,9 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
-from io import BytesIO
 from pathlib import Path
 
-from PIL import Image
+from ..image_ops import sample_rgb_pixels
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import QApplication
@@ -480,9 +479,7 @@ def extract_cover_accent(cover_bytes: bytes | None, *, is_dark: bool) -> str:
     if not cover_bytes:
         return fallback
     try:
-        with Image.open(BytesIO(cover_bytes)) as img:
-            small = img.convert("RGB").resize((32, 32), Image.Resampling.BILINEAR)
-            pixels = list(small.get_flattened_data()) if hasattr(small, "get_flattened_data") else list(small.getdata())
+        pixels = sample_rgb_pixels(cover_bytes, size=32)
     except Exception:
         return fallback
 
@@ -554,25 +551,16 @@ def build_qt_palette(pal: ThemePalette) -> QPalette:
     return qt_pal
 
 
-def build_app_qss(
+@lru_cache(maxsize=16)
+def build_static_base_qss(
     *,
     is_dark: bool,
-    accent_hex: str | None = None,
     preset: str = "default",
     base_font_px: int = 12,
 ) -> str:
-    """Build cohesive Apple-inspired Qt stylesheet for the selected theme, preset, and font scale."""
-    pal = resolve_theme_palette(is_dark=is_dark, preset=preset, accent_hex=accent_hex)
+    """Build and cache the accent-independent structural QSS for a theme preset and font scale."""
+    pal = resolve_theme_palette(is_dark=is_dark, preset=preset)
     fs = 14 if base_font_px == 14 else 12
-    accent = pal.accent
-    accent_fg = accent_fg_hex(accent)
-    accent_hover = _darken_hex(accent, 0.88)
-    accent_pressed = _darken_hex(accent, 0.78)
-    accent_disabled = _tint_rgba(accent, 0.45)
-    accent_tint = _tint_rgba(accent, 0.14 if pal.is_dark else 0.09)
-    row_sel = _tint_rgba(accent, 0.24 if pal.is_dark else 0.14)
-    row_sel_inactive = _tint_rgba(accent, 0.18 if pal.is_dark else 0.10)
-    row_sel_fg = pal.text
 
     if pal.is_dark:
         hi_res_bg, hi_res_fg, hi_res_bd, hi_res_hover = "#064E3B", "#6EE7B7", "#059669", "#09634B"
@@ -580,24 +568,20 @@ def build_app_qss(
         neutral_bg, neutral_fg, neutral_bd = pal.surface2, pal.muted, pal.border
         restored_bg, restored_fg, restored_bd = "#134E4A", "#5EEAD4", "#0D9488"
         line_bg, line_fg, line_bd = "#1E3A8A", "#BFDBFE", "#2563EB"
-        diff_bg, diff_fg, diff_bd = _tint_rgba(accent, 0.14), pal.text, _tint_rgba(accent, 0.40)
         slider_groove = pal.border
         disabled_bg = pal.chrome
         disabled_fg = pal.text_tertiary
         popup_bg = pal.surface2
-        popup_border = accent
     else:
         hi_res_bg, hi_res_fg, hi_res_bd, hi_res_hover = "#DCFCE7", "#166534", "#86EFAC", "#BBF7D0"
         std_bg, std_fg, std_bd, std_hover = "#FEF3C7", "#92400E", "#FCD34D", "#FDE68A"
         neutral_bg, neutral_fg, neutral_bd = pal.surface2, pal.muted, pal.border
         restored_bg, restored_fg, restored_bd = "#CCFBF1", "#115E59", "#5EEAD4"
         line_bg, line_fg, line_bd = "#DBEAFE", "#1E40AF", "#93C5FD"
-        diff_bg, diff_fg, diff_bd = _tint_rgba(accent, 0.08), pal.text, _tint_rgba(accent, 0.28)
         slider_groove = "#D1D5DB"
         disabled_bg = pal.surface2
         disabled_fg = pal.text_tertiary
         popup_bg = pal.card
-        popup_border = pal.border
 
     r_sm = pal.radius_sm
     r_md = pal.radius_md
@@ -606,8 +590,6 @@ def build_app_qss(
     chevron_up = _qss_icon_url("chevron_up", pal.muted)
     chevron_down_dis = _qss_icon_url("chevron_down", pal.text_tertiary)
     chevron_up_dis = _qss_icon_url("chevron_up", pal.text_tertiary)
-    check_url = _qss_icon_url("check", accent_fg)
-    radio_dot_url = _qss_icon_url("radio_dot", accent_fg)
 
     return f"""
 QWidget {{
@@ -667,12 +649,7 @@ QLabel#NavTitle[collapsed="true"] {{
     font-size: 12px;
     font-weight: 500;
 }}
-QLabel#NavTitle[active="true"] {{
-    color: {accent};
-}}
 QPushButton#NavBtn QLabel#NavBadge, QPushButton#NavBtn:checked QLabel#NavBadge {{
-    background-color: {accent_tint};
-    color: {accent};
     border-radius: {r_md}px;
     padding: 0px 8px;
     font-size: 12px;
@@ -682,24 +659,44 @@ QFrame#FilterPillBar {{
     background-color: {pal.bg};
     border-bottom: 1px solid {pal.hairline};
 }}
-QPushButton#FilterPill {{
+QFrame#SearchModeCapsuleBar {{
+    background-color: {pal.bg};
+    border-bottom: 1px solid {pal.hairline};
+}}
+QPushButton#FilterPill, QPushButton#ModePillBtn {{
     background-color: transparent;
     color: {pal.muted};
     border: 1px solid transparent;
     border-radius: {r_md}px;
-    padding: 0px 6px;
-    min-height: 26px;
-    max-height: 26px;
+    padding: 0px 8px;
+    min-height: 24px;
+    max-height: 24px;
     font-size: 12px;
     font-weight: 500;
 }}
-QPushButton#FilterPill:hover {{
+QPushButton#FilterPill {{
+    padding: 0px 6px;
+    min-height: 26px;
+    max-height: 26px;
+}}
+QPushButton#FilterPill:hover, QPushButton#ModePillBtn:hover {{
     background-color: {pal.nav_hover};
     color: {pal.text};
 }}
-QPushButton#FilterPill:checked {{
-    background-color: {accent_tint};
-    color: {accent};
+QPushButton#ModeImportBtn {{
+    background-color: {pal.card};
+    color: {pal.muted};
+    border: 1px solid {pal.border};
+    border-radius: {r_md}px;
+    padding: 0px 8px;
+    min-height: 24px;
+    max-height: 24px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#ModeImportBtn:hover {{
+    background-color: {pal.hover};
+    color: {pal.text};
 }}
 QFrame#EmptyStatePane {{
     background-color: {pal.bg};
@@ -730,9 +727,6 @@ QFrame#ToolbarSearchBox {{
     background-color: {pal.card};
     border: 1px solid {pal.border};
     border-radius: {r_md}px;
-}}
-QFrame#ToolbarSearchBox[focused="true"] {{
-    border-color: {accent};
 }}
 QPushButton#SearchBoxIconBtn {{
     background-color: transparent;
@@ -788,14 +782,6 @@ QPushButton#StatusPillBtn:hover {{
 QPushButton#StatusPillBtn:pressed {{
     background-color: {pal.nav_selected};
 }}
-QPushButton#StatusPillBtn[active="true"] {{
-    background-color: {accent_tint};
-    color: {accent};
-}}
-QPushButton#StatusPillBtn[active="true"]:hover {{
-    background-color: {accent_tint};
-    color: {accent};
-}}
 QPushButton#StatusCancelBtn {{
     background-color: {pal.card};
     color: {pal.text};
@@ -810,19 +796,12 @@ QPushButton#StatusCancelBtn:hover {{
     background-color: {pal.hover};
 }}
 QPushButton#StatusUpdateBtn {{
-    background-color: {accent_tint};
-    color: {accent};
-    border: 1px solid {accent};
     border-radius: {r_md}px;
     padding: 0px 8px;
     min-height: 22px;
     max-height: 22px;
     font-size: 12px;
     font-weight: 600;
-}}
-QPushButton#StatusUpdateBtn:hover {{
-    background-color: {accent};
-    color: {accent_fg};
 }}
 QPushButton#MoreTagsToggle {{
     background-color: {pal.surface2};
@@ -843,7 +822,6 @@ QPushButton#MoreTagsToggle:hover {{
 QPushButton#MoreTagsToggle:checked {{
     background-color: {pal.card};
     border-color: {pal.border};
-    color: {accent};
 }}
 
 /* --- Unified 32px Inputs, Combos, Spinners & Tables --- */
@@ -855,8 +833,6 @@ QLineEdit, QComboBox, QDoubleSpinBox {{
     padding: 0px 8px;
     min-height: 30px;
     max-height: 30px;
-    selection-background-color: {accent};
-    selection-color: {accent_fg};
 }}
 QPlainTextEdit {{
     background-color: {pal.card};
@@ -864,8 +840,6 @@ QPlainTextEdit {{
     border: 1px solid {pal.border};
     border-radius: {r_md}px;
     padding: 8px;
-    selection-background-color: {accent};
-    selection-color: {accent_fg};
 }}
 QComboBox {{
     combobox-popup: 0;
@@ -878,8 +852,6 @@ QComboBox QLineEdit {{
     padding: 0px;
     min-height: 0px;
     max-height: 16777215px;
-    selection-background-color: {accent};
-    selection-color: {accent_fg};
 }}
 QComboBox::drop-down {{
     subcontrol-origin: border;
@@ -934,13 +906,6 @@ QComboBox:disabled, QDoubleSpinBox:disabled, QLineEdit:disabled {{
     background-color: {disabled_bg};
     border-color: {pal.hairline};
 }}
-QLineEdit[fieldChanged="true"] {{
-    background-color: {accent_tint};
-    border-color: {accent};
-}}
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus {{
-    border-color: {accent};
-}}
 QFrame#ComboPopupContainer {{
     background: transparent;
     border: none;
@@ -948,12 +913,9 @@ QFrame#ComboPopupContainer {{
 QComboBox QAbstractItemView {{
     background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {popup_border};
     border-radius: {r_md}px;
     padding: 4px;
     outline: 0;
-    selection-background-color: {accent};
-    selection-color: {accent_fg};
 }}
 QComboBox QAbstractItemView::item {{
     min-height: 28px;
@@ -965,12 +927,6 @@ QComboBox QAbstractItemView::item {{
 QComboBox QAbstractItemView::item:hover {{
     background-color: {pal.nav_hover};
     color: {pal.text};
-}}
-QComboBox QAbstractItemView::item:selected,
-QComboBox QAbstractItemView::item:selected:active,
-QComboBox QAbstractItemView::item:selected:!active {{
-    background-color: {accent};
-    color: {accent_fg};
 }}
 QComboBox#CompactCombo {{
     padding: 0px 28px 0px 8px;
@@ -1011,22 +967,11 @@ QTableWidget {{
     border: none;
     gridline-color: transparent;
     alternate-background-color: {pal.card};
-    selection-background-color: {row_sel};
-    selection-color: {row_sel_fg};
     outline: 0;
 }}
 QTableWidget::item {{
     border-bottom: 1px solid {pal.hairline};
     padding: 4px 8px;
-}}
-QTableWidget::item:selected,
-QTableWidget::item:selected:active {{
-    background-color: {row_sel};
-    color: {row_sel_fg};
-}}
-QTableWidget::item:selected:!active {{
-    background-color: {row_sel_inactive};
-    color: {row_sel_fg};
 }}
 QHeaderView::section {{
     background-color: {pal.bg};
@@ -1087,33 +1032,6 @@ QPushButton#BatchActionBtn:disabled {{
     color: {disabled_fg};
     background-color: {disabled_bg};
     border-color: {pal.hairline};
-}}
-QPushButton#BatchActionBtn[ctaRole="primary"] {{
-    background-color: {accent};
-    color: {accent_fg};
-    border: 1px solid transparent;
-    font-weight: 600;
-}}
-QPushButton#BatchActionBtn[ctaRole="primary"]:hover {{
-    background-color: {accent_hover};
-}}
-QPushButton#BatchActionBtn[ctaRole="primary"]:pressed {{
-    background-color: {accent_pressed};
-}}
-QPushButton#BatchActionBtn[ctaRole="primary"]:disabled {{
-    background-color: {accent_disabled};
-    color: {accent_fg};
-    border-color: transparent;
-}}
-QPushButton#BatchActionBtn[ctaRole="soft"] {{
-    background-color: {accent_tint};
-    color: {accent};
-    border: 1px solid {accent};
-    font-weight: 600;
-}}
-QPushButton#BatchActionBtn[ctaRole="soft"]:hover {{
-    background-color: {accent};
-    color: {accent_fg};
 }}
 QPushButton#BatchActionBtn[ctaRole="soft"]:disabled {{
     color: {disabled_fg};
@@ -1188,24 +1106,12 @@ QPushButton#InlineBtn {{
     border-radius: {r_md}px;
 }}
 QPushButton#PrimaryButton {{
-    background-color: {accent};
-    color: {accent_fg};
     border: 1px solid transparent;
     border-radius: {r_md}px;
     padding: 0px 12px;
     min-height: 30px;
     max-height: 30px;
     font-weight: 600;
-}}
-QPushButton#PrimaryButton:hover {{
-    background-color: {accent_hover};
-}}
-QPushButton#PrimaryButton:pressed {{
-    background-color: {accent_pressed};
-}}
-QPushButton#PrimaryButton:disabled {{
-    background-color: {accent_disabled};
-    color: {accent_fg};
 }}
 
 /* --- Badges & Cards --- */
@@ -1222,7 +1128,6 @@ QLabel#SectionHeader {{
     font-weight: 600;
 }}
 QLabel#SpeedLabel {{
-    color: {accent};
     font-size: 12px;
     font-weight: 500;
 }}
@@ -1231,9 +1136,6 @@ QLabel#SpeedLabel[idle="true"] {{
     font-weight: 500;
 }}
 QLabel#TagDiffBanner {{
-    background-color: {diff_bg};
-    color: {diff_fg};
-    border: 1px solid {diff_bd};
     border-radius: {r_md}px;
     padding: 4px 8px;
     font-size: 12px;
@@ -1359,11 +1261,9 @@ QFrame#PreviewBar QSlider::groove:horizontal {{
     border-radius: {r_sm}px;
 }}
 QFrame#PreviewBar QSlider::sub-page:horizontal {{
-    background: {accent};
     border-radius: {r_sm}px;
 }}
 QFrame#PreviewBar QSlider::handle:horizontal {{
-    background: {accent};
     border: 2px solid {pal.surface2};
     width: 12px;
     height: 12px;
@@ -1377,7 +1277,6 @@ QProgressBar#SlimProgress {{
     height: 4px;
 }}
 QProgressBar#SlimProgress::chunk {{
-    background-color: {accent};
     border-radius: {r_sm}px;
 }}
 QProgressBar#UpdateProgress {{
@@ -1387,7 +1286,6 @@ QProgressBar#UpdateProgress {{
     height: 8px;
 }}
 QProgressBar#UpdateProgress::chunk {{
-    background-color: {accent};
     border-radius: {r_sm}px;
 }}
 
@@ -1399,7 +1297,6 @@ QFrame#DropOverlay {{
 QFrame#DropOverlayCard {{
     background-color: {pal.card};
     color: {pal.text};
-    border: 2px dashed {accent};
     border-radius: {r_lg}px;
 }}
 QFrame#CoverLightboxCard {{
@@ -1410,12 +1307,9 @@ QFrame#CoverLightboxCard {{
 QListView {{
     background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {popup_border};
     border-radius: {r_md}px;
     padding: 4px;
     outline: 0;
-    selection-background-color: {accent};
-    selection-color: {accent_fg};
 }}
 QListView::item {{
     min-height: 28px;
@@ -1428,11 +1322,28 @@ QListView::item:hover {{
     background-color: {pal.nav_hover};
     color: {pal.text};
 }}
-QListView::item:selected,
-QListView::item:selected:active,
-QListView::item:selected:!active {{
-    background-color: {accent};
-    color: {accent_fg};
+QListWidget#LyricsPreviewList {{
+    background-color: {pal.card};
+    color: {pal.text};
+    border: 1px solid {pal.border};
+    border-radius: {r_md}px;
+    padding: 8px;
+    outline: 0;
+}}
+QListWidget#LyricsPreviewList::item {{
+    min-height: 0px;
+    padding: 4px 8px;
+    border-radius: {r_sm}px;
+}}
+QListWidget#LyricsPreviewList::item:hover {{
+    background-color: {pal.nav_hover};
+}}
+QLabel#LyricsEmptyLabel {{
+    background-color: {pal.card};
+    color: {pal.muted};
+    border: 1px solid {pal.border};
+    border-radius: {r_md}px;
+    padding: 8px;
 }}
 
 /* --- Settings Dialog & Cards --- */
@@ -1456,7 +1367,6 @@ QPushButton#SettingsNavBtn:hover {{
 }}
 QPushButton#SettingsNavBtn:checked {{
     background-color: {pal.nav_selected};
-    color: {accent};
 }}
 QFrame#SettingsGroupCard {{
     background-color: {pal.card};
@@ -1479,7 +1389,6 @@ QFrame#SettingsRowLast {{
 QToolTip {{
     background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {popup_border};
     border-radius: {r_md}px;
     padding: 5px 9px;
     font-size: {fs}px;
@@ -1487,11 +1396,9 @@ QToolTip {{
 QFrame#ToastBanner {{
     background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {popup_border};
     border-radius: {r_md}px;
 }}
 QFrame#ToastAccentBar {{
-    background-color: {accent};
     border: none;
     border-radius: {r_sm}px;
 }}
@@ -1514,13 +1421,8 @@ QListWidget#PaletteList::item {{
     padding: 8px 12px;
     border-radius: {r_md}px;
 }}
-QListWidget#PaletteList::item:selected {{
-    background-color: {row_sel};
-    color: {pal.text};
-}}
 QFrame#SearchHistoryPopup {{
     background-color: {popup_bg};
-    border: 1px solid {popup_border};
     border-radius: {r_md}px;
 }}
 QFrame#SearchHistoryHeader {{
@@ -1538,7 +1440,6 @@ QPushButton#SearchHistoryClearBtn {{
     font-size: 12px;
 }}
 QPushButton#SearchHistoryClearBtn:hover {{
-    color: {accent};
     background-color: {pal.nav_hover};
 }}
 QListWidget#SearchHistoryList {{
@@ -1557,9 +1458,6 @@ QListWidget#SearchHistoryList::item {{
 QListWidget#SearchHistoryList::item:hover {{
     background-color: {pal.nav_hover};
 }}
-QListWidget#SearchHistoryList::item:selected {{
-    background-color: {row_sel};
-}}
 QPushButton#HistoryRowRemoveBtn {{
     background-color: transparent;
     border: none;
@@ -1576,7 +1474,6 @@ QPushButton#HistoryRowRemoveBtn:hover {{
 QMenu {{
     background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {popup_border};
     border-radius: {r_lg}px;
     padding: 4px;
 }}
@@ -1586,10 +1483,6 @@ QMenu::item {{
 }}
 QMenu::icon {{
     padding-left: 10px;
-}}
-QMenu::item:selected {{
-    background-color: {accent};
-    color: {accent_fg};
 }}
 QMenu::item:disabled {{
     color: {pal.muted};
@@ -1634,17 +1527,9 @@ QCheckBox::indicator, QTableWidget::indicator {{
     border: 1px solid {pal.border};
     background-color: {pal.card};
 }}
-QCheckBox::indicator:hover, QTableWidget::indicator:hover {{
-    border-color: {accent};
-}}
 QCheckBox::indicator:disabled, QTableWidget::indicator:disabled {{
     background-color: {disabled_bg};
     border-color: {pal.hairline};
-}}
-QCheckBox::indicator:checked, QTableWidget::indicator:checked {{
-    background-color: {accent};
-    border: 1px solid {accent};
-    image: url("{check_url}");
 }}
 QRadioButton {{
     background-color: transparent;
@@ -1660,20 +1545,99 @@ QRadioButton::indicator {{
     border: 1px solid {pal.border};
     background-color: {pal.card};
 }}
-QRadioButton::indicator:hover {{
-    border-color: {accent};
-}}
 QRadioButton::indicator:disabled {{
     background-color: {disabled_bg};
     border-color: {pal.hairline};
-}}
-QRadioButton::indicator:checked {{
-    background-color: {accent};
-    border: 1px solid {accent};
-    image: url("{radio_dot_url}");
 }}
 QSplitter::handle {{
     background-color: {pal.hairline};
     width: 1px;
 }}
 """
+
+
+def build_accent_qss(
+    *,
+    is_dark: bool,
+    accent_hex: str | None = None,
+    preset: str = "default",
+) -> str:
+    """Build the complete dynamic accent stylesheet layer so every control matches the active accent."""
+    pal = resolve_theme_palette(is_dark=is_dark, preset=preset, accent_hex=accent_hex)
+    accent = pal.accent
+    accent_fg = accent_fg_hex(accent)
+    accent_hover = _darken_hex(accent, 0.88)
+    accent_pressed = _darken_hex(accent, 0.78)
+    accent_disabled = _tint_rgba(accent, 0.45)
+    accent_tint = _tint_rgba(accent, 0.14 if pal.is_dark else 0.09)
+    row_sel = _tint_rgba(accent, 0.24 if pal.is_dark else 0.14)
+    row_sel_inactive = _tint_rgba(accent, 0.18 if pal.is_dark else 0.10)
+    row_sel_fg = pal.text
+    if pal.is_dark:
+        diff_bg, diff_fg, diff_bd = _tint_rgba(accent, 0.14), pal.text, _tint_rgba(accent, 0.40)
+        popup_border = accent
+    else:
+        diff_bg, diff_fg, diff_bd = _tint_rgba(accent, 0.08), pal.text, _tint_rgba(accent, 0.28)
+        popup_border = pal.border
+    check_url = _qss_icon_url("check", accent_fg)
+    radio_dot_url = _qss_icon_url("radio_dot", accent_fg)
+
+    return f"""
+QLabel#NavTitle[active="true"] {{ color: {accent}; }}
+QPushButton#NavBtn QLabel#NavBadge, QPushButton#NavBtn:checked QLabel#NavBadge {{ background-color: {accent_tint}; color: {accent}; }}
+QPushButton#FilterPill:checked, QPushButton#ModePillBtn:checked {{ background-color: {accent_tint}; color: {accent}; font-weight: 600; }}
+QFrame#ToolbarSearchBox[focused="true"] {{ border-color: {accent}; }}
+QPushButton#StatusPillBtn[active="true"], QPushButton#StatusPillBtn[active="true"]:hover {{ background-color: {accent_tint}; color: {accent}; }}
+QPushButton#StatusUpdateBtn {{ background-color: {accent_tint}; color: {accent}; border: 1px solid {accent}; }}
+QPushButton#StatusUpdateBtn:hover {{ background-color: {accent}; color: {accent_fg}; }}
+QPushButton#MoreTagsToggle:checked {{ color: {accent}; }}
+QLineEdit, QComboBox, QDoubleSpinBox, QPlainTextEdit, QComboBox QLineEdit {{ selection-background-color: {accent}; selection-color: {accent_fg}; }}
+QLineEdit[fieldChanged="true"] {{ background-color: {accent_tint}; border-color: {accent}; }}
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QListWidget#LyricsPreviewList:focus {{ border-color: {accent}; }}
+QComboBox QAbstractItemView {{ border: 1px solid {popup_border}; selection-background-color: {accent}; selection-color: {accent_fg}; }}
+QComboBox QAbstractItemView::item:selected, QComboBox QAbstractItemView::item:selected:active, QComboBox QAbstractItemView::item:selected:!active {{ background-color: {accent}; color: {accent_fg}; }}
+QTableWidget {{ selection-background-color: {row_sel}; selection-color: {row_sel_fg}; }}
+QTableWidget::item:selected, QTableWidget::item:selected:active {{ background-color: {row_sel}; color: {row_sel_fg}; }}
+QTableWidget::item:selected:!active {{ background-color: {row_sel_inactive}; color: {row_sel_fg}; }}
+QPushButton#BatchActionBtn[ctaRole="primary"] {{ background-color: {accent}; color: {accent_fg}; border: 1px solid transparent; font-weight: 600; }}
+QPushButton#BatchActionBtn[ctaRole="primary"]:hover {{ background-color: {accent_hover}; }}
+QPushButton#BatchActionBtn[ctaRole="primary"]:pressed {{ background-color: {accent_pressed}; }}
+QPushButton#BatchActionBtn[ctaRole="primary"]:disabled {{ background-color: {accent_disabled}; color: {accent_fg}; border-color: transparent; }}
+QPushButton#BatchActionBtn[ctaRole="soft"] {{ background-color: {accent_tint}; color: {accent}; border: 1px solid {accent}; font-weight: 600; }}
+QPushButton#BatchActionBtn[ctaRole="soft"]:hover {{ background-color: {accent}; color: {accent_fg}; }}
+QPushButton#PrimaryButton {{ background-color: {accent}; color: {accent_fg}; }}
+QPushButton#PrimaryButton:hover {{ background-color: {accent_hover}; }}
+QPushButton#PrimaryButton:pressed {{ background-color: {accent_pressed}; }}
+QPushButton#PrimaryButton:disabled {{ background-color: {accent_disabled}; color: {accent_fg}; }}
+QLabel#SpeedLabel {{ color: {accent}; }}
+QLabel#TagDiffBanner {{ background-color: {diff_bg}; color: {diff_fg}; border: 1px solid {diff_bd}; }}
+QFrame#PreviewBar QSlider::sub-page:horizontal, QFrame#PreviewBar QSlider::handle:horizontal {{ background: {accent}; }}
+QProgressBar#SlimProgress::chunk, QProgressBar#UpdateProgress::chunk {{ background-color: {accent}; }}
+QFrame#DropOverlayCard {{ border: 2px dashed {accent}; }}
+QListView {{ border: 1px solid {popup_border}; selection-background-color: {accent}; selection-color: {accent_fg}; }}
+QListView::item:selected, QListView::item:selected:active, QListView::item:selected:!active {{ background-color: {accent}; color: {accent_fg}; }}
+QListWidget#LyricsPreviewList {{ border: 1px solid {pal.border}; }}
+QPushButton#SettingsNavBtn:checked {{ color: {accent}; }}
+QToolTip, QFrame#ToastBanner, QFrame#SearchHistoryPopup, QMenu {{ border: 1px solid {popup_border}; }}
+QFrame#ToastAccentBar {{ background-color: {accent}; }}
+QListWidget#PaletteList::item:selected {{ background-color: {row_sel}; color: {pal.text}; }}
+QPushButton#SearchHistoryClearBtn:hover {{ color: {accent}; }}
+QListWidget#SearchHistoryList::item:selected {{ background-color: {row_sel}; }}
+QMenu::item:selected {{ background-color: {accent}; color: {accent_fg}; }}
+QCheckBox::indicator:hover, QTableWidget::indicator:hover, QRadioButton::indicator:hover {{ border-color: {accent}; }}
+QCheckBox::indicator:checked, QTableWidget::indicator:checked {{ background-color: {accent}; border: 1px solid {accent}; image: url("{check_url}"); }}
+QRadioButton::indicator:checked {{ background-color: {accent}; border: 1px solid {accent}; image: url("{radio_dot_url}"); }}
+"""
+
+
+def build_app_qss(
+    *,
+    is_dark: bool,
+    accent_hex: str | None = None,
+    preset: str = "default",
+    base_font_px: int = 12,
+) -> str:
+    """Build cohesive Apple-inspired Qt stylesheet for the selected theme, preset, and font scale."""
+    static_qss = build_static_base_qss(is_dark=is_dark, preset=preset, base_font_px=base_font_px)
+    accent_qss = build_accent_qss(is_dark=is_dark, accent_hex=accent_hex, preset=preset)
+    return f"{static_qss}\n{accent_qss}"

@@ -60,12 +60,9 @@ excludes = [
     "pkg_resources",
     "pip",
     "wheel",
-    "PIL.AvifImagePlugin",
-    "PIL.ImageFont",
-    "PIL.ImageCms",
-    "PIL.ImageTk",
-    "PIL.ImageMorph",
-    "PIL.ImageMath",
+    "PIL",
+    "Pillow",
+    # Keep sqlite3/_sqlite3: LDDC.core.api.lyrics -> diskcache requires sqlite3 at runtime.
     "PySide6.QtQml",
     "PySide6.QtQuick",
     "PySide6.QtQuickWidgets",
@@ -94,7 +91,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=excludes,
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 
 _DROP_BINARY_FRAGMENTS = (
@@ -113,10 +110,6 @@ _DROP_BINARY_FRAGMENTS = (
     "qwbmp.dll",
     "qtuiotouchplugin.dll",
     "qmodernwindowsstyle.dll",
-    "_avif",
-    "_imagingft",
-    "_imagingcms",
-    "_imagingtk",
 )
 
 

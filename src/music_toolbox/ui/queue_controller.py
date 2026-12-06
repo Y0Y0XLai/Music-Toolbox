@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 
 from ..formatting import format_bytes, format_speed
-from ..models import GDQueueItem
+from ..models import GDQueueItem, GDTrack
 from ..task_store import save_task_queue
 from .widgets import (
     ROLE_ICON_COLOR,
@@ -76,7 +76,7 @@ class _QueueMixin:
         pending = sum(1 for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped"))
         self.queue_mode_btn.set_badge_count(count)
         self.queue_status_label.setText(f"佇列：{count} 首" if pending == count else f"佇列：{pending} 待載 / {count} 筆")
-        self.queue_add_btn.setEnabled(not busy and bool(self._candidates))
+        self.queue_add_btn.setEnabled(bool(self._candidates))
         self.queue_start_btn.setEnabled(not busy and pending > 0)
         self.queue_clear_btn.setEnabled(not busy and count > 0)
         self.queue_view_start_btn.setEnabled(not busy and pending > 0)
@@ -156,30 +156,34 @@ class _QueueMixin:
         time_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.queue_table.setItem(row, 4, time_item)
 
-    def _add_selected_to_gd_queue(self, explicit_rows: list[int] | None = None) -> None:
-        if not self._guard_queue_idle():
-            return
-        rows = explicit_rows if explicit_rows is not None else self._selected_candidate_rows()
-        if not rows:
-            return
+    def _add_tracks_to_gd_queue(self, tracks: list[GDTrack], *, candidate_pool: list[GDTrack] | None = None) -> int:
+        """Append tracks to queue tail without blocking active queue downloads, deduplicating by (source, id)."""
         existing_keys = {(it.track.source, it.track.id) for it in self._gd_queue}
         added = 0
-        for r in rows:
-            t = self._candidates[r]
+        for t in tracks:
             key = (t.source, t.id)
             if key in existing_keys:
                 continue
             existing_keys.add(key)
-            self._gd_queue.append(GDQueueItem(track=t, candidates=list(self._candidates)))
+            cands = list(candidate_pool) if candidate_pool is not None else [t]
+            self._gd_queue.append(GDQueueItem(track=t, candidates=cands))
             added += 1
         if added == 0:
             self.toast.show_toast("所選曲目已在下載佇列中", level="info")
-            return
+            return 0
         self._persist_queue()
         self._refresh_queue_table()
         msg = f"已加入 {added} 首至下載佇列（共 {len(self._gd_queue)} 首）"
         self.status_label.setText(msg)
         self.toast.show_toast(msg, level="success")
+        return added
+
+    def _add_selected_to_gd_queue(self, explicit_rows: list[int] | None = None) -> None:
+        rows = explicit_rows if explicit_rows is not None else self._selected_candidate_rows()
+        if not rows:
+            return
+        selected = [self._candidates[r] for r in rows if 0 <= r < len(self._candidates)]
+        self._add_tracks_to_gd_queue(selected, candidate_pool=self._candidates)
 
     def _confirm_clear_gd_queue(self) -> None:
         if not self._gd_queue or not self._guard_queue_idle():
@@ -224,6 +228,9 @@ class _QueueMixin:
         if changed:
             self._persist_queue()
             self._refresh_queue_table()
+        tb = getattr(self, "_taskbar_progress", None)
+        if tb is not None:
+            tb.clear(self)
 
     def _start_queue_worker(self, status_text: str, *, only_indices: set[int] | None = None) -> None:
         self.audio_player.stop_sync()
@@ -278,12 +285,15 @@ class _QueueMixin:
             self._start_queue_worker(f"正在下載：{item.track.name}...", only_indices={row})
 
     def _remove_queue_row(self, row: int) -> None:
-        if not self._guard_queue_idle():
+        if not (0 <= row < len(self._gd_queue)):
             return
-        if 0 <= row < len(self._gd_queue):
-            del self._gd_queue[row]
-            self._persist_queue()
-            self._refresh_queue_table()
+        item = self._gd_queue[row]
+        if self._workers.is_queue_busy and _queue_item_state(item) == "active":
+            self.toast.show_toast("正在下載中的項目無法直接移除，請先取消", level="info")
+            return
+        del self._gd_queue[row]
+        self._persist_queue()
+        self._refresh_queue_table()
 
     def _move_queue_row(self, row: int, delta: int) -> None:
         if not self._guard_queue_idle():
@@ -315,7 +325,7 @@ class _QueueMixin:
         if act_down is not None:
             act_down.setEnabled(not queue_busy)
         act_remove = menu.addAction("從佇列移除")
-        act_remove.setEnabled(not queue_busy)
+        act_remove.setEnabled(not (queue_busy and _queue_item_state(item) == "active"))
 
         chosen = menu.exec(self.queue_table.viewport().mapToGlobal(pos))
         if chosen is None:
@@ -343,10 +353,22 @@ class _QueueMixin:
             self._remove_queue_row(row)
 
     def _on_gd_queue_item_updated(self, idx: int, item: GDQueueItem) -> None:
+        real_idx = idx
+        if not (0 <= real_idx < len(self._gd_queue) and self._gd_queue[real_idx].task_id == item.task_id):
+            real_idx = next((i for i, it in enumerate(self._gd_queue) if it.task_id == item.task_id), -1)
+        if real_idx < 0:
+            return
+        idx = real_idx
         self._update_queue_row(idx, item)
         self._refresh_gd_queue_bar()
-        self.queue_status_label.setText(f"佇列：{idx + 1}/{len(self._gd_queue)} 首")
-        self.status_label.setText(f"佇列 ({idx + 1}/{len(self._gd_queue)})：{item.track.name} — {item.status}")
+        total_q = max(1, len(self._gd_queue))
+        self.queue_status_label.setText(f"佇列：{idx + 1}/{total_q} 首")
+        self.status_label.setText(f"佇列 ({idx + 1}/{total_q})：{item.track.name} — {item.status}")
+        tb = getattr(self, "_taskbar_progress", None)
+        if tb is not None:
+            completed_pct = int(round(((idx * 100) + max(0, min(100, item.progress))) / total_q))
+            tb.set_state(self, "normal")
+            tb.set_progress(self, completed_pct, 100)
         if _queue_item_state(item) in ("done", "error", "skipped"):
             self._persist_queue()
             if self._mode == "queue":
@@ -354,6 +376,9 @@ class _QueueMixin:
 
     def _on_gd_queue_finished(self, summary: tuple[int, int]) -> None:
         ok, failed = summary
+        tb = getattr(self, "_taskbar_progress", None)
+        if tb is not None:
+            tb.clear(self)
         self._persist_queue()
         self._refresh_queue_table()
         msg = f"佇列下載完成：成功 {ok} 首，失敗 {failed} 首"

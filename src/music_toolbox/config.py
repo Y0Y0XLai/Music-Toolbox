@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .io_utils import atomic_write_json
 from .models import (
     GD_VALID_BRS,
     AppSettings,
@@ -20,6 +21,7 @@ from .models import (
 )
 from .updater import normalize_github_repo
 
+SETTINGS_SCHEMA_VERSION = 1
 VALID_THEME_PRESETS = ("default", "oled", "graphite", "midnight_blue", "nord", "warm_light")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -193,6 +195,7 @@ def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> 
     strict_24bit = bool(settings.strict_24bit_only) and gd_audio_br == 999
 
     return {
+        "schema_version": SETTINGS_SCHEMA_VERSION,
         "output_dir": out_dir_str,
         "strict_24bit_only": strict_24bit,
         "gd_source_mode": _parse_gd_source_mode(settings.gd_source_mode),
@@ -227,6 +230,22 @@ def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> 
     }
 
 
+def migrate_settings_dict(data: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade legacy settings payloads to ``SETTINGS_SCHEMA_VERSION`` without losing user fields."""
+    migrated = dict(data)
+    raw_ver = migrated.get("schema_version")
+    version = raw_ver if isinstance(raw_ver, int) and raw_ver >= 0 else 0
+    if version < 1:
+        if "close_behavior" not in migrated and isinstance(migrated.get("minimize_to_tray"), bool):
+            migrated["close_behavior"] = (
+                CloseBehavior.MINIMIZE_TO_TRAY.value
+                if migrated["minimize_to_tray"]
+                else CloseBehavior.ASK.value
+            )
+        migrated["schema_version"] = SETTINGS_SCHEMA_VERSION
+    return migrated
+
+
 def load_settings(path: Path | None = None) -> AppSettings:
     """Load AppSettings from disk, falling back cleanly on missing or malformed fields."""
     root = get_app_root()
@@ -244,6 +263,8 @@ def load_settings(path: Path | None = None) -> AppSettings:
 
     if not isinstance(data, dict):
         return defaults
+
+    data = migrate_settings_dict(data)
 
     raw_output_dir = data.get("output_dir")
     if not isinstance(raw_output_dir, str) or not raw_output_dir.strip():
@@ -316,12 +337,13 @@ def load_settings(path: Path | None = None) -> AppSettings:
 
 
 def save_settings(settings: AppSettings, path: Path | None = None) -> Path:
-    """Persist AppSettings as UTF-8 JSON."""
+    """Atomically persist AppSettings as UTF-8 JSON."""
     target = path or (get_app_root() / "settings.json")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(settings_to_dict(settings, app_root=target.parent), ensure_ascii=False, indent=2) + "\n"
-    target.write_text(payload, encoding="utf-8")
-    return target
+    return atomic_write_json(
+        target,
+        settings_to_dict(settings, app_root=target.parent),
+        prefix=".mtb_settings_",
+    )
 
 
 def _clear_directory_contents(directory: Path) -> tuple[int, int]:

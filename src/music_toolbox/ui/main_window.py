@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QTimer, QVariantAnimation, Qt
+from PySide6.QtCore import QTimer, QVariantAnimation, Qt, Signal
 from PySide6.QtWidgets import QApplication, QDialog, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 
 from ..audio_player import AudioPreviewPlayer
@@ -37,6 +37,7 @@ from .main_window_builders import (
     _WindowBuilderMixin,
 )
 from .queue_controller import _QueueMixin, _queue_item_state
+from .taskbar_progress import WindowsTaskbarProgress
 from .theme import resolve_effective_accent, resolve_is_dark, resolve_theme_palette
 from .widgets import DropOverlay, ToastManager
 from .win_chrome import bring_window_to_front
@@ -63,6 +64,8 @@ class MainWindow(
     QMainWindow,
 ):
     """Unified single-sidebar desktop GUI for GD search, local repair, batch completion, and download queue."""
+
+    _api_quota_changed = Signal(int, int, float)
 
     def __init__(
         self,
@@ -155,6 +158,7 @@ class MainWindow(
         self._lyric_ts_cache: list[tuple[float, int]] | None = None
         self._raw_lyric_offset_ms = 0
         self.audio_player = AudioPreviewPlayer(parent=self)
+        self._taskbar_progress = WindowsTaskbarProgress()
 
         self.setWindowTitle("Music Toolbox")
         self.setMinimumSize(1080, 720)
@@ -178,6 +182,17 @@ class MainWindow(
         self._refresh_queue_table()
         self._sync_mode_ui()
         self._apply_theme()
+        self._api_quota_changed.connect(self._on_api_quota_updated)
+        gd_client = self.pipeline.gd_client
+        rl = getattr(gd_client, "rate_limiter", None)
+        if rl is not None and hasattr(rl, "add_listener"):
+            rl.add_listener(self._emit_api_quota)
+            if hasattr(gd_client, "get_quota_status"):
+                used, lim, cd = gd_client.get_quota_status()
+                self._on_api_quota_updated(used, lim, cd)
+            elif hasattr(rl, "get_status"):
+                used, lim, cd = rl.get_status()
+                self._on_api_quota_updated(used, lim, cd)
 
         self._startup_update_timer = QTimer(self)
         self._startup_update_timer.setSingleShot(True)
@@ -619,8 +634,24 @@ class MainWindow(
             if hasattr(self._tray_menu, "deleteLater"):
                 self._tray_menu.deleteLater()
             self._tray_menu = None
+        rl = getattr(self.pipeline.gd_client, "rate_limiter", None)
+        if rl is not None and hasattr(rl, "remove_listener"):
+            rl.remove_listener(self._emit_api_quota)
+        self._taskbar_progress.clear(self)
+        self._taskbar_progress.release()
         self.pipeline.close()
         super().closeEvent(event)
         app = QApplication.instance()
         if app is not None:
             app.quit()
+
+    def _emit_api_quota(self, used: int, limit: int, cooldown_sec: float) -> None:
+        try:
+            self._api_quota_changed.emit(int(used), int(limit), float(cooldown_sec))
+        except RuntimeError:
+            pass
+
+    def _on_api_quota_updated(self, used: int, limit: int, cooldown_sec: float) -> None:
+        cap = getattr(self, "api_quota_capsule", None)
+        if cap is not None:
+            cap.update_quota(used, limit, cooldown_sec)
