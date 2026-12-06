@@ -387,17 +387,17 @@ class _WindowBuilderMixin:
 
         self.queue_view_start_btn = QPushButton("開始下載")
         self.queue_view_start_btn.setObjectName("IconToolBtn")
-        self.queue_view_start_btn.clicked.connect(self._trigger_gd_queue_download)
+        self.queue_view_start_btn.clicked.connect(self._on_queue_start_or_stop_clicked)
 
         self.queue_retry_failed_btn = QPushButton("重試失敗")
         self.queue_retry_failed_btn.setObjectName("IconToolBtn")
         self.queue_retry_failed_btn.clicked.connect(self._retry_failed_queue_items)
 
-        self.queue_clear_done_btn = QPushButton("清除已完成")
+        self.queue_clear_done_btn = QPushButton("清除完成")
         self.queue_clear_done_btn.setObjectName("IconToolBtn")
         self.queue_clear_done_btn.clicked.connect(self._clear_completed_gd_queue)
 
-        self.queue_clear_all_btn = QPushButton("清空")
+        self.queue_clear_all_btn = QPushButton("清空佇列")
         self.queue_clear_all_btn.setObjectName("IconToolBtn")
         self.queue_clear_all_btn.clicked.connect(self._confirm_clear_gd_queue)
 
@@ -826,13 +826,13 @@ class _WindowBuilderMixin:
         self.preview_play_btn.setEnabled(False)
         self.preview_play_btn.clicked.connect(self._toggle_preview_play)
 
-        self.preview_fwd30_btn = _make_transport_btn(
-            tooltip="快轉 30 秒",
-            accessible_name="快轉 30 秒",
+        self.preview_fwd10_btn = _make_transport_btn(
+            tooltip="快轉 10 秒",
+            accessible_name="快轉 10 秒",
             icon_px=16,
             enabled=False,
         )
-        self.preview_fwd30_btn.clicked.connect(lambda: self._seek_preview_relative(30.0))
+        self.preview_fwd10_btn.clicked.connect(lambda: self._seek_preview_relative(10.0))
 
         self.preview_next_btn = _make_transport_btn(
             tooltip="下一首",
@@ -875,7 +875,7 @@ class _WindowBuilderMixin:
         ctrl_row.addWidget(self.preview_prev_btn)
         ctrl_row.addWidget(self.preview_back10_btn)
         ctrl_row.addWidget(self.preview_play_btn)
-        ctrl_row.addWidget(self.preview_fwd30_btn)
+        ctrl_row.addWidget(self.preview_fwd10_btn)
         ctrl_row.addWidget(self.preview_next_btn)
         ctrl_row.addWidget(self.preview_repeat_btn)
         ctrl_row.addStretch(1)
@@ -983,7 +983,7 @@ class _WindowBuilderMixin:
         q_row = QHBoxLayout(self.gd_queue_bar)
         q_row.setContentsMargins(0, 0, 0, 0)
         q_row.setSpacing(8)
-        self.queue_add_btn = QPushButton("＋加入佇列")
+        self.queue_add_btn = QPushButton("加入佇列")
         self.queue_add_btn.setObjectName("FooterBtn")
         self.queue_add_btn.setEnabled(False)
         self.queue_add_btn.clicked.connect(lambda: self._add_selected_to_gd_queue())
@@ -993,7 +993,7 @@ class _WindowBuilderMixin:
         self.queue_start_btn.setObjectName("FooterBtn")
         self.queue_start_btn.setEnabled(False)
         self.queue_start_btn.clicked.connect(self._trigger_gd_queue_download)
-        self.queue_clear_btn = QPushButton("清空")
+        self.queue_clear_btn = QPushButton("清空佇列")
         self.queue_clear_btn.setObjectName("FooterBtn")
         self.queue_clear_btn.setEnabled(False)
         self.queue_clear_btn.clicked.connect(self._clear_gd_queue)
@@ -1021,8 +1021,22 @@ class _WindowBuilderMixin:
         self.progress_pct_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.progress_pct_label.setVisible(False)
 
+        self.footer_cancel_btn = QPushButton()
+        self.footer_cancel_btn.setObjectName("IconToolBtn")
+        self.footer_cancel_btn.setProperty("iconOnly", "true")
+        self.footer_cancel_btn.setProperty("compact", "true")
+        self.footer_cancel_btn.setFixedSize(26, 26)
+        self.footer_cancel_btn.setIconSize(QSize(13, 13))
+        self.footer_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.footer_cancel_btn.setToolTip("取消")
+        self.footer_cancel_btn.setAccessibleName("取消進行中任務")
+        self.footer_cancel_btn.setVisible(False)
+        self.footer_cancel_btn.setEnabled(False)
+        self.footer_cancel_btn.clicked.connect(self._cancel_active_task)
+
         fp_row.addWidget(self.progress_bar, 0, Qt.AlignmentFlag.AlignVCenter)
         fp_row.addWidget(self.progress_pct_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        fp_row.addWidget(self.footer_cancel_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.footer_progress_wrap.setVisible(False)
 
         self.export_btn = QPushButton("下載並內嵌輸出")

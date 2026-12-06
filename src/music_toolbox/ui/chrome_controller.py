@@ -344,9 +344,12 @@ class _ChromeMixin:
     def _restore_from_tray(self) -> None:
         if hasattr(self, "_tray_sleep_timer"):
             self._tray_sleep_timer.stop()
+        self._in_tray_sleep = False
         bring_window_to_front(self)
         if hasattr(self, "_schedule_output_dir_refresh"):
             self._schedule_output_dir_refresh()
+        if hasattr(self, "_refresh_api_quota_from_limiter"):
+            self._refresh_api_quota_from_limiter()
 
     def _quit_completely(self) -> None:
         self._force_quit = True
@@ -392,6 +395,10 @@ class _ChromeMixin:
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        if getattr(self, "_in_tray_sleep", False):
+            self._in_tray_sleep = False
+            if hasattr(self, "_refresh_api_quota_from_limiter"):
+                self._refresh_api_quota_from_limiter()
         apply_windows_titlebar_theme(
             self,
             is_dark=self._is_dark,
@@ -575,7 +582,7 @@ class _ChromeMixin:
                     return True
                 if key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and self.audio_player.state in ("playing", "paused"):
                     if self._preview_duration > 0:
-                        step = -5.0 if key == Qt.Key.Key_Left else 5.0
+                        step = -10.0 if key == Qt.Key.Key_Left else 10.0
                         self._seek_preview_relative(step)
                         return True
         return super().eventFilter(obj, event)
@@ -944,10 +951,15 @@ class _ChromeMixin:
         self.batch_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
         self._refresh_batch_cta_icons(pal)
 
-        self.queue_view_start_btn.setIcon(make_icon("play", pal.muted, size=16))
+        if hasattr(self, "_sync_queue_start_button"):
+            self._sync_queue_start_button()
+        else:
+            self.queue_view_start_btn.setIcon(make_icon("download", pal.muted, size=16))
         self.queue_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
-        self.queue_clear_done_btn.setIcon(make_icon("check", pal.muted, size=16))
+        self.queue_clear_done_btn.setIcon(make_icon("broom", pal.muted, size=16))
         self.queue_clear_all_btn.setIcon(make_icon("trash", pal.muted, size=16))
+        if hasattr(self, "footer_cancel_btn"):
+            self.footer_cancel_btn.setIcon(make_icon("x", pal.muted, size=13))
 
         for box in (self.gd_search_box, self.local_search_box, self.batch_search_box, self.queue_search_box):
             box.set_icon_color(pal.muted)

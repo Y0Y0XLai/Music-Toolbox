@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 from ..formatting import format_bytes, format_speed
 from ..models import GDQueueItem, GDTrack
 from ..task_store import save_task_queue
+from .icons import make_icon
 from .quota_widgets import format_eta
 from .widgets import (
     ROLE_ICON_COLOR,
@@ -61,9 +62,33 @@ class _QueueMixin:
 
     def _guard_queue_idle(self) -> bool:
         if self._workers.is_queue_busy:
-            self.toast.show_toast("佇列下載進行中，請先取消再調整清單", level="info")
+            self.toast.show_toast("下載中，請先停止再調整", level="info")
             return False
         return True
+
+    def _sync_queue_start_button(self, *, busy: bool | None = None) -> None:
+        if not hasattr(self, "queue_view_start_btn"):
+            return
+        eff_busy = self._workers.is_busy() if busy is None else bool(busy)
+        q_active = self._is_active_queue_download(eff_busy)
+        pal = getattr(self, "_palette", None)
+        muted = pal.muted if pal is not None else "#64748B"
+        if q_active:
+            self.queue_view_start_btn.setText("停止下載")
+            self.queue_view_start_btn.setIcon(make_icon("stop", "#EF4444", size=16))
+            self.queue_view_start_btn.setToolTip("停止佇列下載")
+            self.queue_view_start_btn.setEnabled(True)
+        else:
+            self.queue_view_start_btn.setText("開始下載")
+            self.queue_view_start_btn.setIcon(make_icon("download", muted, size=16))
+            self.queue_view_start_btn.setToolTip("開始佇列下載")
+            self.queue_view_start_btn.setEnabled(not eff_busy and self._has_pending_queue_items())
+
+    def _on_queue_start_or_stop_clicked(self) -> None:
+        if self._is_active_queue_download():
+            self._cancel_active_task()
+        else:
+            self._trigger_gd_queue_download()
 
     def _persist_queue(self) -> None:
         try:
@@ -80,7 +105,7 @@ class _QueueMixin:
         self.queue_add_btn.setEnabled(bool(self._candidates))
         self.queue_start_btn.setEnabled(not busy and pending > 0)
         self.queue_clear_btn.setEnabled(not busy and count > 0)
-        self.queue_view_start_btn.setEnabled(not busy and pending > 0)
+        self._sync_queue_start_button(busy=busy)
         self.queue_retry_failed_btn.setEnabled(not busy and self._has_failed_queue_items())
         self.queue_clear_done_btn.setEnabled(not busy and self._has_done_queue_items())
         self.queue_clear_all_btn.setEnabled(not busy and count > 0)
@@ -205,8 +230,8 @@ class _QueueMixin:
             return
         ans = QMessageBox.question(
             self,
-            "確認清空佇列",
-            f"確定清空全部 {len(self._gd_queue)} 筆下載佇列與紀錄？",
+            "清空佇列",
+            f"清空全部 {len(self._gd_queue)} 筆佇列項目？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:
@@ -230,7 +255,7 @@ class _QueueMixin:
         self._persist_queue()
         self._refresh_queue_table()
         if removed:
-            self.toast.show_toast(f"已移除 {removed} 筆已完成任務", level="info")
+            self.toast.show_toast(f"已清除 {removed} 筆完成項目", level="info")
 
     def _handle_queue_cancelled(self) -> None:
         """Reset any in-flight queue item cleanly when user cancels mid-download."""
@@ -294,7 +319,7 @@ class _QueueMixin:
         elif hasattr(self.pipeline.gd_client, "reset_service_health"):
             self.pipeline.gd_client.reset_service_health()
         pending_count = sum(1 for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped"))
-        self._start_queue_worker(f"正在執行 GD 佇列下載 ({pending_count} 首)...")
+        self._start_queue_worker(f"佇列下載中 ({pending_count} 首)...")
 
     def _on_queue_row_double_clicked(self, row: int, _col: int) -> None:
         if not (0 <= row < len(self._gd_queue)):

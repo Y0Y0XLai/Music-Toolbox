@@ -1,11 +1,12 @@
-"""Standalone PR 3 UI widgets: API quota capsule, multi-stage progress bar, and search mode bar."""
+"""Status-bar API quota capsule, multi-stage progress bar, and search mode bar."""
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -56,6 +57,8 @@ class ApiQuotaCapsule(QFrame):
         self._limit = 45
         self._cooldown_sec = 0.0
         self._cooldown_total = 0.0
+        self._next_release_sec = 0.0
+        self._next_release_deadline = 0.0
         self._health_state = "ok"  # "ok" | "degraded" | "offline"
         self._health_reason = ""
         self._checking = False
@@ -86,7 +89,7 @@ class ApiQuotaCapsule(QFrame):
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._on_cooldown_tick)
 
-        self.setToolTip("GD API 5 分鐘滑動視窗請求額度")
+        self.setToolTip("5 分鐘滑動額度")
         self._apply_visual_state()
 
     @property
@@ -128,9 +131,41 @@ class ApiQuotaCapsule(QFrame):
             return
         super().mousePressEvent(event)
 
-    def update_quota(self, used: int, limit: int, cooldown_sec: float = 0.0) -> None:
+    @staticmethod
+    def _format_normal_tooltip(used: int, remaining_sec: float) -> str:
+        if used > 0 and remaining_sec > 0.0:
+            sec = max(1, int(round(remaining_sec)))
+            rel_txt = f"{sec // 60}m{sec % 60:02d}s" if sec >= 60 else f"{sec}s"
+            return f"5 分鐘滑動額度 · 約 {rel_txt} 後釋放"
+        return "5 分鐘滑動額度"
+
+    def event(self, ev: QEvent) -> bool:
+        if (
+            ev.type() == QEvent.Type.ToolTip
+            and not self._checking
+            and self._health_state == "ok"
+            and self._cooldown_sec <= 0.0
+            and self._used > 0
+            and self._next_release_deadline > 0.0
+        ):
+            rem = max(0.0, self._next_release_deadline - time.monotonic())
+            self.setToolTip(self._format_normal_tooltip(self._used, rem))
+        return super().event(ev)
+
+    def update_quota(
+        self,
+        used: int,
+        limit: int,
+        cooldown_sec: float = 0.0,
+        *,
+        next_release_sec: float = 0.0,
+    ) -> None:
         self._used = max(0, int(used))
         self._limit = max(1, int(limit))
+        self._next_release_sec = max(0.0, float(next_release_sec))
+        self._next_release_deadline = (
+            time.monotonic() + self._next_release_sec if self._next_release_sec > 0.0 else 0.0
+        )
         cd = max(0.0, float(cooldown_sec))
         if cd > 0.0:
             self._cooldown_sec = cd
@@ -164,7 +199,7 @@ class ApiQuotaCapsule(QFrame):
             self._state = "checking"
             self.label.setText("重測中...")
             self.bar.setVisible(False)
-            self.setToolTip("正在重新測試 GD API 連線...")
+            self.setToolTip("重測 GD API 連線中")
             fg = "#FCD34D" if self._is_dark else "#B45309"
             bg = "rgba(245, 158, 11, 0.16)" if self._is_dark else "rgba(245, 158, 11, 0.12)"
             chunk = "#F59E0B"
@@ -173,7 +208,7 @@ class ApiQuotaCapsule(QFrame):
             self.label.setText("GD 異常")
             self.bar.setVisible(False)
             detail = f"（{self._health_reason}）" if self._health_reason else ""
-            self.setToolTip(f"GD API 暫時無法連線{detail}\n點擊立即重測連線")
+            self.setToolTip(f"GD API 無法連線{detail}\n點擊重測")
             fg = "#FCA5A5" if self._is_dark else "#B91C1C"
             bg = "rgba(239, 68, 68, 0.16)" if self._is_dark else "rgba(239, 68, 68, 0.10)"
             chunk = "#EF4444"
@@ -182,7 +217,7 @@ class ApiQuotaCapsule(QFrame):
             self.bar.setVisible(True)
             sec_int = max(1, int(round(self._cooldown_sec)))
             self.label.setText(f"冷卻 {sec_int}s")
-            self.setToolTip("GD API 請求達頻率限制，等待自動恢復")
+            self.setToolTip("達頻率上限，自動恢復中")
             pct = int(round((self._cooldown_sec / max(1.0, self._cooldown_total)) * 100))
             self._animate_bar_to(pct)
             fg = "#FCA5A5" if self._is_dark else "#B91C1C"
@@ -193,13 +228,13 @@ class ApiQuotaCapsule(QFrame):
             self.bar.setVisible(False)
             self.label.setText("部分異常")
             detail = f"（{self._health_reason}）" if self._health_reason else ""
-            self.setToolTip(f"部分 GD 音源暫時異常{detail}\n點擊立即重測連線")
+            self.setToolTip(f"部分音源異常{detail}\n點擊重測")
             fg = "#FCD34D" if self._is_dark else "#B45309"
             bg = "rgba(245, 158, 11, 0.16)" if self._is_dark else "rgba(245, 158, 11, 0.12)"
             chunk = "#F59E0B"
         else:
             self.bar.setVisible(True)
-            self.setToolTip("GD API 5 分鐘滑動視窗請求額度")
+            self.setToolTip(self._format_normal_tooltip(self._used, self._next_release_sec))
             ratio = self._used / max(1, self._limit)
             remaining = max(0, self._limit - self._used)
             self.label.setText(f"API {self._used}/{self._limit}")

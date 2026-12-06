@@ -197,6 +197,21 @@ class RateLimiter:
         with self._lock:
             return self._status_locked(bucket, time.time())
 
+    def next_release_sec(self, bucket: str = "default") -> float:
+        """Return seconds until the oldest in-window request or server cooldown expires (0.0 if idle)."""
+        with self._lock:
+            now_epoch = time.time()
+            q = self._prune_locked(bucket, now_epoch)
+            waits: list[float] = []
+            if q:
+                waits.append(max(0.0, q[0] + self.window_sec - now_epoch))
+            cd = max(0.0, self._cooldown_until_by_bucket.get(bucket, 0.0) - now_epoch)
+            if cd > 0.0:
+                waits.append(cd)
+            if not waits:
+                return 0.0
+            return max(0.01, round(min(waits), 2))
+
     def record_server_cooldown(self, seconds: float, *, bucket: str = "default") -> None:
         """Record a server-mandated cooldown (e.g. HTTP 429 Retry-After) and notify observers."""
         with self._lock:
@@ -353,6 +368,10 @@ class GDClient:
     def get_quota_status(self) -> tuple[int, int, float]:
         """Return ``(used, limit, cooldown_sec)`` for the active GD API rate-limit bucket."""
         return self.rate_limiter.get_status(bucket=self.API_BUCKET)
+
+    def get_quota_next_release_sec(self) -> float:
+        """Return seconds until the oldest GD API request in the sliding window expires."""
+        return self.rate_limiter.next_release_sec(bucket=self.API_BUCKET)
 
     def add_health_listener(self, callback: Callable[[str, str], None]) -> None:
         with self._health_lock:

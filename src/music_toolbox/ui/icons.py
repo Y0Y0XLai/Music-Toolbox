@@ -136,6 +136,17 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         p.drawLine(QPointF(10.0, 10.0), QPointF(10.0, 16.0))
         p.drawLine(QPointF(14.0, 10.0), QPointF(14.0, 16.0))
 
+    elif name == "broom":
+        p.drawLine(QPointF(19.0, 4.5), QPointF(12.2, 11.3))
+        p.drawLine(QPointF(9.5, 8.8), QPointF(15.2, 14.5))
+        path = QPainterPath()
+        path.moveTo(9.5, 8.8)
+        path.lineTo(4.5, 14.8)
+        path.lineTo(9.2, 19.5)
+        path.lineTo(15.2, 14.5)
+        p.drawPath(path)
+        p.drawLine(QPointF(6.8, 17.2), QPointF(9.4, 14.6))
+
     elif name == "check":
         p.drawLine(QPointF(5.0, 12.5), QPointF(9.8, 17.2))
         p.drawLine(QPointF(9.8, 17.2), QPointF(19.0, 7.2))
@@ -336,7 +347,7 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         p.drawPath(tri)
         p.drawLine(QPointF(18.0, 6.0), QPointF(18.0, 18.0))
 
-    elif name in ("rewind_10", "forward_30"):
+    elif name in ("rewind_10", "forward_10"):
         is_back = name == "rewind_10"
         if is_back:
             p.drawArc(QRectF(4.5, 5.0, 15.0, 14.5), 18 * 16, 132 * 16)
@@ -351,7 +362,7 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         num_font.setBold(True)
         p.setFont(num_font)
         p.setPen(QColor(color_hex))
-        p.drawText(QRectF(2.0, 10.5, 20.0, 11.0), Qt.AlignmentFlag.AlignCenter, "10" if is_back else "30")
+        p.drawText(QRectF(2.0, 10.5, 20.0, 11.0), Qt.AlignmentFlag.AlignCenter, "10")
 
     elif name in ("repeat", "repeat_one", "repeat_off"):
         top = QPainterPath()
