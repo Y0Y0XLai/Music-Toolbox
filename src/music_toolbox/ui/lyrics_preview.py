@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QModelIndex, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QKeyEvent, QPainter
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -101,6 +101,7 @@ class DualModeLyricsView(QWidget):
         self._accent_hex = "#2563EB"
         self._parsed_lines: list[tuple[float | None, str]] = []
         self._active_row = -1
+        self._active_rows: set[int] = set()
         self._syncing_editor = False
 
         layout = QVBoxLayout(self)
@@ -145,6 +146,7 @@ class DualModeLyricsView(QWidget):
         self._delegate = _LyricLineDelegate(self.preview_list)
         self.preview_list.setItemDelegate(self._delegate)
         self.preview_list.itemClicked.connect(self._on_preview_item_clicked)
+        self.preview_list.installEventFilter(self)
 
         self._preview_stack.addWidget(self.preview_empty_label)
         self._preview_stack.addWidget(self.preview_list)
@@ -209,6 +211,7 @@ class DualModeLyricsView(QWidget):
     def _rebuild_preview(self, raw_lrc: str) -> None:
         self._parsed_lines = parse_clean_lyric_lines(raw_lrc)
         self._active_row = -1
+        self._active_rows = set()
         self.preview_list.clear()
         for ts, text in self._parsed_lines:
             item = QListWidgetItem(text)
@@ -222,20 +225,90 @@ class DualModeLyricsView(QWidget):
         if isinstance(ts, (int, float)):
             self.seek_requested.emit(float(ts))
 
-    def set_playback_position(self, position_sec: float) -> int:
-        """Highlight the active lyric line for ``position_sec`` and return its row index (or -1)."""
-        target = -1
-        for idx, (ts, _txt) in enumerate(self._parsed_lines):
-            if ts is not None and ts <= position_sec + 0.05:
-                target = idx
-        if target != self._active_row:
+    def step_preview_line(self, delta: int) -> int:
+        """Move active preview lyric row up/down by `delta` (skipping duplicate bilingual timestamps) and emit seek."""
+        n = len(self._parsed_lines)
+        if n == 0 or delta == 0:
+            return self._active_row
+        cur = self._active_row
+        if cur < 0:
+            target = 0 if delta > 0 else n - 1
+        else:
+            cur_ts = self._parsed_lines[cur][0]
+            step = 1 if delta > 0 else -1
+            target = cur + step
+            # Skip twin bilingual line sharing the exact same timestamp
+            if (
+                0 <= target < n
+                and cur_ts is not None
+                and self._parsed_lines[target][0] is not None
+                and abs(self._parsed_lines[target][0] - cur_ts) <= 0.02
+            ):
+                target += step
+            target = max(0, min(n - 1, target))
+
+        ts_target = self._parsed_lines[target][0]
+        if ts_target is not None:
+            self._set_active_for_row(target)
+            self.seek_requested.emit(float(ts_target))
+        else:
+            self._set_active_for_row(target)
+        return self._active_row
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.preview_list and event.type() == QEvent.Type.KeyPress:
+            assert isinstance(event, QKeyEvent)
+            key = event.key()
+            if key == Qt.Key.Key_Up:
+                self.step_preview_line(-1)
+                return True
+            if key == Qt.Key.Key_Down:
+                self.step_preview_line(1)
+                return True
+        return super().eventFilter(watched, event)
+
+    def _set_active_for_row(self, target: int) -> None:
+        rows: set[int] = set()
+        if 0 <= target < len(self._parsed_lines):
+            base_ts = self._parsed_lines[target][0]
+            if base_ts is not None:
+                while (
+                    target > 0
+                    and self._parsed_lines[target - 1][0] is not None
+                    and abs(self._parsed_lines[target - 1][0] - base_ts) <= 0.02
+                ):
+                    target -= 1
+                for idx, (ts, _txt) in enumerate(self._parsed_lines):
+                    if ts is not None and abs(ts - base_ts) <= 0.02:
+                        rows.add(idx)
+            else:
+                rows.add(target)
+        if target != self._active_row or rows != self._active_rows:
             self._active_row = target
+            self._active_rows = rows
             self._apply_active_highlight()
             if 0 <= target < self.preview_list.count():
                 self.preview_list.scrollToItem(
                     self.preview_list.item(target),
                     QListWidget.ScrollHint.PositionAtCenter,
                 )
+
+    def set_playback_position(self, position_sec: float) -> int:
+        """Highlight active lyric line(s) for ``position_sec`` (including bilingual pairs) and return primary row."""
+        target = -1
+        for idx, (ts, _txt) in enumerate(self._parsed_lines):
+            if ts is not None and ts <= position_sec + 0.05:
+                target = idx
+        # When a bilingual pair shares the same timestamp, anchor primary row at the first line of the pair
+        if target > 0 and self._parsed_lines[target][0] is not None:
+            t_ts = self._parsed_lines[target][0]
+            while (
+                target > 0
+                and self._parsed_lines[target - 1][0] is not None
+                and abs(self._parsed_lines[target - 1][0] - t_ts) <= 0.02
+            ):
+                target -= 1
+        self._set_active_for_row(target)
         return self._active_row
 
     def _apply_active_highlight(self) -> None:
@@ -247,7 +320,7 @@ class DualModeLyricsView(QWidget):
             if item is None:
                 continue
             font = item.font()
-            if idx == self._active_row:
+            if idx in self._active_rows:
                 font.setBold(True)
                 item.setFont(font)
                 item.setData(_ROLE_ACTIVE, True)

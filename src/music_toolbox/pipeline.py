@@ -426,6 +426,7 @@ class MusicPipeline:
                 wait_cb=wait_cb,
             ),
             cancel_event=cancel_event,
+            include_translation=cfg.include_translation_lyrics,
         )
 
         return TrackBundle(
@@ -482,6 +483,7 @@ class MusicPipeline:
                 wait_cb=wait_cb,
             ),
             cancel_event=cancel_event,
+            include_translation=cfg.include_translation_lyrics,
         )
 
         return TrackBundle(
@@ -745,6 +747,16 @@ class MusicPipeline:
                             last_emit[0] = now
                             item_cb(idx, item)
 
+                    def _queue_status(msg: str) -> None:
+                        if status_cb:
+                            status_cb(msg)
+                        if "內嵌" in msg or "封裝" in msg:
+                            item.status = "封面／歌詞封裝..."
+                            item.speed_bps = 0.0
+                            item.progress = max(item.progress, 92)
+                            if item_cb:
+                                item_cb(idx, item)
+
                     title = bundle.selected_track.name
                     artist = bundle.selected_track.artist_str
                     album = bundle.selected_track.album
@@ -757,7 +769,7 @@ class MusicPipeline:
                         lyrics=lyrics_txt,
                         cover=bundle.cover,
                         progress_cb=_dl_prog,
-                        status_cb=status_cb,
+                        status_cb=_queue_status,
                         cancel_event=cancel_event,
                     )
                     item.output_path = out_path
@@ -1008,6 +1020,7 @@ class MusicPipeline:
             ms_digits=cfg.lrc_ms_digits,
             gd_fallback_fn=fb,
             cancel_event=cancel_event,
+            include_translation=cfg.include_translation_lyrics,
         )
 
     def _build_output_path(

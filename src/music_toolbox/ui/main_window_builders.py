@@ -30,7 +30,7 @@ from ..models import GD_QUALITY_OPTIONS, LyricsStyle
 from ..updater import APP_VERSION
 from .icons import load_rounded_icon_pixmap
 from .lyrics_preview import DualModeLyricsView
-from .quota_widgets import ApiQuotaCapsule, SearchModeCapsuleBar
+from .quota_widgets import ApiQuotaCapsule, MultiStageProgressBar, SearchModeCapsuleBar
 from .widgets import (
     AutoFitTableColumns,
     ClipDrawerFrame,
@@ -563,11 +563,15 @@ class _WindowBuilderMixin:
         )
         self.queue_table_wrap.set_empty(True)
 
+        self.queue_stage_bar = MultiStageProgressBar()
+        self.queue_stage_bar.setVisible(False)
+
         queue_pane = QWidget()
         queue_vbox = QVBoxLayout(queue_pane)
         queue_vbox.setContentsMargins(0, 0, 0, 0)
         queue_vbox.setSpacing(0)
         queue_vbox.addWidget(self.queue_filter_bar)
+        queue_vbox.addWidget(self.queue_stage_bar)
         queue_vbox.addWidget(self.queue_table_wrap, 1)
         self.left_table_stack.addWidget(queue_pane)
 

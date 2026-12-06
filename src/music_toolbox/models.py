@@ -347,6 +347,7 @@ class AppSettings:
     gd_audio_br: int = 999  # 999 | 740 | 320 | 192 | 128
     lyrics_style: LyricsStyle = LyricsStyle.ENHANCED_LRC
     lrc_ms_digits: int = 3
+    include_translation_lyrics: bool = False
     gd_min_interval_sec: float = 1.2
     local_overwrite_in_place: bool = False
     preserve_original_cover: bool = False

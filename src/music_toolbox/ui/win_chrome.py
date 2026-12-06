@@ -196,3 +196,41 @@ def bring_window_to_front(widget: QWidget) -> None:
                 user32.AttachThreadInput(cur_tid, fg_tid, False)
     except Exception:
         return
+
+
+def trim_process_working_set() -> bool:
+    """Ask Windows to trim idle resident RAM pages for this process (safe no-op off-Windows/offscreen)."""
+    if sys.platform != "win32":
+        return False
+    if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        handle = kernel32.GetCurrentProcess()
+        trim_sentinel = ctypes.c_size_t(-1)
+
+        if hasattr(kernel32, "SetProcessWorkingSetSizeEx"):
+            kernel32.SetProcessWorkingSetSizeEx.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                wintypes.DWORD,
+            ]
+            kernel32.SetProcessWorkingSetSizeEx.restype = wintypes.BOOL
+            if kernel32.SetProcessWorkingSetSizeEx(handle, trim_sentinel, trim_sentinel, 0):
+                return True
+
+        kernel32.SetProcessWorkingSetSize.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+        ]
+        kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+        return bool(kernel32.SetProcessWorkingSetSize(handle, trim_sentinel, trim_sentinel))
+    except Exception:
+        return False

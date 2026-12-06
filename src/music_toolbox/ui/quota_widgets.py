@@ -159,39 +159,48 @@ class ApiQuotaCapsule(QFrame):
         )
 
 
-class MultiStageProgressBar(QWidget):
+class MultiStageProgressBar(QFrame):
     """Compact multi-stage progress bar distinguishing probe -> download (speed + ETA) -> packaging."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("QueueStageBar")
         self._stage = "idle"
+        self._is_dark = False
+        self._accent_hex = "#007AFF"
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(3)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(4)
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(8)
         self.stage_label = QLabel("")
-        self.stage_label.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self.stage_label.setObjectName("QueueStageTitle")
         self.detail_label = QLabel("")
-        self.detail_label.setStyleSheet("font-size: 11px; opacity: 0.78;")
+        self.detail_label.setObjectName("MutedLabel")
         top.addWidget(self.stage_label)
         top.addStretch(1)
         top.addWidget(self.detail_label)
         layout.addLayout(top)
 
         self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("SlimProgress")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(5)
+        self.progress_bar.setFixedHeight(4)
         layout.addWidget(self.progress_bar)
 
         self._anim = QPropertyAnimation(self.progress_bar, b"value", self)
         self._anim.setDuration(150)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def set_theme_colors(self, *, is_dark: bool, accent_hex: str) -> None:
+        self._is_dark = is_dark
+        self._accent_hex = accent_hex
+        self.stage_label.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {accent_hex};")
 
     @property
     def current_stage(self) -> str:
@@ -205,9 +214,11 @@ class MultiStageProgressBar(QWidget):
         speed_bps: float = 0.0,
         downloaded_bytes: int = 0,
         total_bytes: int = 0,
+        track_name: str = "",
     ) -> None:
         self._stage = stage
-        self.stage_label.setText(STAGE_LABELS.get(stage, stage))
+        base_label = STAGE_LABELS.get(stage, stage)
+        self.stage_label.setText(f"{base_label} · {track_name}" if track_name else base_label)
 
         if stage == "probing":
             self.progress_bar.setRange(0, 0)
@@ -243,6 +254,7 @@ class MultiStageProgressBar(QWidget):
         self._anim.start()
 
     def reset(self) -> None:
+        self._anim.stop()
         self._stage = "idle"
         self.stage_label.setText("")
         self.detail_label.setText("")

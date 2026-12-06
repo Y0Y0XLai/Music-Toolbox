@@ -659,7 +659,7 @@ QFrame#FilterPillBar {{
     background-color: {pal.bg};
     border-bottom: 1px solid {pal.hairline};
 }}
-QFrame#SearchModeCapsuleBar {{
+QFrame#SearchModeCapsuleBar, QFrame#QueueStageBar {{
     background-color: {pal.bg};
     border-bottom: 1px solid {pal.hairline};
 }}
@@ -1389,6 +1389,7 @@ QFrame#SettingsRowLast {{
 QToolTip {{
     background-color: {popup_bg};
     color: {pal.text};
+    border: 1px solid {pal.border};
     border-radius: {r_md}px;
     padding: 5px 9px;
     font-size: {fs}px;

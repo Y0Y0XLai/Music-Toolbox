@@ -33,7 +33,16 @@ from .main_window_builders import SUPPORTED_IMAGE_EXTS
 from .queue_controller import _queue_item_state
 from .settings_dialog import SettingsDialog
 from .theme import extract_cover_accent
-from .widgets import ROLE_DIMMED, ROLE_ICON_COLOR, ROLE_ICON_NAME, ROLE_PRIMARY, ROLE_SUBTITLE, StyledMenu
+from .widgets import (
+    ROLE_BADGE_COLOR,
+    ROLE_BADGE_TEXT,
+    ROLE_DIMMED,
+    ROLE_ICON_COLOR,
+    ROLE_ICON_NAME,
+    ROLE_PRIMARY,
+    ROLE_SUBTITLE,
+    StyledMenu,
+)
 
 
 @dataclass
@@ -430,11 +439,14 @@ class _WorkspaceMixin:
             self._save_persisted_settings(output_dir=chosen)
             self.pipeline.update_settings(self.settings)
             self._update_output_label()
+            self._schedule_output_dir_refresh(force=True)
             self.toast.show_toast("已更新預設輸出資料夾", level="success")
 
     def _commit_dialog_settings(self, updated: AppSettings) -> None:
         old_style = self.settings.lyrics_style
         old_digits = self.settings.lrc_ms_digits
+        old_include_tr = self.settings.include_translation_lyrics
+        old_out_dir = self.settings.output_dir
         old_br = self.settings.gd_audio_br
         old_theme = self.settings.theme_mode
         old_preset = self.settings.theme_preset
@@ -473,8 +485,14 @@ class _WorkspaceMixin:
             self._load_candidate_bundle(self._current_bundle.selected_track)
         elif self._current_bundle is not None:
             self._refresh_quality_badge(self._current_bundle)
-        if self.settings.lyrics_style != old_style or self.settings.lrc_ms_digits != old_digits:
+        if (
+            self.settings.lyrics_style != old_style
+            or self.settings.lrc_ms_digits != old_digits
+            or self.settings.include_translation_lyrics != old_include_tr
+        ):
             self._reformat_current_candidates()
+        if self.settings.output_dir != old_out_dir:
+            self._schedule_output_dir_refresh(force=True)
         self.toast.show_toast("已套用設定", level="success")
 
     def _sync_gd_source_and_quality_controls(self) -> None:
@@ -1019,12 +1037,46 @@ class _WorkspaceMixin:
             self.candidate_table.setItem(row, 2, ver_item)
             self._apply_candidate_quality_cell(row, t, pal)
         self._suppress_table_select = False
+        self._refresh_candidate_duplicate_badges()
+        if self._mode == "gd" and tracks:
+            self._schedule_output_dir_refresh()
         self._cand_col_layout.refit()
         self.cand_table_wrap.set_empty(len(tracks) == 0)
         self._refresh_gd_queue_bar()
         if self._mode in ("gd", "local"):
             self._refresh_filter_bars()
             self.apply_sidebar_filter(self._source_filter)
+
+    def _refresh_candidate_duplicate_badges(self) -> None:
+        """Apply instant in-memory duplicate badges (`已擁有` / `已在佇列`) on GD candidate rows."""
+        if not self._candidates or self.candidate_table.rowCount() != len(self._candidates):
+            return
+        if self._mode != "gd":
+            for row in range(len(self._candidates)):
+                item = self.candidate_table.item(row, 0)
+                if item is not None:
+                    item.setData(ROLE_BADGE_TEXT, "")
+                    item.setData(ROLE_BADGE_COLOR, "")
+            return
+        hits = self._output_dir_index.lookup(
+            self._candidates,
+            output_dir=Path(self.settings.output_dir),
+            queued_items=self._gd_queue,
+        )
+        for row, t in enumerate(self._candidates):
+            item = self.candidate_table.item(row, 0)
+            if item is None:
+                continue
+            badge = hits.get(f"{t.source}:{t.id}", "")
+            item.setData(ROLE_BADGE_TEXT, badge)
+            item.setData(ROLE_BADGE_COLOR, "accent" if badge == "已在佇列" else ("success" if badge else ""))
+            if badge == "已擁有":
+                item.setToolTip("輸出資料夾已有同名音檔")
+            elif badge == "已在佇列":
+                item.setToolTip("此曲目已在下載佇列中")
+            else:
+                item.setToolTip("")
+        self.candidate_table.viewport().update()
 
     def _sync_candidate_table_selection(self, track: GDTrack) -> None:
         target_key = (track.source, track.id)

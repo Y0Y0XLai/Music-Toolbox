@@ -37,6 +37,8 @@ _RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
 _QOBUZ_SIZE_RE = re.compile(r"_(?:230|300|600|max)\.jpg$", re.IGNORECASE)
 _APPLE_SIZE_RE = re.compile(r"/\d+x\d+bb\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
 _TIDAL_SIZE_RE = re.compile(r"/\d+x\d+\.jpg$", re.IGNORECASE)
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_CONTENT_RANGE_UNSAT_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -293,6 +295,23 @@ class GDClient:
     def get_quota_status(self) -> tuple[int, int, float]:
         """Return ``(used, limit, cooldown_sec)`` for the active GD API rate-limit bucket."""
         return self.rate_limiter.get_status(bucket=self.API_BUCKET)
+
+    def trim_memory_caches(self, *, keep_cover_keys: set[tuple[Any, ...]] | None = None) -> tuple[int, int]:
+        """Release cached high-res cover bytes and expired JSON entries to reduce idle RAM footprint."""
+        now = time.monotonic()
+        kept_keys = keep_cover_keys or set()
+        dropped_covers = 0
+        dropped_json = 0
+        with self._cache_lock:
+            for k in list(self._cover_cache.keys()):
+                if k not in kept_keys:
+                    self._cover_cache.pop(k, None)
+                    dropped_covers += 1
+            for k, (exp, _) in list(self._cache.items()):
+                if now > exp:
+                    self._cache.pop(k, None)
+                    dropped_json += 1
+        return dropped_covers, dropped_json
 
     def _cache_store_for(self, key: tuple[Any, ...]) -> tuple[OrderedDict[tuple[Any, ...], tuple[float, Any]], int]:
         if key and key[0] == "cover":
@@ -918,33 +937,106 @@ class GDClient:
         dest_path: Path,
         progress_cb: Callable[[int, int | None], None] | None = None,
         cancel_event: threading.Event | None = None,
+        *,
+        max_retries: int = 3,
     ) -> Path:
-        """Stream-download remote audio to `dest_path` with progress and cancellation support."""
+        """Stream-download remote audio to `dest_path` with `.part` HTTP Range resume and retry."""
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_name(dest_path.name + ".part")
-        downloaded = 0
+        backoffs = (1.5, 3.0, 6.0)
+        attempts = max(1, int(max_retries) + 1)
 
         try:
-            with self.cdn_client.stream("GET", url, follow_redirects=True) as resp:
-                resp.raise_for_status()
-                cl_raw = resp.headers.get("Content-Length", "")
-                total_bytes = int(cl_raw) if cl_raw.isdigit() else None
-                if progress_cb:
-                    progress_cb(0, total_bytes)
+            for attempt in range(attempts):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelledError("已取消下載")
 
-                with part_path.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=65536):
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise DownloadCancelledError("已取消下載")
-                        if not chunk:
+                resume_from = part_path.stat().st_size if part_path.is_file() else 0
+                headers = {"Range": f"bytes={resume_from}-"} if resume_from > 0 else {}
+
+                try:
+                    with self.cdn_client.stream("GET", url, headers=headers, follow_redirects=True) as resp:
+                        if resp.status_code == 416 and resume_from > 0:
+                            cr = resp.headers.get("Content-Range", "").strip()
+                            m_unsat = _CONTENT_RANGE_UNSAT_RE.match(cr)
+                            if m_unsat and int(m_unsat.group(1)) == resume_from:
+                                if progress_cb:
+                                    progress_cb(resume_from, resume_from)
+                                part_path.replace(dest_path)
+                                return dest_path
+                            part_path.unlink(missing_ok=True)
+                            if attempt + 1 < attempts:
+                                continue
+                            resp.raise_for_status()
+
+                        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                            delay = self._compute_retry_delay(resp, backoffs[min(attempt, len(backoffs) - 1)])
+                            RateLimiter._sleep_cancellable(delay, cancel_event)
                             continue
-                        fh.write(chunk)
-                        downloaded += len(chunk)
+
+                        resp.raise_for_status()
+
+                        cl_raw = resp.headers.get("Content-Length", "")
+                        cl_int = int(cl_raw) if cl_raw.isdigit() else None
+
+                        open_mode = "wb"
+                        downloaded = 0
+                        total_bytes = cl_int
+
+                        if resp.status_code == 206 and resume_from > 0:
+                            cr = resp.headers.get("Content-Range", "").strip()
+                            m_cr = _CONTENT_RANGE_RE.match(cr)
+                            if m_cr and int(m_cr.group(1)) == resume_from:
+                                open_mode = "ab"
+                                downloaded = resume_from
+                                if m_cr.group(3) != "*":
+                                    total_bytes = int(m_cr.group(3))
+                                elif cl_int is not None:
+                                    total_bytes = resume_from + cl_int
+                                else:
+                                    total_bytes = None
+                            else:
+                                # Server returned unexpected range start; restart cleanly from byte 0
+                                part_path.unlink(missing_ok=True)
+                                if attempt + 1 < attempts:
+                                    continue
+
                         if progress_cb:
                             progress_cb(downloaded, total_bytes)
 
-            part_path.replace(dest_path)
-            return dest_path
+                        with part_path.open(open_mode) as fh:
+                            for chunk in resp.iter_bytes():
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise DownloadCancelledError("已取消下載")
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+                                if progress_cb:
+                                    progress_cb(downloaded, total_bytes)
+
+                        if total_bytes is not None and downloaded < total_bytes:
+                            raise httpx.RemoteProtocolError(
+                                f"下載未完整 ({downloaded}/{total_bytes} bytes)"
+                            )
+
+                    part_path.replace(dest_path)
+                    return dest_path
+                except DownloadCancelledError:
+                    raise
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    if attempt + 1 < attempts:
+                        base_wait = backoffs[min(attempt, len(backoffs) - 1)]
+                        RateLimiter._sleep_cancellable(base_wait * random.uniform(0.85, 1.15), cancel_event)
+                        continue
+                    raise exc
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                        delay = self._compute_retry_delay(exc.response, backoffs[min(attempt, len(backoffs) - 1)])
+                        RateLimiter._sleep_cancellable(delay, cancel_event)
+                        continue
+                    raise
+            raise RuntimeError("音訊下載重試次數已達上限")
         except Exception:
             if part_path.exists():
                 part_path.unlink(missing_ok=True)

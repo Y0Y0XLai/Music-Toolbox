@@ -330,6 +330,11 @@ class SettingsDialog(ThemedDialog):
         self.export_sidecar_lrc_cb.setChecked(settings.export_sidecar_lrc)
         self._switches.append(self.export_sidecar_lrc_cb)
 
+        self.include_translation_cb = ToggleSwitch()
+        self.include_translation_cb.setAccessibleName("包含雙語與翻譯歌詞")
+        self.include_translation_cb.setChecked(settings.include_translation_lyrics)
+        self._switches.append(self.include_translation_cb)
+
         self.theme_combo = SafeComboBox()
         self.theme_combo.setFixedWidth(240)
         self.theme_combo.setAccessibleName("外觀主題")
@@ -448,6 +453,11 @@ class SettingsDialog(ThemedDialog):
 
         p2_r1 = _build_setting_row("預設歌詞格式", self.lyrics_style_combo)
         p2_r2 = _build_setting_row("時間戳毫秒精度", self.ms_digits_combo)
+        p2_r_tr = _build_setting_row(
+            "包含雙語／翻譯歌詞",
+            self.include_translation_cb,
+            description="預設僅保留原文；開啟後若來源提供譯文則一併輸出",
+        )
         p2_r3 = _build_setting_row(
             "同步產生同名 .lrc 歌詞檔",
             self.export_sidecar_lrc_cb,
@@ -471,6 +481,7 @@ class SettingsDialog(ThemedDialog):
                     [
                         (p2_r1, "歌詞 格式 相容度 逐字 逐行 純文字"),
                         (p2_r2, "毫秒 時間戳 精度"),
+                        (p2_r_tr, "雙語 翻譯 譯文 原文 歌詞"),
                         (p2_r3, "lrc 側載 外掛 同步 輸出"),
                     ],
                 ),
@@ -915,6 +926,7 @@ class SettingsDialog(ThemedDialog):
             gd_audio_br=gd_audio_br,
             lyrics_style=style,
             lrc_ms_digits=ms_digits,
+            include_translation_lyrics=self.include_translation_cb.isChecked(),
             gd_min_interval_sec=round(self.interval_spin.value(), 1),
             local_overwrite_in_place=self.local_overwrite_cb.isChecked(),
             preserve_original_cover=self.preserve_cover_cb.isChecked(),

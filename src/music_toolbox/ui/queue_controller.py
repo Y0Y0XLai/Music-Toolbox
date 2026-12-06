@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 from ..formatting import format_bytes, format_speed
 from ..models import GDQueueItem, GDTrack
 from ..task_store import save_task_queue
+from .quota_widgets import format_eta
 from .widgets import (
     ROLE_ICON_COLOR,
     ROLE_ICON_NAME,
@@ -27,7 +28,7 @@ def _queue_item_state(item: GDQueueItem) -> str:
         return "done"
     if item.status.startswith("已跳過"):
         return "skipped"
-    if item.status in ("處理中...", "下載中..."):
+    if item.status.startswith(("處理中", "下載中", "探測音質", "封面／歌詞封裝")):
         return "active"
     if item.status.startswith("失敗") or item.status == "已取消" or bool(item.error):
         return "error"
@@ -95,6 +96,8 @@ class _QueueMixin:
         if self._mode == "queue":
             self._refresh_filter_bars()
             self.apply_sidebar_filter(self._queue_filter)
+        if hasattr(self, "_refresh_candidate_duplicate_badges"):
+            self._refresh_candidate_duplicate_badges()
 
     def _update_queue_row(self, row: int, item: GDQueueItem) -> None:
         if not (0 <= row < self.queue_table.rowCount()):
@@ -123,12 +126,24 @@ class _QueueMixin:
         self.queue_table.setItem(row, 2, prog_item)
 
         if prog_state == "active":
-            stat_primary = f"{format_speed(item.speed_bps)} · 下載中" if item.speed_bps > 0 else item.status
-            stat_sub = (
-                f"{format_bytes(item.downloaded_bytes)} / {format_bytes(item.total_bytes)}"
-                if (item.downloaded_bytes > 0 and item.total_bytes > 0)
-                else "正在解析音訊串流"
-            )
+            if item.status.startswith("封面／歌詞封裝"):
+                stat_primary = "封面／歌詞封裝"
+                stat_sub = "正在寫入標籤、封面與歌詞"
+            elif item.speed_bps > 0:
+                stat_primary = f"{format_speed(item.speed_bps)} · 下載中"
+                if item.downloaded_bytes > 0 and item.total_bytes > 0:
+                    eta = format_eta(max(0, item.total_bytes - item.downloaded_bytes), item.speed_bps)
+                    base_sz = f"{format_bytes(item.downloaded_bytes)} / {format_bytes(item.total_bytes)}"
+                    stat_sub = f"{base_sz} · {eta}" if eta else base_sz
+                else:
+                    stat_sub = "串流下載中"
+            else:
+                stat_primary = "探測音質" if item.status.startswith("處理中") else item.status
+                stat_sub = (
+                    f"{format_bytes(item.downloaded_bytes)} / {format_bytes(item.total_bytes)}"
+                    if (item.downloaded_bytes > 0 and item.total_bytes > 0)
+                    else "正在驗證最高無損規格"
+                )
             stat_color = "accent"
         elif prog_state == "done":
             stat_primary = "已完成"
@@ -221,7 +236,7 @@ class _QueueMixin:
         """Reset any in-flight queue item cleanly when user cancels mid-download."""
         changed = False
         for item in self._gd_queue:
-            if item.status in ("處理中...", "下載中..."):
+            if _queue_item_state(item) == "active":
                 item.status = "已取消"
                 item.speed_bps = 0.0
                 changed = True
@@ -231,6 +246,10 @@ class _QueueMixin:
         tb = getattr(self, "_taskbar_progress", None)
         if tb is not None:
             tb.clear(self)
+        qbar = getattr(self, "queue_stage_bar", None)
+        if qbar is not None:
+            qbar.reset()
+            qbar.setVisible(False)
 
     def _start_queue_worker(self, status_text: str, *, only_indices: set[int] | None = None) -> None:
         self.audio_player.stop_sync()
@@ -369,6 +388,26 @@ class _QueueMixin:
             completed_pct = int(round(((idx * 100) + max(0, min(100, item.progress))) / total_q))
             tb.set_state(self, "normal")
             tb.set_progress(self, completed_pct, 100)
+        qbar = getattr(self, "queue_stage_bar", None)
+        if qbar is not None:
+            st_kind = _queue_item_state(item)
+            if st_kind == "active":
+                qbar.setVisible(True)
+                if item.status.startswith("封面／歌詞封裝"):
+                    qbar.set_stage("packaging", progress=item.progress, track_name=item.track.name)
+                elif item.status.startswith("下載中") or item.speed_bps > 0 or item.downloaded_bytes > 0:
+                    qbar.set_stage(
+                        "downloading",
+                        progress=item.progress,
+                        speed_bps=item.speed_bps,
+                        downloaded_bytes=item.downloaded_bytes,
+                        total_bytes=item.total_bytes,
+                        track_name=item.track.name,
+                    )
+                else:
+                    qbar.set_stage("probing", track_name=item.track.name)
+            elif st_kind == "done":
+                qbar.set_stage("done", progress=100, track_name=item.track.name)
         if _queue_item_state(item) in ("done", "error", "skipped"):
             self._persist_queue()
             if self._mode == "queue":
@@ -379,8 +418,14 @@ class _QueueMixin:
         tb = getattr(self, "_taskbar_progress", None)
         if tb is not None:
             tb.clear(self)
+        qbar = getattr(self, "queue_stage_bar", None)
+        if qbar is not None:
+            qbar.reset()
+            qbar.setVisible(False)
         self._persist_queue()
         self._refresh_queue_table()
+        if hasattr(self, "_schedule_output_dir_refresh"):
+            self._schedule_output_dir_refresh(force=True)
         msg = f"佇列下載完成：成功 {ok} 首，失敗 {failed} 首"
         self.status_label.setText(msg)
         self.toast.show_toast(msg, level="success" if failed == 0 else "warning")

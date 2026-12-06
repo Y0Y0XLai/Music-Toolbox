@@ -1,6 +1,6 @@
 [project]
 name = "music-toolbox"
-version = "0.3.0"
+version = "0.4.0"
 description = "Desktop music downloader and metadata/cover/verbatim-lyrics embedder powered by GD Studio API and LDDC."
 readme = "README.md"
 license = { text = "GPL-3.0-only" }

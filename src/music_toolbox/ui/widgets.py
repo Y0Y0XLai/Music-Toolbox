@@ -70,6 +70,8 @@ ROLE_DIMMED = int(Qt.ItemDataRole.UserRole) + 12
 ROLE_ICON_NAME = int(Qt.ItemDataRole.UserRole) + 13
 ROLE_ICON_COLOR = int(Qt.ItemDataRole.UserRole) + 14
 ROLE_PRIMARY_COLOR = int(Qt.ItemDataRole.UserRole) + 15
+ROLE_BADGE_TEXT = int(Qt.ItemDataRole.UserRole) + 16
+ROLE_BADGE_COLOR = int(Qt.ItemDataRole.UserRole) + 17
 
 ROLE_PROGRESS = int(Qt.ItemDataRole.UserRole) + 20
 ROLE_TASK_STATE = int(Qt.ItemDataRole.UserRole) + 21
@@ -995,7 +997,30 @@ class TwoLineItemDelegate(QStyledItemDelegate):
             s_color = self._muted_color
 
         top_h = rect.height() // 2 if subtitle else rect.height()
-        top_rect = QRect(rect.left(), rect.top(), rect.width(), top_h)
+        badge_text = str(index.data(ROLE_BADGE_TEXT) or "").strip()
+        top_w = rect.width()
+
+        if badge_text and top_w > 96:
+            badge_font = QFont(opt.font)
+            badge_font.setPixelSize(11)
+            badge_font.setWeight(QFont.Weight.DemiBold)
+            fm_badge = QFontMetrics(badge_font)
+            bw = fm_badge.horizontalAdvance(badge_text) + 12
+            bh = min(18, max(16, top_h - 2))
+            bx = rect.right() - bw + 1
+            by = rect.top() + (top_h - bh) // 2
+            badge_col = self._resolve_token_color(index.data(ROLE_BADGE_COLOR), fallback=self._accent_color)
+            badge_bg = QColor(badge_col)
+            badge_bg.setAlpha(40 if self._is_dark else 26)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(badge_bg)
+            painter.drawRoundedRect(QRectF(float(bx), float(by), float(bw), float(bh)), 4.0, 4.0)
+            painter.setFont(badge_font)
+            painter.setPen(badge_col)
+            painter.drawText(QRect(bx, by, bw, bh), Qt.AlignmentFlag.AlignCenter, badge_text)
+            top_w = max(24, rect.width() - bw - 8)
+
+        top_rect = QRect(rect.left(), rect.top(), top_w, top_h)
 
         painter.setFont(primary_font)
         painter.setPen(p_color)

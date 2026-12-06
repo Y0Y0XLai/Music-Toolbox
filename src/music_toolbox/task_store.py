@@ -125,7 +125,7 @@ def _dict_to_queue_item(data: Any) -> GDQueueItem | None:
     status = str(data.get("status") or "待下載")
     progress = int(data.get("progress") or 0)
     downloaded = int(data.get("downloaded_bytes") or 0)
-    if status.startswith("處理中") or status.startswith("下載中"):
+    if status.startswith(("處理中", "下載中", "探測音質", "封面／歌詞封裝")):
         status = "待下載"
         progress = 0
         downloaded = 0

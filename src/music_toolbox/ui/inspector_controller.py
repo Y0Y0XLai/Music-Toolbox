@@ -688,6 +688,7 @@ class _InspectorMixin:
                     title=title,
                     artist=artist,
                     album=album,
+                    include_translation=self.settings.include_translation_lyrics,
                 )
             else:
                 active.text = shift_lrc_timestamps(active.text, actual_delta)
@@ -724,6 +725,7 @@ class _InspectorMixin:
                 title=title,
                 artist=artist,
                 album=album,
+                include_translation=self.settings.include_translation_lyrics,
             )
 
     def _reformat_current_candidates(self) -> None:

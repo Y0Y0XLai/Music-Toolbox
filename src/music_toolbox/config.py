@@ -203,6 +203,7 @@ def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> 
         "gd_audio_br": gd_audio_br,
         "lyrics_style": settings.lyrics_style.value,
         "lrc_ms_digits": 2 if settings.lrc_ms_digits == 2 else 3,
+        "include_translation_lyrics": bool(settings.include_translation_lyrics),
         "gd_min_interval_sec": max(0.2, float(settings.gd_min_interval_sec)),
         "local_overwrite_in_place": bool(settings.local_overwrite_in_place),
         "preserve_original_cover": bool(settings.preserve_original_cover),
@@ -309,6 +310,9 @@ def load_settings(path: Path | None = None) -> AppSettings:
         gd_audio_br=gd_audio_br,
         lyrics_style=_parse_lyrics_style(data.get("lyrics_style")),
         lrc_ms_digits=lrc_ms_digits,
+        include_translation_lyrics=_bool_field(
+            "include_translation_lyrics", defaults.include_translation_lyrics
+        ),
         gd_min_interval_sec=gd_interval_val,
         local_overwrite_in_place=_bool_field("local_overwrite_in_place", defaults.local_overwrite_in_place),
         preserve_original_cover=_bool_field("preserve_original_cover", defaults.preserve_original_cover),

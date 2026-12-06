@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import gc
 import os
 from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QTimer, QVariantAnimation, Qt, Signal
+from PySide6.QtGui import QPixmapCache
 from PySide6.QtWidgets import QApplication, QDialog, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 
 from ..audio_player import AudioPreviewPlayer
 from ..config import get_app_root
+from ..duplicate_guard import OutputDirIndex
 from ..formatting import format_speed
 from ..models import (
     AppSettings,
@@ -37,10 +40,11 @@ from .main_window_builders import (
     _WindowBuilderMixin,
 )
 from .queue_controller import _QueueMixin, _queue_item_state
+from .quota_widgets import format_eta
 from .taskbar_progress import WindowsTaskbarProgress
 from .theme import resolve_effective_accent, resolve_is_dark, resolve_theme_palette
 from .widgets import DropOverlay, ToastManager
-from .win_chrome import bring_window_to_front
+from .win_chrome import bring_window_to_front, trim_process_working_set
 from .worker_manager import WorkerManager
 from .workspace_controller import _ModeWorkspaceState, _WorkspaceMixin
 
@@ -66,6 +70,7 @@ class MainWindow(
     """Unified single-sidebar desktop GUI for GD search, local repair, batch completion, and download queue."""
 
     _api_quota_changed = Signal(int, int, float)
+    _output_index_ready = Signal()
 
     def __init__(
         self,
@@ -146,9 +151,17 @@ class MainWindow(
             accent_hex=self._current_accent,
         )
         self._last_theme_key: tuple[bool, str, str, int] | None = None
+        self._last_static_theme_key: tuple[bool, str, int] | None = None
+        self._last_accent_theme_key: tuple[bool, str, str] | None = None
         self._adaptive_theme_timer = QTimer(self)
         self._adaptive_theme_timer.setSingleShot(True)
         self._adaptive_theme_timer.timeout.connect(self._apply_theme)
+
+        self._tray_sleep_timer = QTimer(self)
+        self._tray_sleep_timer.setSingleShot(True)
+        self._tray_sleep_timer.timeout.connect(self._enter_tray_deep_sleep)
+        self._output_dir_index = OutputDirIndex()
+        self._last_speed_bps = 0.0
 
         self._preview_source = ""
         self._preview_duration = 0.0
@@ -183,6 +196,7 @@ class MainWindow(
         self._sync_mode_ui()
         self._apply_theme()
         self._api_quota_changed.connect(self._on_api_quota_updated)
+        self._output_index_ready.connect(self._on_output_dir_index_ready)
         gd_client = self.pipeline.gd_client
         rl = getattr(gd_client, "rate_limiter", None)
         if rl is not None and hasattr(rl, "add_listener"):
@@ -193,6 +207,9 @@ class MainWindow(
             elif hasattr(rl, "get_status"):
                 used, lim, cd = rl.get_status()
                 self._on_api_quota_updated(used, lim, cd)
+
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            QTimer.singleShot(800, self._schedule_output_dir_refresh)
 
         self._startup_update_timer = QTimer(self)
         self._startup_update_timer.setSingleShot(True)
@@ -263,6 +280,7 @@ class MainWindow(
             self.status_label.setText(status_text)
 
     def _on_speed_changed(self, bps: float) -> None:
+        self._last_speed_bps = max(0.0, float(bps))
         if bps <= 0.0:
             self.speed_label.setText("↓ 0 B/s")
             self._set_widget_prop(self.speed_label, "idle", "true")
@@ -310,6 +328,8 @@ class MainWindow(
             self.progress_bar.setValue(100)
             self._set_busy(False)
             on_success(res)
+            if not self.isVisible() and not self._is_closing and not self._workers.is_busy():
+                self._tray_sleep_timer.start(2500)
 
         def _err(msg: str) -> None:
             self._active_job_kind = None
@@ -320,10 +340,17 @@ class MainWindow(
                 on_error(msg)
             if "已取消" not in msg:
                 QMessageBox.warning(self, "操作失敗", msg)
+            if not self.isVisible() and not self._is_closing and not self._workers.is_busy():
+                self._tray_sleep_timer.start(2500)
 
         def _on_prog(cur: int, tot: int) -> None:
             self.progress_bar.setRange(0, tot)
             self.progress_bar.setValue(cur)
+            if use_speed_callback and tot > 0 and cur > 0 and cur < tot and self._last_speed_bps > 1.0:
+                eta = format_eta(tot - cur, self._last_speed_bps)
+                if eta:
+                    pct = int(round((cur / tot) * 100))
+                    self.status_label.setText(f"下載中 {pct}% · {eta}")
 
         self._workers.launch(
             fn,
@@ -440,11 +467,13 @@ class MainWindow(
         self.status_label.setText(f"完成：{out_path}")
         self.toast.show_toast(f"輸出完成：{out_path.name}", level="success")
         self._notify_tray("輸出完成", out_path.name)
+        self._schedule_output_dir_refresh(force=True)
         if self.settings.auto_open_output_on_complete:
             self._open_output_dir()
 
     def _on_batch_export_finished(self, result: tuple[int, int, Path]) -> None:
         ok, failed, _ = result
+        self._schedule_output_dir_refresh(force=True)
         for item in self._batch_items:
             st = _batch_item_state(item)
             if st in ("done", "failed"):
@@ -583,6 +612,7 @@ class MainWindow(
             if behavior == CloseBehavior.MINIMIZE_TO_TRAY:
                 event.ignore()
                 self.hide()
+                self._tray_sleep_timer.start(2500)
                 if not self._tray_notified_once:
                     self._tray_notified_once = True
                     self._tray_icon.showMessage(
@@ -599,6 +629,7 @@ class MainWindow(
         self._is_closing = True
 
         self._startup_update_timer.stop()
+        self._tray_sleep_timer.stop()
         self._hide_search_history_popup()
         self._adaptive_theme_timer.stop()
         is_max = bool(self.isMaximized())
@@ -655,3 +686,66 @@ class MainWindow(
         cap = getattr(self, "api_quota_capsule", None)
         if cap is not None:
             cap.update_quota(used, limit, cooldown_sec)
+
+    def _schedule_output_dir_refresh(self, *, force: bool = False) -> None:
+        out_dir = Path(self.settings.output_dir)
+        if force:
+            self._output_dir_index.invalidate()
+        self._output_dir_index.refresh_async(
+            out_dir,
+            force=force,
+            on_ready=self._emit_output_index_ready,
+        )
+
+    def _emit_output_index_ready(self) -> None:
+        try:
+            self._output_index_ready.emit()
+        except RuntimeError:
+            pass
+
+    def _on_output_dir_index_ready(self) -> None:
+        if hasattr(self, "_refresh_candidate_duplicate_badges"):
+            self._refresh_candidate_duplicate_badges()
+
+    def _enter_tray_deep_sleep(self) -> dict[str, Any]:
+        """Release transient caches, idle preview COM buffers, and OS working set while hidden in tray."""
+        if self._is_closing or self.isVisible():
+            return {"skipped": True}
+
+        self._adaptive_theme_timer.stop()
+        self._hide_search_history_popup()
+        for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
+            if hasattr(wrap, "_skeleton") and hasattr(wrap._skeleton, "_timer"):
+                wrap._skeleton._timer.stop()
+
+        audio_released = False
+        if self.audio_player.state in ("paused", "stopped", "error"):
+            self.audio_player.close()
+            audio_released = True
+
+        gd_client = getattr(self.pipeline, "gd_client", None)
+        dropped_covers = 0
+        dropped_json = 0
+        if gd_client is not None and hasattr(gd_client, "trim_memory_caches"):
+            keep_keys: set[tuple[Any, ...]] = set()
+            if self._current_bundle is not None:
+                tr = self._current_bundle.selected_track
+                if tr.pic_id:
+                    keep_keys.add(("cover", tr.source, tr.pic_id))
+            dropped_covers, dropped_json = gd_client.trim_memory_caches(keep_cover_keys=keep_keys)
+
+        self._output_dir_index.clear()
+        QPixmapCache.clear()
+        gc.collect()
+
+        trimmed_ws = False
+        if not self._workers.is_busy():
+            trimmed_ws = trim_process_working_set()
+
+        return {
+            "skipped": False,
+            "audio_released": audio_released,
+            "dropped_covers": dropped_covers,
+            "dropped_json": dropped_json,
+            "trimmed_working_set": trimmed_ws,
+        }

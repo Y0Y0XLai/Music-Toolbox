@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import bisect
+import logging
 import queue
 import re
+import sqlite3
 import threading
 import time
 from difflib import SequenceMatcher
-from typing import Callable
+from pathlib import Path
+from typing import Any, Callable
 
 from LDDC.common.models import Lyrics, LyricsData, LyricsFormat, LyricsLine, LyricsType, LyricsWord, SearchType, SongInfo, Source
 from LDDC.common.time import ms2formattime, ms2roundedtime
@@ -22,10 +25,89 @@ from .models import DownloadCancelledError, LyricResult, LyricsStyle
 _DEFAULT_LDDC_SEARCH = search
 _LDDC_TUNE_LOCK = threading.Lock()
 _LDDC_TUNED = False
+_LDDC_CACHE_RECOVER_LOCK = threading.Lock()
+_LAST_CACHE_RECOVER_AT = 0.0
+_LOGGER = logging.getLogger("music_toolbox.lyrics_service")
+
+_CORRUPT_SQLITE_MARKERS = (
+    "malformed",
+    "not a database",
+    "disk i/o error",
+    "database corruption",
+    "corrupt",
+)
+
+
+def _is_corrupt_sqlite_error(exc: BaseException) -> bool:
+    """Detect SQLite / diskcache database corruption exceptions."""
+    cur: BaseException | None = exc
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        if isinstance(cur, (sqlite3.DatabaseError, sqlite3.OperationalError)):
+            msg = str(cur).lower()
+            if isinstance(cur, sqlite3.DatabaseError) or any(m in msg for m in _CORRUPT_SQLITE_MARKERS):
+                return True
+        msg = str(cur).lower()
+        if any(m in msg for m in _CORRUPT_SQLITE_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def recover_lddc_cache(*, cache_obj: Any = None, cache_dir_override: Path | None = None) -> bool:
+    """Safely clear and rebuild a corrupted LDDC diskcache SQLite store (rate-limited & thread-safe)."""
+    global _LAST_CACHE_RECOVER_AT
+    with _LDDC_CACHE_RECOVER_LOCK:
+        now = time.monotonic()
+        if cache_obj is None and cache_dir_override is None and (now - _LAST_CACHE_RECOVER_AT) < 10.0:
+            return False
+        _LAST_CACHE_RECOVER_AT = now
+        try:
+            target_cache = cache_obj
+            target_dir = cache_dir_override
+            if target_cache is None:
+                from LDDC.common.data.cache import cache as lddc_cache
+                target_cache = lddc_cache
+            if target_dir is None:
+                from LDDC.common.paths import cache_dir as lddc_cache_dir
+                target_dir = Path(lddc_cache_dir)
+
+            try:
+                target_cache.close()
+            except Exception:
+                pass
+
+            if target_dir is not None and target_dir.is_dir():
+                for entry in list(target_dir.iterdir()):
+                    if entry.is_file() and entry.name.startswith("cache.db"):
+                        try:
+                            entry.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            try:
+                target_cache.clear()
+            except Exception:
+                pass
+            _LOGGER.warning("Recovered corrupted LDDC diskcache under %s", target_dir)
+            return True
+        except Exception:
+            _LOGGER.exception("Failed to recover LDDC diskcache")
+            return False
+
+
+def _call_lddc_resilient(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke an LDDC API call, automatically rebuilding diskcache once on SQLite corruption."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:
+        if _is_corrupt_sqlite_error(exc) and recover_lddc_cache():
+            return fn(*args, **kwargs)
+        raise
 
 
 def _maybe_tune_lddc_clients() -> None:
-    """Extend LDDC httpx Keep-Alive expiry (5s -> 60s) and cap overseas LRCLIB timeout."""
+    """Extend LDDC httpx Keep-Alive expiry (5s -> 60s) and cap timeouts across all cloud lyric APIs."""
     global _LDDC_TUNED
     if _LDDC_TUNED or search is not _DEFAULT_LDDC_SEARCH:
         return
@@ -47,6 +129,8 @@ def _maybe_tune_lddc_clients() -> None:
                         pool._keepalive_expiry = 60.0
                     if src == Source.LRCLIB:
                         client.timeout = httpx.Timeout(12.0, connect=6.0)
+                    else:
+                        client.timeout = httpx.Timeout(15.0, connect=6.0)
             _LDDC_TUNED = True
         except Exception:
             _LDDC_TUNED = True
@@ -132,13 +216,9 @@ def shift_lrc_timestamps(text: str, offset_ms: int) -> str:
     return res
 
 
-def shift_lddc_lyrics(lyrics: Lyrics, offset_ms: int) -> Lyrics:
-    """Return a copy of LDDC `Lyrics` with all original timestamps shifted by `offset_ms`."""
-    orig_lines = lyrics.get("orig")
-    if offset_ms == 0 or not orig_lines:
-        return lyrics
+def _shift_track_lines(track_lines: LyricsData, offset_ms: int) -> LyricsData:
     new_lines: list[LyricsLine] = []
-    for line in orig_lines:
+    for line in track_lines:
         l_start = max(0, line.start + offset_ms) if line.start is not None else None
         l_end = max(0, line.end + offset_ms) if line.end is not None else None
         new_words = [
@@ -150,11 +230,21 @@ def shift_lddc_lyrics(lyrics: Lyrics, offset_ms: int) -> Lyrics:
             for w in line.words
         ]
         new_lines.append(LyricsLine(l_start, l_end, new_words))
+    return LyricsData(new_lines)
 
+
+def shift_lddc_lyrics(lyrics: Lyrics, offset_ms: int) -> Lyrics:
+    """Return a copy of LDDC `Lyrics` with original (and translation if present) timestamps shifted."""
+    orig_lines = lyrics.get("orig")
+    if offset_ms == 0 or not orig_lines:
+        return lyrics
     shifted = Lyrics(lyrics.info)
     shifted.types = dict(lyrics.types)
     shifted.tags = dict(lyrics.tags)
-    shifted["orig"] = LyricsData(new_lines)
+    shifted["orig"] = _shift_track_lines(orig_lines, offset_ms)
+    ts_lines = lyrics.get("ts")
+    if ts_lines:
+        shifted["ts"] = _shift_track_lines(ts_lines, offset_ms)
     return shifted
 
 
@@ -457,7 +547,50 @@ def uncensor_lddc_lyrics(
     patched_lyrics.types = dict(verbatim_lyrics.types)
     patched_lyrics.tags = dict(verbatim_lyrics.tags)
     patched_lyrics["orig"] = LyricsData(new_lines)
+    if "ts" in verbatim_lyrics:
+        patched_lyrics["ts"] = verbatim_lyrics["ts"]
     return patched_lyrics, restored_total
+
+
+def _line_start_ms(line: LyricsLine) -> int | None:
+    if line.words and line.words[0].start is not None:
+        return line.words[0].start
+    return line.start
+
+
+def _match_translation_lines(
+    orig_lines: LyricsData,
+    ts_lines: LyricsData | None,
+) -> list[str | None]:
+    """Align translated lines (`ts`) to `orig` lines by timestamp (<= 120ms) or index fallback."""
+    if not ts_lines:
+        return [None] * len(orig_lines)
+    ts_entries: list[tuple[int | None, str]] = [
+        (_line_start_ms(tl), _line_text(tl).strip()) for tl in ts_lines
+    ]
+    ts_entries = [(st, txt) for st, txt in ts_entries if txt and txt != "//"]
+    if not ts_entries:
+        return [None] * len(orig_lines)
+
+    used: set[int] = set()
+    matched: list[str | None] = [None] * len(orig_lines)
+    for i, oline in enumerate(orig_lines):
+        o_start = _line_start_ms(oline)
+        if o_start is None:
+            continue
+        best_j = -1
+        best_diff = 121
+        for j, (t_start, _txt) in enumerate(ts_entries):
+            if j in used or t_start is None:
+                continue
+            diff = abs(t_start - o_start)
+            if diff < best_diff:
+                best_diff = diff
+                best_j = j
+        if best_j >= 0:
+            used.add(best_j)
+            matched[i] = ts_entries[best_j][1]
+    return matched
 
 
 def format_lddc_lyrics_orig_only(
@@ -467,14 +600,30 @@ def format_lddc_lyrics_orig_only(
     title: str = "",
     artist: str = "",
     album: str = "",
+    *,
+    include_translation: bool = False,
 ) -> str:
-    """Format LDDC Lyrics using ONLY original-language lines (`orig`), discarding translations/roma."""
+    """Format LDDC Lyrics using original lines (`orig`), optionally interleaving aligned translations (`ts`)."""
     orig_lines = lyrics.get("orig")
     if not orig_lines:
         return ""
 
+    aligned_ts = (
+        _match_translation_lines(orig_lines, lyrics.get("ts"))
+        if include_translation
+        else [None] * len(orig_lines)
+    )
+
     if style == LyricsStyle.PLAIN_TEXT:
-        plain_lines = [text for line in orig_lines if (text := _line_text(line).strip())]
+        plain_lines: list[str] = []
+        for idx, line in enumerate(orig_lines):
+            text = _line_text(line).strip()
+            if not text:
+                continue
+            plain_lines.append(text)
+            tr = aligned_ts[idx]
+            if tr and tr != text:
+                plain_lines.append(tr)
         return ("\n".join(plain_lines) + "\n") if plain_lines else ""
 
     orig_type = lyrics.types.get("orig")
@@ -500,12 +649,8 @@ def format_lddc_lyrics_orig_only(
         header_lines.append(f"[al:{album}]")
 
     body_lines: list[str] = []
-    for line in orig_lines:
-        line_start = (
-            line.words[0].start
-            if line.words and line.words[0].start is not None
-            else line.start
-        )
+    for idx, line in enumerate(orig_lines):
+        line_start = _line_start_ms(line)
         line_end = (
             line.words[-1].end
             if line.words and line.words[-1].end is not None
@@ -520,6 +665,11 @@ def format_lddc_lyrics_orig_only(
         )
         if rendered.strip():
             body_lines.append(rendered)
+            tr = aligned_ts[idx]
+            orig_plain = _line_text(line).strip()
+            if tr and tr != orig_plain:
+                ts_prefix = f"[{ms_converter(max(0, line_start))}]" if line_start is not None else ""
+                body_lines.append(f"{ts_prefix}{tr}")
 
     if not body_lines:
         return ""
@@ -535,6 +685,8 @@ def reformat_lyric_result(
     title: str = "",
     artist: str = "",
     album: str = "",
+    *,
+    include_translation: bool = False,
 ) -> str:
     """Re-render an existing LyricResult into a different LyricsStyle locally without re-fetching."""
     if result.raw_lyrics is not None:
@@ -545,6 +697,7 @@ def reformat_lyric_result(
             title=title,
             artist=artist,
             album=album,
+            include_translation=include_translation,
         )
     base_text = result.raw_text or result.text
     if style == LyricsStyle.PLAIN_TEXT:
@@ -615,6 +768,7 @@ def _search_and_fetch_source(
     orig_album: str,
     min_score: float = 50.0,
     cancel_event: threading.Event | None = None,
+    include_translation: bool = False,
 ) -> list[tuple[Source, LyricResult]]:
     if cancel_event is not None and cancel_event.is_set():
         return []
@@ -631,7 +785,7 @@ def _search_and_fetch_source(
         if cancel_event is not None and cancel_event.is_set():
             return []
         try:
-            results = search(source, kw, SearchType.SONG, page=1)
+            results = _call_lddc_resilient(search, source, kw, SearchType.SONG, page=1)
         except Exception:
             continue
         _maybe_tune_lddc_clients()
@@ -656,7 +810,7 @@ def _search_and_fetch_source(
         if cancel_event is not None and cancel_event.is_set():
             return fetched
         try:
-            lyrics = get_lyrics(song_info)
+            lyrics = _call_lddc_resilient(get_lyrics, song_info)
         except Exception:
             continue
 
@@ -673,6 +827,7 @@ def _search_and_fetch_source(
             title=orig_title or (song_info.title or ""),
             artist=orig_artist or song_info.str_artist,
             album=orig_album or (song_info.album or ""),
+            include_translation=include_translation,
         )
         if not formatted.strip():
             continue
@@ -721,6 +876,8 @@ def _run_source_stage(
     orig_album: str,
     cancel_event: threading.Event | None = None,
     straggler_grace_sec: float | None = 3.5,
+    stage_timeout_sec: float | None = 18.0,
+    include_translation: bool = False,
 ) -> list[tuple[Source, LyricResult]]:
     if not sources:
         return []
@@ -731,6 +888,7 @@ def _run_source_stage(
     results_q: queue.Queue[list[tuple[Source, LyricResult]] | None] = queue.Queue()
     remaining = len(sources)
     clean_verbatim_at: float | None = None
+    stage_started_at = time.monotonic()
 
     def _worker(src: Source) -> None:
         try:
@@ -747,6 +905,7 @@ def _run_source_stage(
                 orig_album,
                 50.0,
                 cancel_event,
+                include_translation,
             )
             results_q.put(batch)
         except Exception:
@@ -773,11 +932,18 @@ def _run_source_stage(
                 ):
                     clean_verbatim_at = time.monotonic()
 
+        now = time.monotonic()
         if (
             remaining > 0
             and straggler_grace_sec is not None
             and clean_verbatim_at is not None
-            and (time.monotonic() - clean_verbatim_at >= straggler_grace_sec)
+            and (now - clean_verbatim_at >= straggler_grace_sec)
+        ):
+            break
+        if (
+            remaining > 0
+            and stage_timeout_sec is not None
+            and (now - stage_started_at >= stage_timeout_sec)
         ):
             break
 
@@ -793,8 +959,10 @@ def fetch_best_lyrics(
     ms_digits: int = 3,
     gd_fallback_fn: Callable[[], str] | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    include_translation: bool = False,
 ) -> tuple[LyricResult | None, list[LyricResult]]:
-    """Fetch verbatim original-only lyrics (with on-demand LRCLIB uncensoring) and GD fallback."""
+    """Fetch verbatim original lyrics (with optional bilingual translation, LRCLIB uncensoring & GD fallback)."""
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCancelledError("已取消")
 
@@ -819,6 +987,8 @@ def fetch_best_lyrics(
         orig_album=album,
         cancel_event=cancel_event,
         straggler_grace_sec=3.5,
+        stage_timeout_sec=18.0,
+        include_translation=include_translation,
     )
 
     # Stage 2: query overseas LRCLIB only if Stage 1 lacked a clean uncensored verbatim lyric
@@ -841,6 +1011,8 @@ def fetch_best_lyrics(
                 orig_album=album,
                 cancel_event=cancel_event,
                 straggler_grace_sec=None,
+                stage_timeout_sec=14.0,
+                include_translation=include_translation,
             )
         )
 
@@ -878,6 +1050,7 @@ def fetch_best_lyrics(
                         title=title,
                         artist=orig_artist,
                         album=album,
+                        include_translation=include_translation,
                     )
                     remaining = count_censored_tokens(patched_text)
                     ref_name = best_ref.short_source or best_ref.raw_source

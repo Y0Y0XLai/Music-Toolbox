@@ -34,7 +34,7 @@ from .icons import (
     make_text_check_icon,
 )
 from .main_window_builders import BRAND_SLOT_WIDTH, NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH
-from .theme_accent import compose_fast_theme_qss
+from .theme_accent import build_accent_overlay_qss, get_static_base_qss
 from .theme import (
     ACCENT_COLOR_OPTIONS,
     UNIFIED_THEME_OPTIONS,
@@ -340,7 +340,11 @@ class _ChromeMixin:
             self._restore_from_tray()
 
     def _restore_from_tray(self) -> None:
+        if hasattr(self, "_tray_sleep_timer"):
+            self._tray_sleep_timer.stop()
         bring_window_to_front(self)
+        if hasattr(self, "_schedule_output_dir_refresh"):
+            self._schedule_output_dir_refresh()
 
     def _quit_completely(self) -> None:
         self._force_quit = True
@@ -794,25 +798,37 @@ class _ChromeMixin:
         )
         self._palette = pal
         font_px = 14 if self.settings.ui_font_size == 14 else 12
+        static_key = (self._is_dark, self.settings.theme_preset, font_px)
+        accent_key = (self._is_dark, self.settings.theme_preset, self._current_accent)
         theme_key = (self._is_dark, self.settings.theme_preset, self._current_accent, font_px)
         if qapp is not None and theme_key != self._last_theme_key:
             self._last_theme_key = theme_key
             qapp.setPalette(build_qt_palette(pal))
-            qapp.setStyleSheet(
-                compose_fast_theme_qss(
-                    is_dark=self._is_dark,
-                    accent_hex=self._current_accent,
-                    preset=self.settings.theme_preset,
-                    base_font_px=font_px,
+            if static_key != getattr(self, "_last_static_theme_key", None):
+                self._last_static_theme_key = static_key
+                qapp.setStyleSheet(
+                    get_static_base_qss(
+                        is_dark=self._is_dark,
+                        preset=self.settings.theme_preset,
+                        base_font_px=font_px,
+                    )
                 )
-            )
-            apply_windows_titlebar_theme(
-                self,
-                is_dark=self._is_dark,
-                caption_hex=pal.chrome,
-                text_hex=pal.text,
-                border_hex=pal.hairline,
-            )
+                apply_windows_titlebar_theme(
+                    self,
+                    is_dark=self._is_dark,
+                    caption_hex=pal.chrome,
+                    text_hex=pal.text,
+                    border_hex=pal.hairline,
+                )
+            if accent_key != getattr(self, "_last_accent_theme_key", None):
+                self._last_accent_theme_key = accent_key
+                self.setStyleSheet(
+                    build_accent_overlay_qss(
+                        is_dark=self._is_dark,
+                        accent_hex=self._current_accent,
+                        preset=self.settings.theme_preset,
+                    )
+                )
 
         self._two_line_delegate.set_palette_colors(
             is_dark=self._is_dark,
@@ -833,6 +849,9 @@ class _ChromeMixin:
         cap = getattr(self, "api_quota_capsule", None)
         if cap is not None:
             cap.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
+        qbar = getattr(self, "queue_stage_bar", None)
+        if qbar is not None:
+            qbar.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
         lview = getattr(self, "lyrics_view", None)
         if lview is not None:
             lview.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
