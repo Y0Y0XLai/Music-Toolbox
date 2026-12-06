@@ -2,6 +2,19 @@
 
 本專案版本紀錄格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。
 
+## [0.3.0] - 2026-12-06
+
+### 新增 (Added)
+- **純 Qt 圖片引擎與核心基礎設施**：新增純 Qt `image_ops.py` 取代 Pillow 進行封面驗證、標頭解析（Progressive / CMYK JPEG、WebP、PNG Alpha）、縮放轉檔與主色採樣；新增統一原子寫檔與 Windows 暫時鎖檔重試（`io_utils.py`）、`settings.json` / `tasks.json` 的 `schema_version = 1` 向下相容遷移、循環錯誤日誌（`logs/app.log`，於「設定 → 關於」提供「開啟日誌資料夾」並保留於自動更新白名單）、以及 `MusicSourceProvider` 抽象介面。
+- **專輯搜尋、網易雲歌單解析與 GD / Solara JSON 匯入**：線上搜尋左側候選區新增「單曲 / 專輯 / 歌單」切換與「匯入 JSON」按鈕，亦支援將 GD 網頁版／Solara 匯出的 `.json` 直接拖放至主視窗匯入並自動偵測輸出資料夾與佇列重複曲目。
+- **全平台原圖封面升級、高音質來源順位與本地標籤優先匹配**：升級 Qobuz / NetEase / JOOX / Apple / Tidal 高解析原圖封面與同專輯封面快取；同音質規格平手時優先選取 `Qobuz > Tidal > JOOX / QQ > Apple > NetEase`；本地單檔與批次補全皆改為「有效內嵌標籤優先、無效佔位標籤再退回檔名」。
+- **API 額度膠囊、Windows 工作列進度與無阻斷佇列**：狀態列新增可觀測分桶持久化 `RateLimiter` 驅動的 `ApiQuotaCapsule`（常態／預警／HTTP `429 Retry-After` 冷卻倒數），並支援原生 Windows 工作列進度條（`ITaskbarList3`）與下載進行中追加曲目／移除待下載項目。
+- **歌詞雙模式預覽、QSS 動靜分離與 HiDPI 封面渲染**：右側歌詞區改為「純淨預覽」（隱藏時間標記、支援試聽高亮對拍與點擊跳轉）與「原始碼編輯」一鍵無損切換；將主題樣式拆為快取靜態基底與完整動態點綴色覆蓋層，封面依 `devicePixelRatioF()` 以實體像素銳利渲染；CI 加入 `ruff` 靜態檢查。
+
+### 變更與優化 (Changed)
+- **移除 Pillow 依賴並開啟 `optimize=1` 封裝**：徹底自執行環境與可攜包移除 Pillow，大幅縮減安裝包體積與冷啟動相依（保留 LDDC 歌詞快取所需的 `sqlite3` 確保凍結版穩定運作）。
+- **HTTP 429 / 502 / 503 / 504 退避重試**：強化 GD API 遇到限流或短暫閘道錯誤時的 `Retry-After` 與 jitter 退避復原能力。
+
 ## [0.2.5] - 2026-12-04
 
 ### 變更與優化 (Changed)
