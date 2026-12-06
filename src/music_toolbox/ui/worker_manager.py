@@ -28,8 +28,13 @@ class WorkerManager:
         return bool(self.active_worker is not None and self.active_worker.isRunning())
 
     @property
+    def is_active_queue_job(self) -> bool:
+        """True only while the current active foreground worker is a queue download."""
+        return bool(self._queue_job_seq is not None and self.is_busy())
+
+    @property
     def is_queue_busy(self) -> bool:
-        if self._queue_job_seq is not None and self.is_busy():
+        if self.is_active_queue_job:
             return True
         return any(w.isRunning() for w in self._queue_workers)
 
@@ -119,8 +124,28 @@ class WorkerManager:
         if on_speed is not None:
             worker.speed_changed.connect(lambda bps, s=seq: s == self.job_seq and on_speed(bps))
 
-        worker.result_ready.connect(lambda res, s=seq: s == self.job_seq and on_success(res))
-        worker.error_occurred.connect(lambda msg, s=seq: s == self.job_seq and on_error(msg))
+        def _release_active(w: TaskWorker = worker, s: int = seq) -> None:
+            if self.active_worker is w:
+                self.active_worker = None
+                if w.isRunning() and w not in self.retired_workers:
+                    self.retired_workers.append(w)
+            if self._queue_job_seq == s:
+                self._queue_job_seq = None
+
+        def _handle_success(res: Any, w: TaskWorker = worker, s: int = seq) -> None:
+            if s != self.job_seq:
+                return
+            _release_active(w, s)
+            on_success(res)
+
+        def _handle_error(msg: str, w: TaskWorker = worker, s: int = seq) -> None:
+            if s != self.job_seq:
+                return
+            _release_active(w, s)
+            on_error(msg)
+
+        worker.result_ready.connect(_handle_success)
+        worker.error_occurred.connect(_handle_error)
         worker.finished.connect(lambda w=worker, s=seq: self._on_worker_finished(w, s))
 
         self.active_worker = worker

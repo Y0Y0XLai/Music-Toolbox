@@ -311,7 +311,9 @@ class AudioPreviewPlayer(QObject):
         load_started_at = 0.0
         last_emitted_state = "stopped"
         last_poll = 0.0
+        last_known_pos = 0.0
         pending_seek_target: float | None = None
+        pending_seek_origin = 0.0
         pending_seek_until = 0.0
 
         try:
@@ -347,7 +349,9 @@ class AudioPreviewPlayer(QObject):
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        last_known_pos = 0.0
                         pending_seek_target = None
+                        pending_seek_origin = 0.0
                         pending_seek_until = 0.0
                         last_emitted_state = "stopped"
                         if done_ev is not None:
@@ -359,7 +363,9 @@ class AudioPreviewPlayer(QObject):
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        last_known_pos = 0.0
                         pending_seek_target = None
+                        pending_seek_origin = 0.0
                         pending_seek_until = 0.0
 
                         with self._lock:
@@ -422,7 +428,7 @@ class AudioPreviewPlayer(QObject):
                     elif op == "seek":
                         if player.value and cmd[1] == active_seq:
                             target_pos = max(0.0, float(cmd[2]))
-                            pv = _PROPVARIANT(vt=_VT_I8, hVal=int(target_pos * 1e7))
+                            pv = _PROPVARIANT(vt=_VT_I8, hVal=int(round(target_pos * 1e7)))
                             _vcall(
                                 player,
                                 _SLOT_SET_POSITION,
@@ -432,8 +438,10 @@ class AudioPreviewPlayer(QObject):
                                 ctypes.byref(pv),
                             )
                             # IMFPMediaPlayer::SetPosition is async; do not emit stale pre-seek GetPosition()
+                            pending_seek_origin = last_known_pos
                             pending_seek_target = target_pos
                             pending_seek_until = time.monotonic() + 1.5
+                            last_known_pos = target_pos
                             dur_s = max(self._duration_sec, target_pos)
                             self.position_changed.emit(target_pos, dur_s)
 
@@ -486,7 +494,9 @@ class AudioPreviewPlayer(QObject):
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        last_known_pos = 0.0
                         pending_seek_target = None
+                        pending_seek_origin = 0.0
                         pending_seek_until = 0.0
                         with self._lock:
                             self._state = "stopped"
@@ -539,12 +549,17 @@ class AudioPreviewPlayer(QObject):
                         if dur_s > 0:
                             self._duration_sec = dur_s
                         if pending_seek_target is not None:
-                            if abs(pos_s - pending_seek_target) <= 1.2 or now >= pending_seek_until:
+                            dist_target = abs(pos_s - pending_seek_target)
+                            jump_span = abs(pending_seek_target - pending_seek_origin)
+                            settled = (dist_target <= 0.35) or (dist_target <= 1.0 and jump_span > 1.5)
+                            if settled or now >= pending_seek_until:
                                 pending_seek_target = None
+                                pending_seek_origin = 0.0
                                 pending_seek_until = 0.0
                             else:
                                 continue
-                        self.position_changed.emit(max(0.0, pos_s), max(0.0, dur_s))
+                        last_known_pos = max(0.0, pos_s)
+                        self.position_changed.emit(last_known_pos, max(0.0, dur_s))
 
                 if not handled_cmd:
                     time.sleep(0.02)

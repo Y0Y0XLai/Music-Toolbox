@@ -264,7 +264,7 @@ class _InspectorMixin:
         self.preview_next_btn.setEnabled(can_step)
         can_seek = has_src and (is_active or self._preview_duration > 0.0)
         self.preview_back10_btn.setEnabled(can_seek)
-        self.preview_fwd30_btn.setEnabled(can_seek)
+        self.preview_fwd10_btn.setEnabled(can_seek)
         self.preview_slider.setEnabled(is_active or (has_src and self._preview_duration > 0.0))
         self._refresh_preview_transport_icons()
 
@@ -301,7 +301,7 @@ class _InspectorMixin:
 
         seek_col = pal.text if self.preview_back10_btn.isEnabled() else pal.text_tertiary
         self.preview_back10_btn.setIcon(make_icon("rewind_10", seek_col, size=16))
-        self.preview_fwd30_btn.setIcon(make_icon("forward_30", seek_col, size=16))
+        self.preview_fwd10_btn.setIcon(make_icon("forward_10", seek_col, size=16))
 
     def _toggle_preview_shuffle(self) -> None:
         self._preview_shuffle = not bool(getattr(self, "_preview_shuffle", False))
@@ -359,8 +359,10 @@ class _InspectorMixin:
     def _seek_preview_relative(self, delta_sec: float) -> None:
         if not self._preview_source or self._preview_duration <= 0.0:
             return
-        cur_sec = (self.preview_slider.value() / 1000.0) * self._preview_duration
-        target = max(0.0, min(max(0.0, self._preview_duration - 0.1), cur_sec + delta_sec))
+        pending = getattr(self, "_pending_seek_target", None)
+        cur_sec = float(pending) if pending is not None else float(getattr(self, "_preview_position", 0.0))
+        max_pos = max(0.0, self._preview_duration - 0.1)
+        target = round(max(0.0, min(max_pos, cur_sec + float(delta_sec))), 2)
         self._commit_preview_seek(target)
 
     def _commit_preview_seek(self, target_sec: float) -> None:
@@ -368,6 +370,9 @@ class _InspectorMixin:
             return
         dur = self._preview_duration
         clamped = max(0.0, min(dur, float(target_sec)) if dur > 0.0 else float(target_sec))
+        clamped = round(clamped, 2)
+        self._pending_seek_origin = float(getattr(self, "_preview_position", 0.0))
+        self._preview_position = clamped
         self._pending_seek_target = clamped
         self._pending_seek_until = time.monotonic() + 1.5
         if dur > 0.0:
@@ -415,12 +420,16 @@ class _InspectorMixin:
             self.audio_player.stop()
         self._preview_source = clean_src
         self._preview_duration = float(duration_sec) if duration_sec and duration_sec > 0 else 0.0
+        self._preview_position = 0.0
+        self._pending_seek_origin = 0.0
         self._pending_seek_target = None
         self._pending_seek_until = 0.0
         self._reset_preview_controls(has_src=bool(self._preview_source))
         self._sync_copy_url_visibility()
 
     def _reset_preview_controls(self, *, has_src: bool) -> None:
+        self._preview_position = 0.0
+        self._pending_seek_origin = 0.0
         self._pending_seek_target = None
         self._pending_seek_until = 0.0
         self.preview_slider.blockSignals(True)
@@ -462,12 +471,18 @@ class _InspectorMixin:
 
         pending = getattr(self, "_pending_seek_target", None)
         if pending is not None:
-            if abs(pos_sec - pending) <= 1.2 or time.monotonic() >= getattr(self, "_pending_seek_until", 0.0):
+            origin = float(getattr(self, "_pending_seek_origin", 0.0))
+            dist_target = abs(pos_sec - pending)
+            jump_span = abs(pending - origin)
+            settled = (dist_target <= 0.35) or (dist_target <= 1.0 and jump_span > 1.5)
+            if settled or time.monotonic() >= getattr(self, "_pending_seek_until", 0.0):
                 self._pending_seek_target = None
+                self._pending_seek_origin = 0.0
                 self._pending_seek_until = 0.0
             else:
                 return
 
+        self._preview_position = max(0.0, float(pos_sec))
         if not self._slider_dragging and dur > 0:
             ratio = max(0, min(1000, int(round((pos_sec / dur) * 1000))))
             self.preview_slider.blockSignals(True)
@@ -524,13 +539,13 @@ class _InspectorMixin:
 
     def _on_preview_slider_moved(self, value: int) -> None:
         if self._preview_duration > 0:
-            target = (value / 1000.0) * self._preview_duration
+            target = round((value / 1000.0) * self._preview_duration, 2)
             self.preview_elapsed_label.setText(format_mmss_hundredths(target))
 
     def _on_preview_slider_released(self) -> None:
         self._slider_dragging = False
         if self._preview_duration > 0:
-            target = (self.preview_slider.value() / 1000.0) * self._preview_duration
+            target = round((self.preview_slider.value() / 1000.0) * self._preview_duration, 2)
             self._commit_preview_seek(target)
 
     def _on_preview_error(self, msg: str) -> None:

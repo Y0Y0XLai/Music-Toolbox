@@ -357,8 +357,9 @@ def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_statu
         assert win.progress_bar.isVisible() is True
         assert win.progress_pct_label.isVisible() is True
         assert win.progress_pct_label.text() == "42%"
+        assert win.footer_cancel_btn.isVisible() is True
         assert win.status_progress_wrap.isVisible() is False
-        assert win._status_cancel_sep.isVisible() is True
+        assert win._status_cancel_sep.isVisible() is False
         pbar_right = win.progress_bar.mapTo(win.inspector_footer, win.progress_bar.rect().topRight()).x()
         pct_right = win.progress_pct_label.mapTo(win.inspector_footer, win.progress_pct_label.rect().topRight()).x()
         exp_left = win.export_btn.mapTo(win.inspector_footer, win.export_btn.rect().topLeft()).x()

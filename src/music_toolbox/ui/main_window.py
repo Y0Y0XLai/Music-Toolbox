@@ -168,16 +168,23 @@ class MainWindow(
         self._tray_sleep_timer = QTimer(self)
         self._tray_sleep_timer.setSingleShot(True)
         self._tray_sleep_timer.timeout.connect(self._enter_tray_deep_sleep)
+        self._in_tray_sleep = False
+
+        self._quota_decay_timer = QTimer(self)
+        self._quota_decay_timer.setSingleShot(True)
+        self._quota_decay_timer.timeout.connect(self._refresh_api_quota_from_limiter)
         self._output_dir_index = OutputDirIndex()
         self._last_speed_bps = 0.0
 
         self._preview_source = ""
         self._preview_duration = 0.0
+        self._preview_position = 0.0
         self._last_nonzero_volume = 80
         self._slider_dragging = False
         self._preview_shuffle = False
         self._preview_repeat = "off"  # "off" | "all" | "one"
         self._autoplay_after_bundle_load = False
+        self._pending_seek_origin = 0.0
         self._pending_seek_target: float | None = None
         self._pending_seek_until = 0.0
         self._last_highlighted_line: int | None = None
@@ -293,17 +300,31 @@ class MainWindow(
             lbl.setText(pct_text)
             lbl.setVisible(not is_indet)
 
+    def _is_active_queue_download(self, busy: bool | None = None) -> bool:
+        if busy is False:
+            return False
+        if busy is True:
+            return bool(self._active_job_kind == "queue" or self._workers.is_active_queue_job)
+        return bool(self._workers.is_active_queue_job or (self._workers.is_busy() and self._active_job_kind == "queue"))
+
     def _sync_progress_visibility(self, busy: bool) -> None:
         inspector_visible = (self._mode != "queue") and (not self._inspector_hidden_by_user)
         show_in_footer = bool(busy and inspector_visible)
         show_in_status = bool(busy and not inspector_visible)
+        is_queue_active = self._is_active_queue_download(busy)
+        show_status_cancel = bool(busy and not show_in_footer and not (self._mode == "queue" and is_queue_active))
         self.footer_progress_wrap.setVisible(show_in_footer)
         self.progress_bar.setVisible(show_in_footer)
+        if hasattr(self, "footer_cancel_btn"):
+            self.footer_cancel_btn.setVisible(show_in_footer)
+            self.footer_cancel_btn.setEnabled(show_in_footer)
         self.status_progress_wrap.setVisible(show_in_status)
+        self.cancel_btn.setVisible(show_status_cancel)
+        self.cancel_btn.setEnabled(show_status_cancel)
         if hasattr(self, "_status_prog_sep"):
             self._status_prog_sep.setVisible(show_in_status)
         if hasattr(self, "_status_cancel_sep"):
-            self._status_cancel_sep.setVisible(bool(busy))
+            self._status_cancel_sep.setVisible(show_status_cancel)
         if hasattr(self, "gd_queue_bar"):
             self.gd_queue_bar.setVisible(self._mode == "gd" and not show_in_footer)
 
@@ -326,12 +347,10 @@ class MainWindow(
         self.queue_add_btn.setEnabled(not busy and bool(self._candidates))
         self.queue_start_btn.setEnabled(not busy and self._has_pending_queue_items())
         self.queue_clear_btn.setEnabled(not busy and bool(self._gd_queue))
-        self.queue_view_start_btn.setEnabled(not busy and self._has_pending_queue_items())
+        self._sync_queue_start_button(busy=busy)
         self.queue_retry_failed_btn.setEnabled(not busy and self._has_failed_queue_items())
         self.queue_clear_done_btn.setEnabled(not busy and self._has_done_queue_items())
         self.queue_clear_all_btn.setEnabled(not busy and bool(self._gd_queue))
-        self.cancel_btn.setVisible(busy)
-        self.cancel_btn.setEnabled(busy)
         self._sync_progress_visibility(busy)
         if busy:
             self.export_btn.setEnabled(False)
@@ -694,6 +713,7 @@ class MainWindow(
 
         self._startup_update_timer.stop()
         self._tray_sleep_timer.stop()
+        self._quota_decay_timer.stop()
         self._hide_search_history_popup()
         self._adaptive_theme_timer.stop()
         is_max = bool(self.isMaximized())
@@ -748,10 +768,42 @@ class MainWindow(
         except RuntimeError:
             pass
 
+    def _schedule_quota_decay(self) -> float:
+        gd_client = getattr(self.pipeline, "gd_client", None)
+        next_sec = 0.0
+        if gd_client is not None and hasattr(gd_client, "get_quota_next_release_sec"):
+            next_sec = max(0.0, float(gd_client.get_quota_next_release_sec()))
+        elif gd_client is not None:
+            rl = getattr(gd_client, "rate_limiter", None)
+            if rl is not None and hasattr(rl, "next_release_sec"):
+                next_sec = max(0.0, float(rl.next_release_sec()))
+        if next_sec > 0.0 and not self._is_closing and not self._in_tray_sleep:
+            delay_ms = int(min(305.0, max(0.5, next_sec + 0.25)) * 1000)
+            self._quota_decay_timer.start(delay_ms)
+        else:
+            self._quota_decay_timer.stop()
+        return next_sec
+
+    def _refresh_api_quota_from_limiter(self) -> None:
+        if self._is_closing:
+            return
+        gd_client = getattr(self.pipeline, "gd_client", None)
+        if gd_client is None:
+            return
+        if hasattr(gd_client, "get_quota_status"):
+            used, lim, cd = gd_client.get_quota_status()
+            self._on_api_quota_updated(used, lim, cd)
+        else:
+            rl = getattr(gd_client, "rate_limiter", None)
+            if rl is not None and hasattr(rl, "get_status"):
+                used, lim, cd = rl.get_status()
+                self._on_api_quota_updated(used, lim, cd)
+
     def _on_api_quota_updated(self, used: int, limit: int, cooldown_sec: float) -> None:
+        next_sec = self._schedule_quota_decay()
         cap = getattr(self, "api_quota_capsule", None)
         if cap is not None:
-            cap.update_quota(used, limit, cooldown_sec)
+            cap.update_quota(used, limit, cooldown_sec, next_release_sec=next_sec)
 
     def _emit_api_health(self, state: str, reason: str) -> None:
         try:
@@ -847,6 +899,8 @@ class MainWindow(
         if self._is_closing or self.isVisible():
             return {"skipped": True}
 
+        self._in_tray_sleep = True
+        self._quota_decay_timer.stop()
         self._adaptive_theme_timer.stop()
         self._hide_search_history_popup()
         for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
