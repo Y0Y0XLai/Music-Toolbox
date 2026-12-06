@@ -23,6 +23,16 @@ def format_mmss(seconds: float | None) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
+def format_mmss_hundredths(seconds: float | None) -> str:
+    """Format duration or playback position in seconds as MM:SS.xx (two decimal places)."""
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+        return "00:00.00"
+    total_cs = int(round(seconds * 100.0))
+    total_sec, cs = divmod(total_cs, 100)
+    mins, secs = divmod(total_sec, 60)
+    return f"{mins:02d}:{secs:02d}.{cs:02d}"
+
+
 def hresult_to_message(hr: int) -> str:
     """Map common Windows Media Foundation HRESULT codes to concise Traditional Chinese messages."""
     code = hr & 0xFFFFFFFF
@@ -95,6 +105,7 @@ class AudioPreviewPlayer(QObject):
 
     state_changed = Signal(str)  # "stopped" | "loading" | "playing" | "paused"
     position_changed = Signal(float, float)  # pos_sec, dur_sec
+    playback_ended = Signal()
     error_occurred = Signal(str)
 
     _mfplay_lib: Any = None
@@ -300,6 +311,8 @@ class AudioPreviewPlayer(QObject):
         load_started_at = 0.0
         last_emitted_state = "stopped"
         last_poll = 0.0
+        pending_seek_target: float | None = None
+        pending_seek_until = 0.0
 
         try:
             while True:
@@ -334,6 +347,8 @@ class AudioPreviewPlayer(QObject):
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        pending_seek_target = None
+                        pending_seek_until = 0.0
                         last_emitted_state = "stopped"
                         if done_ev is not None:
                             done_ev.set()
@@ -344,6 +359,8 @@ class AudioPreviewPlayer(QObject):
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        pending_seek_target = None
+                        pending_seek_until = 0.0
 
                         with self._lock:
                             stale = seq != self._load_seq
@@ -404,7 +421,8 @@ class AudioPreviewPlayer(QObject):
 
                     elif op == "seek":
                         if player.value and cmd[1] == active_seq:
-                            pv = _PROPVARIANT(vt=_VT_I8, hVal=int(cmd[2] * 1e7))
+                            target_pos = max(0.0, float(cmd[2]))
+                            pv = _PROPVARIANT(vt=_VT_I8, hVal=int(target_pos * 1e7))
                             _vcall(
                                 player,
                                 _SLOT_SET_POSITION,
@@ -413,30 +431,11 @@ class AudioPreviewPlayer(QObject):
                                 ctypes.byref(_GUID_NULL),
                                 ctypes.byref(pv),
                             )
-                            pos_pv, dur_pv = _PROPVARIANT(), _PROPVARIANT()
-                            hr_p = _vcall(
-                                player,
-                                _SLOT_GET_POSITION,
-                                ctypes.c_long,
-                                [ctypes.POINTER(_GUID), ctypes.POINTER(_PROPVARIANT)],
-                                ctypes.byref(_GUID_NULL),
-                                ctypes.byref(pos_pv),
-                            )
-                            hr_d = _vcall(
-                                player,
-                                _SLOT_GET_DURATION,
-                                ctypes.c_long,
-                                [ctypes.POINTER(_GUID), ctypes.POINTER(_PROPVARIANT)],
-                                ctypes.byref(_GUID_NULL),
-                                ctypes.byref(dur_pv),
-                            )
-                            pos_s = pos_pv.hVal / 1e7 if hr_p == 0 and pos_pv.vt in (20, 21) else cmd[2]
-                            dur_s = (
-                                dur_pv.hVal / 1e7
-                                if hr_d == 0 and dur_pv.vt in (20, 21) and dur_pv.hVal > 0
-                                else self._duration_sec
-                            )
-                            self.position_changed.emit(max(0.0, pos_s), max(0.0, dur_s))
+                            # IMFPMediaPlayer::SetPosition is async; do not emit stale pre-seek GetPosition()
+                            pending_seek_target = target_pos
+                            pending_seek_until = time.monotonic() + 1.5
+                            dur_s = max(self._duration_sec, target_pos)
+                            self.position_changed.emit(target_pos, dur_s)
 
                     elif op == "volume":
                         if player.value:
@@ -444,7 +443,7 @@ class AudioPreviewPlayer(QObject):
                             _vcall(player, _SLOT_SET_VOLUME, ctypes.c_long, [ctypes.c_float], float(cmd[1]))
 
                 now = time.monotonic()
-                if player.value and (now - last_poll >= 0.2):
+                if player.value and (now - last_poll >= 0.08):
                     last_poll = now
                     st = ctypes.c_int(-1)
                     _vcall(player, _SLOT_GET_STATE, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(st))
@@ -487,11 +486,14 @@ class AudioPreviewPlayer(QObject):
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        pending_seek_target = None
+                        pending_seek_until = 0.0
                         with self._lock:
                             self._state = "stopped"
                         last_emitted_state = "stopped"
                         self.state_changed.emit("stopped")
                         self.position_changed.emit(0.0, max(0.0, dur_s))
+                        self.playback_ended.emit()
                         continue
                     elif (
                         not has_started_playing
@@ -536,6 +538,12 @@ class AudioPreviewPlayer(QObject):
                         )
                         if dur_s > 0:
                             self._duration_sec = dur_s
+                        if pending_seek_target is not None:
+                            if abs(pos_s - pending_seek_target) <= 1.2 or now >= pending_seek_until:
+                                pending_seek_target = None
+                                pending_seek_until = 0.0
+                            else:
+                                continue
                         self.position_changed.emit(max(0.0, pos_s), max(0.0, dur_s))
 
                 if not handled_cmd:

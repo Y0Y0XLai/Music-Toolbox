@@ -275,6 +275,10 @@ class _QueueMixin:
         indices = {idx for idx, it in enumerate(self._gd_queue) if _queue_item_state(it) == "error"}
         if not indices:
             return
+        if hasattr(self.pipeline.gd_client, "clear_retry_cooldowns"):
+            self.pipeline.gd_client.clear_retry_cooldowns()
+        elif hasattr(self.pipeline.gd_client, "reset_service_health"):
+            self.pipeline.gd_client.reset_service_health()
         for idx in indices:
             self._gd_queue[idx].status = "待下載"
             self._gd_queue[idx].error = ""
@@ -285,6 +289,10 @@ class _QueueMixin:
     def _trigger_gd_queue_download(self) -> None:
         if not self._has_pending_queue_items() or not self._guard_queue_idle():
             return
+        if hasattr(self.pipeline.gd_client, "clear_retry_cooldowns"):
+            self.pipeline.gd_client.clear_retry_cooldowns()
+        elif hasattr(self.pipeline.gd_client, "reset_service_health"):
+            self.pipeline.gd_client.reset_service_health()
         pending_count = sum(1 for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped"))
         self._start_queue_worker(f"正在執行 GD 佇列下載 ({pending_count} 首)...")
 
@@ -426,9 +434,20 @@ class _QueueMixin:
         self._refresh_queue_table()
         if hasattr(self, "_schedule_output_dir_refresh"):
             self._schedule_output_dir_refresh(force=True)
-        msg = f"佇列下載完成：成功 {ok} 首，失敗 {failed} 首"
-        self.status_label.setText(msg)
-        self.toast.show_toast(msg, level="success" if failed == 0 else "warning")
+        pending_rem = sum(1 for it in self._gd_queue if _queue_item_state(it) == "pending")
+        gd_state = (
+            self.pipeline.gd_client.get_service_health()[0]
+            if hasattr(self.pipeline.gd_client, "get_service_health")
+            else "ok"
+        )
+        if failed > 0 and pending_rem > 0 and gd_state == "offline":
+            msg = f"GD API 暫時無法連線，已暫停剩餘 {pending_rem} 筆任務（可稍後點擊「重試失敗」或「開始下載」）"
+            self.status_label.setText(msg)
+            self.toast.show_toast(msg, level="warning", duration_ms=5500)
+        else:
+            msg = f"佇列下載完成：成功 {ok} 首，失敗 {failed} 首"
+            self.status_label.setText(msg)
+            self.toast.show_toast(msg, level="success" if failed == 0 else "warning")
         self._notify_tray("佇列下載完成", msg)
         if ok > 0 and self.settings.auto_open_output_on_complete:
             self._open_output_dir()

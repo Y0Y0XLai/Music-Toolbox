@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
@@ -11,13 +12,13 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ..formatting import format_bytes, format_speed
+from .widgets import RoundedProgressBar
 
 STAGE_LABELS: dict[str, str] = {
     "idle": "",
@@ -44,7 +45,9 @@ def format_eta(remaining_bytes: int, speed_bps: float) -> str:
 
 
 class ApiQuotaCapsule(QFrame):
-    """Minimal status-bar API quota pill (`API 42/45`) that morphs into a live cooldown bar on 429/limit."""
+    """Minimal status-bar API quota pill (`API 42/45`) that morphs into cooldown or service-health retry pill."""
+
+    retry_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -53,6 +56,9 @@ class ApiQuotaCapsule(QFrame):
         self._limit = 45
         self._cooldown_sec = 0.0
         self._cooldown_total = 0.0
+        self._health_state = "ok"  # "ok" | "degraded" | "offline"
+        self._health_reason = ""
+        self._checking = False
         self._is_dark = False
         self._accent_hex = "#2563EB"
         self._state = "normal"
@@ -66,10 +72,9 @@ class ApiQuotaCapsule(QFrame):
         self.label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.label)
 
-        self.bar = QProgressBar()
+        self.bar = RoundedProgressBar()
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
-        self.bar.setTextVisible(False)
         self.bar.setFixedSize(36, 4)
         layout.addWidget(self.bar, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -86,13 +91,42 @@ class ApiQuotaCapsule(QFrame):
 
     @property
     def visual_state(self) -> str:
-        """Current visual severity: ``normal``, ``warning``, or ``cooldown``."""
+        """Current visual severity: ``normal``, ``warning``, ``cooldown``, ``degraded``, or ``offline``."""
         return self._state
 
     def set_theme_colors(self, *, is_dark: bool, accent_hex: str) -> None:
         self._is_dark = is_dark
         self._accent_hex = accent_hex
         self._apply_visual_state()
+
+    def set_checking(self, checking: bool) -> None:
+        """Show transient retesting feedback while a manual health probe is in flight."""
+        self._checking = bool(checking)
+        self.setCursor(
+            Qt.CursorShape.ArrowCursor
+            if self._checking or self._health_state == "ok"
+            else Qt.CursorShape.PointingHandCursor
+        )
+        self._apply_visual_state()
+
+    def set_service_health(self, state: str, reason: str = "") -> None:
+        """Reflect GD API availability (`ok`, `degraded`, `offline`) and enable click-to-recheck when degraded."""
+        clean_state = state if state in ("ok", "degraded", "offline") else "ok"
+        self._health_state = clean_state
+        self._health_reason = reason.strip()
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if (clean_state != "ok" and not self._checking)
+            else Qt.CursorShape.ArrowCursor
+        )
+        self._apply_visual_state()
+
+    def mousePressEvent(self, event: Any) -> None:
+        if self._health_state != "ok" and not self._checking:
+            self.retry_requested.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def update_quota(self, used: int, limit: int, cooldown_sec: float = 0.0) -> None:
         self._used = max(0, int(used))
@@ -126,16 +160,46 @@ class ApiQuotaCapsule(QFrame):
         self._bar_anim.start()
 
     def _apply_visual_state(self) -> None:
-        if self._cooldown_sec > 0.0:
+        if self._checking:
+            self._state = "checking"
+            self.label.setText("重測中...")
+            self.bar.setVisible(False)
+            self.setToolTip("正在重新測試 GD API 連線...")
+            fg = "#FCD34D" if self._is_dark else "#B45309"
+            bg = "rgba(245, 158, 11, 0.16)" if self._is_dark else "rgba(245, 158, 11, 0.12)"
+            chunk = "#F59E0B"
+        elif self._health_state == "offline":
+            self._state = "offline"
+            self.label.setText("GD 異常")
+            self.bar.setVisible(False)
+            detail = f"（{self._health_reason}）" if self._health_reason else ""
+            self.setToolTip(f"GD API 暫時無法連線{detail}\n點擊立即重測連線")
+            fg = "#FCA5A5" if self._is_dark else "#B91C1C"
+            bg = "rgba(239, 68, 68, 0.16)" if self._is_dark else "rgba(239, 68, 68, 0.10)"
+            chunk = "#EF4444"
+        elif self._cooldown_sec > 0.0:
             self._state = "cooldown"
+            self.bar.setVisible(True)
             sec_int = max(1, int(round(self._cooldown_sec)))
             self.label.setText(f"冷卻 {sec_int}s")
+            self.setToolTip("GD API 請求達頻率限制，等待自動恢復")
             pct = int(round((self._cooldown_sec / max(1.0, self._cooldown_total)) * 100))
             self._animate_bar_to(pct)
             fg = "#FCA5A5" if self._is_dark else "#B91C1C"
             bg = "rgba(239, 68, 68, 0.16)" if self._is_dark else "rgba(239, 68, 68, 0.10)"
             chunk = "#EF4444"
+        elif self._health_state == "degraded":
+            self._state = "degraded"
+            self.bar.setVisible(False)
+            self.label.setText("部分異常")
+            detail = f"（{self._health_reason}）" if self._health_reason else ""
+            self.setToolTip(f"部分 GD 音源暫時異常{detail}\n點擊立即重測連線")
+            fg = "#FCD34D" if self._is_dark else "#B45309"
+            bg = "rgba(245, 158, 11, 0.16)" if self._is_dark else "rgba(245, 158, 11, 0.12)"
+            chunk = "#F59E0B"
         else:
+            self.bar.setVisible(True)
+            self.setToolTip("GD API 5 分鐘滑動視窗請求額度")
             ratio = self._used / max(1, self._limit)
             remaining = max(0, self._limit - self._used)
             self.label.setText(f"API {self._used}/{self._limit}")
@@ -153,10 +217,7 @@ class ApiQuotaCapsule(QFrame):
 
         self.setStyleSheet(f"QFrame#ApiQuotaCapsule {{ background: {bg}; border-radius: 8px; }}")
         self.label.setStyleSheet(f"font-size: 12px; font-weight: 500; color: {fg}; background: transparent;")
-        self.bar.setStyleSheet(
-            "QProgressBar { border: none; border-radius: 2px; background: rgba(128, 128, 128, 0.22); }"
-            f"QProgressBar::chunk {{ border-radius: 2px; background: {chunk}; }}"
-        )
+        self.bar.set_theme_colors(fill_hex=chunk, is_dark=self._is_dark)
 
 
 class MultiStageProgressBar(QFrame):
@@ -185,12 +246,11 @@ class MultiStageProgressBar(QFrame):
         top.addWidget(self.detail_label)
         layout.addLayout(top)
 
-        self.progress_bar = QProgressBar()
+        self.progress_bar = RoundedProgressBar()
         self.progress_bar.setObjectName("SlimProgress")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(4)
+        self.progress_bar.setFixedHeight(8)
         layout.addWidget(self.progress_bar)
 
         self._anim = QPropertyAnimation(self.progress_bar, b"value", self)
@@ -201,6 +261,7 @@ class MultiStageProgressBar(QFrame):
         self._is_dark = is_dark
         self._accent_hex = accent_hex
         self.stage_label.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {accent_hex};")
+        self.progress_bar.set_theme_colors(fill_hex=accent_hex, is_dark=is_dark)
 
     @property
     def current_stage(self) -> str:
@@ -236,6 +297,8 @@ class MultiStageProgressBar(QFrame):
         self._animate_to(100 if stage == "done" else clamped)
 
         parts: list[str] = []
+        if stage == "downloading":
+            parts.append(f"{clamped}%")
         if speed_bps > 0:
             parts.append(format_speed(speed_bps))
         if downloaded_bytes > 0 and total_bytes > 0:

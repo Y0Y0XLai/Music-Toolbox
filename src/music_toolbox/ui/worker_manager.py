@@ -16,10 +16,12 @@ class WorkerManager:
         self._parent = parent
         self.active_worker: Any = None
         self.update_worker: TaskWorker | None = None
+        self.health_worker: TaskWorker | None = None
         self.retired_workers: list[TaskWorker] = []
         self._queue_workers: set[TaskWorker] = set()
         self.job_seq: int = 0
         self._update_seq: int = 0
+        self._health_seq: int = 0
         self._queue_job_seq: int | None = None
 
     def is_busy(self) -> bool:
@@ -152,16 +154,49 @@ class WorkerManager:
         worker.start()
         return worker
 
+    def launch_health_check(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        on_success: Callable[[Any], None],
+        on_error: Callable[[str], None],
+    ) -> TaskWorker | None:
+        """Start an isolated GD connectivity probe worker independent from update checks and audio jobs."""
+        if self.health_worker is not None and self.health_worker.isRunning():
+            return None
+
+        self._health_seq += 1
+        seq = self._health_seq
+        worker = TaskWorker(fn, *args, parent=self._parent)
+        worker.set_kwarg("cancel_event", worker.cancel_event)
+        worker.result_ready.connect(lambda res, s=seq: s == self._health_seq and on_success(res))
+        worker.error_occurred.connect(lambda msg, s=seq: s == self._health_seq and on_error(msg))
+
+        def _cleanup(w: TaskWorker = worker) -> None:
+            if self.health_worker is w:
+                self.health_worker = None
+            w.deleteLater()
+
+        worker.finished.connect(_cleanup)
+        self.health_worker = worker
+        worker.start()
+        return worker
+
     def shutdown(self, *, active_timeout_ms: int = 1500, retired_timeout_ms: int = 1000) -> bool:
-        """Cancel and join all active, update, queue, and retired workers cleanly before window teardown."""
+        """Cancel and join all active, update, health, queue, and retired workers cleanly before window teardown."""
         self.job_seq += 1
         self._update_seq += 1
+        self._health_seq += 1
         self._queue_job_seq = None
 
         candidates: list[tuple[Any, int]] = []
         seen: set[int] = set()
         for worker, timeout_ms in (
-            [(self.active_worker, active_timeout_ms), (self.update_worker, retired_timeout_ms)]
+            [
+                (self.active_worker, active_timeout_ms),
+                (self.update_worker, retired_timeout_ms),
+                (self.health_worker, retired_timeout_ms),
+            ]
             + [(w, retired_timeout_ms) for w in list(self._queue_workers)]
             + [(w, retired_timeout_ms) for w in list(self.retired_workers)]
         ):
@@ -191,6 +226,7 @@ class WorkerManager:
 
         self.active_worker = None
         self.update_worker = None
+        self.health_worker = None
         self.retired_workers.clear()
         self._queue_workers.clear()
         return all_stopped

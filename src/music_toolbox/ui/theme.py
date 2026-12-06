@@ -566,9 +566,11 @@ def build_static_base_qss(
         hi_res_bg, hi_res_fg, hi_res_bd, hi_res_hover = "#064E3B", "#6EE7B7", "#059669", "#09634B"
         std_bg, std_fg, std_bd, std_hover = "#451A03", "#FCD34D", "#B45309", "#5C2607"
         neutral_bg, neutral_fg, neutral_bd = pal.surface2, pal.muted, pal.border
-        restored_bg, restored_fg, restored_bd = "#134E4A", "#5EEAD4", "#0D9488"
-        line_bg, line_fg, line_bd = "#1E3A8A", "#BFDBFE", "#2563EB"
-        slider_groove = pal.border
+        restored_bg, restored_fg, restored_bd = "rgba(45, 212, 191, 0.14)", "#5EEAD4", "rgba(45, 212, 191, 0.36)"
+        verbatim_bg, verbatim_fg, verbatim_bd = "rgba(48, 209, 88, 0.14)", "#6EE7B7", "rgba(48, 209, 88, 0.36)"
+        censored_bg, censored_fg, censored_bd = "rgba(251, 191, 36, 0.14)", "#FCD34D", "rgba(251, 191, 36, 0.36)"
+        line_bg, line_fg, line_bd = pal.surface2, pal.text, pal.border
+        setting_desc_fg = pal.text_tertiary if preset == "nord" else pal.muted
         disabled_bg = pal.chrome
         disabled_fg = pal.text_tertiary
         popup_bg = pal.surface2
@@ -577,8 +579,10 @@ def build_static_base_qss(
         std_bg, std_fg, std_bd, std_hover = "#FEF3C7", "#92400E", "#FCD34D", "#FDE68A"
         neutral_bg, neutral_fg, neutral_bd = pal.surface2, pal.muted, pal.border
         restored_bg, restored_fg, restored_bd = "#CCFBF1", "#115E59", "#5EEAD4"
-        line_bg, line_fg, line_bd = "#DBEAFE", "#1E40AF", "#93C5FD"
-        slider_groove = "#D1D5DB"
+        verbatim_bg, verbatim_fg, verbatim_bd = "#DCFCE7", "#166534", "#86EFAC"
+        censored_bg, censored_fg, censored_bd = "#FEF3C7", "#92400E", "#FCD34D"
+        line_bg, line_fg, line_bd = pal.surface2, pal.text, pal.border
+        setting_desc_fg = pal.muted
         disabled_bg = pal.surface2
         disabled_fg = pal.text_tertiary
         popup_bg = pal.card
@@ -756,6 +760,17 @@ QFrame#InspectorPane {{
     background-color: {pal.bg};
     border-left: 1px solid {pal.hairline};
 }}
+QFrame#InspectorDivider {{
+    background-color: {pal.border};
+    border: none;
+    min-height: 1px;
+    max-height: 1px;
+}}
+QLabel#InspectorSectionTitle {{
+    color: {pal.text};
+    font-size: {fs}px;
+    font-weight: 600;
+}}
 QFrame#InspectorFooter {{
     background-color: {pal.chrome};
     border-top: 1px solid {pal.hairline};
@@ -763,6 +778,20 @@ QFrame#InspectorFooter {{
 QFrame#StatusBar {{
     background-color: {pal.chrome};
     border-top: 1px solid {pal.hairline};
+}}
+QFrame#StatusSep {{
+    background-color: {pal.border};
+    border: none;
+    min-width: 1px;
+    max-width: 1px;
+    min-height: 14px;
+    max-height: 14px;
+}}
+QLabel#FooterProgressPct {{
+    color: {pal.muted};
+    font-size: 12px;
+    font-weight: 500;
+    background-color: transparent;
 }}
 QPushButton#StatusPillBtn {{
     background-color: transparent;
@@ -1127,6 +1156,16 @@ QLabel#SectionHeader {{
     font-size: 12px;
     font-weight: 600;
 }}
+QLabel#SettingTitle {{
+    color: {pal.text};
+    font-size: {fs}px;
+    font-weight: 600;
+}}
+QLabel#SettingDesc {{
+    color: {setting_desc_fg};
+    font-size: 12px;
+    font-weight: 400;
+}}
 QLabel#SpeedLabel {{
     font-size: 12px;
     font-weight: 500;
@@ -1205,15 +1244,15 @@ QComboBox#QualityBadge[qualityState="neutral"][hasDropdown="true"]:hover {{
 QLabel#LyricBadge {{
     border-radius: {r_md}px;
     padding: 0px 8px;
-    min-height: 26px;
-    max-height: 26px;
+    min-height: 22px;
+    max-height: 22px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
 }}
 QLabel#LyricBadge[lyricState="verbatim"] {{
-    background-color: {hi_res_bg};
-    color: {hi_res_fg};
-    border: 1px solid {hi_res_bd};
+    background-color: {verbatim_bg};
+    color: {verbatim_fg};
+    border: 1px solid {verbatim_bd};
 }}
 QLabel#LyricBadge[lyricState="restored"] {{
     background-color: {restored_bg};
@@ -1221,9 +1260,9 @@ QLabel#LyricBadge[lyricState="restored"] {{
     border: 1px solid {restored_bd};
 }}
 QLabel#LyricBadge[lyricState="censored"] {{
-    background-color: {std_bg};
-    color: {std_fg};
-    border: 1px solid {std_bd};
+    background-color: {censored_bg};
+    color: {censored_fg};
+    border: 1px solid {censored_bd};
 }}
 QLabel#LyricBadge[lyricState="line"] {{
     background-color: {line_bg};
@@ -1240,8 +1279,31 @@ QFrame#PreviewBar {{
     border: 1px solid {pal.hairline};
     border-radius: {r_md}px;
 }}
-QFrame#PreviewBar QPushButton#InlineBtn {{
-    padding: 0px 8px;
+QLabel#PreviewTimeLabel {{
+    color: {pal.muted};
+    font-size: 12px;
+    background-color: transparent;
+}}
+QPushButton#PreviewPlayBtn {{
+    background-color: {pal.card};
+    color: {pal.text};
+    border: 1px solid {pal.border};
+    border-radius: 16px;
+    padding: 0px;
+    min-width: 30px;
+    max-width: 32px;
+    min-height: 30px;
+    max-height: 32px;
+}}
+QPushButton#PreviewPlayBtn:hover {{
+    background-color: {pal.hover};
+}}
+QPushButton#PreviewPlayBtn:pressed {{
+    background-color: {pal.nav_selected};
+}}
+QPushButton#PreviewPlayBtn:disabled {{
+    background-color: {disabled_bg};
+    border-color: {pal.hairline};
 }}
 QFrame#QueueBar {{
     background-color: transparent;
@@ -1249,44 +1311,18 @@ QFrame#QueueBar {{
 }}
 QFrame#PreviewBar QSlider {{
     background-color: transparent;
-    min-height: 24px;
-    max-height: 24px;
+    border: none;
+    min-height: 20px;
+    max-height: 20px;
 }}
 QFrame#QueueBar QLabel {{
     background-color: transparent;
 }}
-QFrame#PreviewBar QSlider::groove:horizontal {{
-    height: 4px;
-    background: {slider_groove};
-    border-radius: {r_sm}px;
-}}
-QFrame#PreviewBar QSlider::sub-page:horizontal {{
-    border-radius: {r_sm}px;
-}}
-QFrame#PreviewBar QSlider::handle:horizontal {{
-    border: 2px solid {pal.surface2};
-    width: 12px;
-    height: 12px;
-    margin: -6px 0;
-    border-radius: {r_md}px;
-}}
-QProgressBar#SlimProgress {{
+QProgressBar#SlimProgress, QProgressBar#UpdateProgress {{
     border: none;
-    border-radius: {r_sm}px;
-    background-color: {pal.border};
-    height: 4px;
-}}
-QProgressBar#SlimProgress::chunk {{
-    border-radius: {r_sm}px;
-}}
-QProgressBar#UpdateProgress {{
-    border: none;
-    border-radius: {r_sm}px;
-    background-color: {pal.surface2};
-    height: 8px;
-}}
-QProgressBar#UpdateProgress::chunk {{
-    border-radius: {r_sm}px;
+    background-color: transparent;
+    min-height: 8px;
+    max-height: 8px;
 }}
 
 /* --- Drag-and-Drop Overlay & Cover Lightbox --- */
@@ -1322,12 +1358,40 @@ QListView::item:hover {{
     background-color: {pal.nav_hover};
     color: {pal.text};
 }}
-QListWidget#LyricsPreviewList {{
+QFrame#LyricsCard {{
     background-color: {pal.card};
-    color: {pal.text};
     border: 1px solid {pal.border};
     border-radius: {r_md}px;
-    padding: 8px;
+}}
+QFrame#LyricsCardHeader {{
+    background-color: transparent;
+    border: none;
+    border-bottom: 1px solid {pal.hairline};
+}}
+QFrame#LyricsModeSegment {{
+    background-color: {pal.surface2};
+    border: 1px solid {pal.hairline};
+    border-radius: {r_md}px;
+}}
+QPushButton#LyricsModeBtn {{
+    background-color: transparent;
+    color: {pal.muted};
+    border: none;
+    border-radius: {r_sm}px;
+    padding: 0px 8px;
+    min-height: 22px;
+    max-height: 22px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#LyricsModeBtn:hover {{
+    color: {pal.text};
+}}
+QListWidget#LyricsPreviewList {{
+    background-color: transparent;
+    color: {pal.text};
+    border: none;
+    padding: 6px 8px;
     outline: 0;
 }}
 QListWidget#LyricsPreviewList::item {{
@@ -1338,12 +1402,18 @@ QListWidget#LyricsPreviewList::item {{
 QListWidget#LyricsPreviewList::item:hover {{
     background-color: {pal.nav_hover};
 }}
+QPlainTextEdit#LyricsRawEditor {{
+    background-color: transparent;
+    color: {pal.text};
+    border: none;
+    border-radius: 0px;
+    padding: 6px 8px;
+}}
 QLabel#LyricsEmptyLabel {{
-    background-color: {pal.card};
+    background-color: transparent;
     color: {pal.muted};
-    border: 1px solid {pal.border};
-    border-radius: {r_md}px;
-    padding: 8px;
+    border: none;
+    padding: 12px;
 }}
 
 /* --- Settings Dialog & Cards --- */
@@ -1498,21 +1568,110 @@ QScrollArea {{
     border: none;
     background-color: transparent;
 }}
-QScrollBar:vertical {{
+QAbstractScrollArea::corner {{
     background: transparent;
-    width: 8px;
-    margin: 4px 0;
+    border: none;
+}}
+QWidget#qt_scrollarea_vcontainer,
+QWidget#qt_scrollarea_hcontainer {{
+    background-color: transparent;
+    border: none;
+}}
+QFrame#LyricsCard QWidget#qt_scrollarea_vcontainer,
+QFrame#LyricsCard QWidget#qt_scrollarea_hcontainer,
+QPlainTextEdit QWidget#qt_scrollarea_vcontainer,
+QPlainTextEdit QWidget#qt_scrollarea_hcontainer,
+QListWidget#PaletteList QWidget#qt_scrollarea_vcontainer,
+QListWidget#PaletteList QWidget#qt_scrollarea_hcontainer {{
+    background-color: {pal.card};
+}}
+QComboBox QAbstractItemView QWidget#qt_scrollarea_vcontainer,
+QComboBox QAbstractItemView QWidget#qt_scrollarea_hcontainer,
+QListWidget#SearchHistoryList QWidget#qt_scrollarea_vcontainer,
+QListWidget#SearchHistoryList QWidget#qt_scrollarea_hcontainer {{
+    background-color: {popup_bg};
+}}
+QTableWidget QWidget#qt_scrollarea_vcontainer,
+QTableWidget QWidget#qt_scrollarea_hcontainer,
+QScrollArea QWidget#qt_scrollarea_vcontainer,
+QScrollArea QWidget#qt_scrollarea_hcontainer {{
+    background-color: {pal.bg};
+}}
+QScrollBar:vertical {{
+    background-color: transparent;
+    border: none;
+    width: 10px;
+    margin: 4px 1px 4px 1px;
+}}
+QFrame#LyricsCard QScrollBar:vertical,
+QFrame#LyricsCard QScrollBar:horizontal,
+QPlainTextEdit QScrollBar:vertical,
+QPlainTextEdit QScrollBar:horizontal,
+QListWidget#PaletteList QScrollBar:vertical,
+QListWidget#PaletteList QScrollBar:horizontal {{
+    background-color: {pal.card};
+}}
+QComboBox QAbstractItemView QScrollBar:vertical,
+QComboBox QAbstractItemView QScrollBar:horizontal,
+QListWidget#SearchHistoryList QScrollBar:vertical,
+QListWidget#SearchHistoryList QScrollBar:horizontal {{
+    background-color: {popup_bg};
+}}
+QTableWidget QScrollBar:vertical,
+QTableWidget QScrollBar:horizontal,
+QScrollArea QScrollBar:vertical,
+QScrollArea QScrollBar:horizontal {{
+    background-color: {pal.bg};
 }}
 QScrollBar::handle:vertical {{
     background: {pal.border};
+    border: none;
     border-radius: {r_sm}px;
     min-height: 28px;
 }}
+QScrollBar::handle:vertical:hover {{
+    background: {pal.muted};
+}}
+QScrollBar::handle:vertical:pressed {{
+    background: {pal.text_tertiary};
+}}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    border: none;
+    background: none;
     height: 0px;
+    width: 0px;
 }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
     background: none;
+    border: none;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    border: none;
+    height: 10px;
+    margin: 1px 4px 1px 4px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {pal.border};
+    border: none;
+    border-radius: {r_sm}px;
+    min-width: 28px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {pal.muted};
+}}
+QScrollBar::handle:horizontal:pressed {{
+    background: {pal.text_tertiary};
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    border: none;
+    background: none;
+    width: 0px;
+    height: 0px;
+}}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: none;
+    border: none;
 }}
 QCheckBox {{
     background-color: transparent;
@@ -1586,15 +1745,15 @@ def build_accent_qss(
     return f"""
 QLabel#NavTitle[active="true"] {{ color: {accent}; }}
 QPushButton#NavBtn QLabel#NavBadge, QPushButton#NavBtn:checked QLabel#NavBadge {{ background-color: {accent_tint}; color: {accent}; }}
-QPushButton#FilterPill:checked, QPushButton#ModePillBtn:checked {{ background-color: {accent_tint}; color: {accent}; font-weight: 600; }}
-QFrame#ToolbarSearchBox[focused="true"] {{ border-color: {accent}; }}
+QPushButton#FilterPill:checked, QPushButton#ModePillBtn:checked, QPushButton#LyricsModeBtn:checked {{ background-color: {accent_tint}; color: {accent}; font-weight: 600; }}
+QFrame#ToolbarSearchBox[focused="true"], QFrame#LyricsCard[focused="true"] {{ border-color: {accent}; }}
 QPushButton#StatusPillBtn[active="true"], QPushButton#StatusPillBtn[active="true"]:hover {{ background-color: {accent_tint}; color: {accent}; }}
 QPushButton#StatusUpdateBtn {{ background-color: {accent_tint}; color: {accent}; border: 1px solid {accent}; }}
 QPushButton#StatusUpdateBtn:hover {{ background-color: {accent}; color: {accent_fg}; }}
 QPushButton#MoreTagsToggle:checked {{ color: {accent}; }}
 QLineEdit, QComboBox, QDoubleSpinBox, QPlainTextEdit, QComboBox QLineEdit {{ selection-background-color: {accent}; selection-color: {accent_fg}; }}
 QLineEdit[fieldChanged="true"] {{ background-color: {accent_tint}; border-color: {accent}; }}
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QListWidget#LyricsPreviewList:focus {{ border-color: {accent}; }}
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus {{ border-color: {accent}; }}
 QComboBox QAbstractItemView {{ border: 1px solid {popup_border}; selection-background-color: {accent}; selection-color: {accent_fg}; }}
 QComboBox QAbstractItemView::item:selected, QComboBox QAbstractItemView::item:selected:active, QComboBox QAbstractItemView::item:selected:!active {{ background-color: {accent}; color: {accent_fg}; }}
 QTableWidget {{ selection-background-color: {row_sel}; selection-color: {row_sel_fg}; }}
@@ -1610,14 +1769,13 @@ QPushButton#PrimaryButton {{ background-color: {accent}; color: {accent_fg}; }}
 QPushButton#PrimaryButton:hover {{ background-color: {accent_hover}; }}
 QPushButton#PrimaryButton:pressed {{ background-color: {accent_pressed}; }}
 QPushButton#PrimaryButton:disabled {{ background-color: {accent_disabled}; color: {accent_fg}; }}
-QLabel#SpeedLabel {{ color: {accent}; }}
+QLabel#SpeedLabel[idle="false"] {{ color: {accent}; }}
 QLabel#TagDiffBanner {{ background-color: {diff_bg}; color: {diff_fg}; border: 1px solid {diff_bd}; }}
-QFrame#PreviewBar QSlider::sub-page:horizontal, QFrame#PreviewBar QSlider::handle:horizontal {{ background: {accent}; }}
-QProgressBar#SlimProgress::chunk, QProgressBar#UpdateProgress::chunk {{ background-color: {accent}; }}
+QPushButton#PreviewPlayBtn:hover {{ border-color: {accent}; }}
 QFrame#DropOverlayCard {{ border: 2px dashed {accent}; }}
 QListView {{ border: 1px solid {popup_border}; selection-background-color: {accent}; selection-color: {accent_fg}; }}
 QListView::item:selected, QListView::item:selected:active, QListView::item:selected:!active {{ background-color: {accent}; color: {accent_fg}; }}
-QListWidget#LyricsPreviewList {{ border: 1px solid {pal.border}; }}
+QListWidget#LyricsPreviewList {{ border: none; background-color: transparent; border-radius: 0px; }}
 QPushButton#SettingsNavBtn:checked {{ color: {accent}; }}
 QToolTip, QFrame#ToastBanner, QFrame#SearchHistoryPopup, QMenu {{ border: 1px solid {popup_border}; }}
 QFrame#ToastAccentBar {{ background-color: {accent}; }}

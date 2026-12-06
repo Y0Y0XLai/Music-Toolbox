@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import random
+import time
 
 from PySide6.QtCore import QEasingCurve, QRectF, QVariantAnimation, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTextEdit
 
-from ..audio_player import format_mmss
+from ..audio_player import format_mmss_hundredths
 from ..lyrics_service import (
     find_active_lyric_line_from_index,
     parse_lyric_timestamps,
@@ -75,6 +77,10 @@ class _InspectorMixin:
         self._refresh_tag_diff()
         self._update_export_enabled()
         self.status_label.setText("已備妥")
+        if getattr(self, "_autoplay_after_bundle_load", False):
+            self._autoplay_after_bundle_load = False
+            if self._preview_source and self.audio_player.state == "stopped":
+                self._toggle_preview_play()
 
     def _format_gd_quality_text(self, track: GDTrack, *, include_strict_hint: bool = True) -> str:
         q = track.quality
@@ -232,34 +238,205 @@ class _InspectorMixin:
         self.copy_url_btn.setVisible(is_http)
         self.copy_url_btn.setEnabled(is_http)
 
+    def _visible_playable_rows(self) -> list[int]:
+        if self._mode in ("gd", "local"):
+            return [
+                r
+                for r in range(self.candidate_table.rowCount())
+                if not self.candidate_table.isRowHidden(r) and r < len(self._candidates)
+            ]
+        if self._mode == "batch":
+            return [
+                r
+                for r in range(self.batch_table.rowCount())
+                if not self.batch_table.isRowHidden(r) and r < len(self._batch_items)
+            ]
+        return []
+
+    def _refresh_preview_transport_state(self) -> None:
+        has_src = bool(self._preview_source)
+        state = self.audio_player.state
+        is_active = state in ("playing", "paused")
+        visible_rows = self._visible_playable_rows()
+        can_step = len(visible_rows) >= 2
+        self.preview_play_btn.setEnabled(has_src or bool(visible_rows))
+        self.preview_prev_btn.setEnabled(can_step)
+        self.preview_next_btn.setEnabled(can_step)
+        can_seek = has_src and (is_active or self._preview_duration > 0.0)
+        self.preview_back10_btn.setEnabled(can_seek)
+        self.preview_fwd30_btn.setEnabled(can_seek)
+        self.preview_slider.setEnabled(is_active or (has_src and self._preview_duration > 0.0))
+        self._refresh_preview_transport_icons()
+
+    def _refresh_preview_transport_icons(self) -> None:
+        pal = self._palette
+        state = self.audio_player.state
+        play_icon = "pause" if state == "playing" else "play"
+        play_col = (
+            pal.accent
+            if state == "playing"
+            else (pal.text if self.preview_play_btn.isEnabled() else pal.text_tertiary)
+        )
+        self.preview_play_btn.setIcon(make_icon(play_icon, play_col, size=16))
+        self.preview_play_btn.setToolTip("暫停" if state == "playing" else "播放")
+
+        shuf_on = bool(getattr(self, "_preview_shuffle", False))
+        self.preview_shuffle_btn.setChecked(shuf_on)
+        self.preview_shuffle_btn.setIcon(
+            make_icon("shuffle" if shuf_on else "shuffle_off", pal.accent if shuf_on else pal.muted, size=15)
+        )
+        self.preview_shuffle_btn.setToolTip("隨機播放：開" if shuf_on else "隨機播放：關")
+
+        rep_mode = str(getattr(self, "_preview_repeat", "off"))
+        rep_icon = {"all": "repeat", "one": "repeat_one"}.get(rep_mode, "repeat_off")
+        rep_col = pal.accent if rep_mode != "off" else pal.muted
+        rep_tip = {"all": "循環模式：列表循環", "one": "循環模式：單曲循環"}.get(rep_mode, "循環模式：關閉")
+        self.preview_repeat_btn.setChecked(rep_mode != "off")
+        self.preview_repeat_btn.setIcon(make_icon(rep_icon, rep_col, size=15))
+        self.preview_repeat_btn.setToolTip(rep_tip)
+
+        step_col = pal.text if self.preview_prev_btn.isEnabled() else pal.text_tertiary
+        self.preview_prev_btn.setIcon(make_icon("skip_prev", step_col, size=15))
+        self.preview_next_btn.setIcon(make_icon("skip_next", step_col, size=15))
+
+        seek_col = pal.text if self.preview_back10_btn.isEnabled() else pal.text_tertiary
+        self.preview_back10_btn.setIcon(make_icon("rewind_10", seek_col, size=16))
+        self.preview_fwd30_btn.setIcon(make_icon("forward_30", seek_col, size=16))
+
+    def _toggle_preview_shuffle(self) -> None:
+        self._preview_shuffle = not bool(getattr(self, "_preview_shuffle", False))
+        self._refresh_preview_transport_icons()
+
+    def _cycle_preview_repeat(self) -> None:
+        order = ("off", "all", "one")
+        cur = str(getattr(self, "_preview_repeat", "off"))
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "off"
+        self._preview_repeat = nxt
+        self._refresh_preview_transport_icons()
+
+    def _step_preview_track(self, delta: int, *, autoplay: bool = True) -> None:
+        rows = self._visible_playable_rows()
+        if not rows:
+            return
+        if self._mode in ("gd", "local"):
+            cur = self.candidate_table.currentRow()
+            if getattr(self, "_preview_shuffle", False) and delta > 0 and len(rows) > 1:
+                pool = [r for r in rows if r != cur]
+                target_row = random.choice(pool)
+            elif cur in rows:
+                idx = (rows.index(cur) + delta) % len(rows)
+                target_row = rows[idx]
+            else:
+                target_row = rows[0] if delta >= 0 else rows[-1]
+
+            self._autoplay_after_bundle_load = autoplay
+            self._suppress_table_select = True
+            self.candidate_table.selectRow(target_row)
+            self._suppress_table_select = False
+            clicked = self._candidates[target_row]
+            if self._mode == "gd" and self._select_probed_counterpart(clicked):
+                self._autoplay_after_bundle_load = False
+                if autoplay and self._preview_source:
+                    self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
+                    self.audio_player.play(self._preview_source)
+                return
+            self._load_candidate_bundle(clicked)
+        elif self._mode == "batch":
+            cur = self.batch_table.currentRow()
+            if getattr(self, "_preview_shuffle", False) and delta > 0 and len(rows) > 1:
+                pool = [r for r in rows if r != cur]
+                target_row = random.choice(pool)
+            elif cur in rows:
+                idx = (rows.index(cur) + delta) % len(rows)
+                target_row = rows[idx]
+            else:
+                target_row = rows[0] if delta >= 0 else rows[-1]
+            self.batch_table.selectRow(target_row)
+            if autoplay and self._preview_source:
+                self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
+                self.audio_player.play(self._preview_source)
+
+    def _seek_preview_relative(self, delta_sec: float) -> None:
+        if not self._preview_source or self._preview_duration <= 0.0:
+            return
+        cur_sec = (self.preview_slider.value() / 1000.0) * self._preview_duration
+        target = max(0.0, min(max(0.0, self._preview_duration - 0.1), cur_sec + delta_sec))
+        self._commit_preview_seek(target)
+
+    def _commit_preview_seek(self, target_sec: float) -> None:
+        if not self._preview_source:
+            return
+        dur = self._preview_duration
+        clamped = max(0.0, min(dur, float(target_sec)) if dur > 0.0 else float(target_sec))
+        self._pending_seek_target = clamped
+        self._pending_seek_until = time.monotonic() + 1.5
+        if dur > 0.0:
+            ratio = max(0, min(1000, int(round((clamped / dur) * 1000))))
+            self.preview_slider.blockSignals(True)
+            self.preview_slider.setValue(ratio)
+            self.preview_slider.blockSignals(False)
+        self.preview_elapsed_label.setText(format_mmss_hundredths(clamped))
+        if self.audio_player.state in ("playing", "paused"):
+            self.audio_player.seek(clamped)
+
+    def _on_preview_playback_ended(self) -> None:
+        if self._is_closing:
+            return
+        rep = str(getattr(self, "_preview_repeat", "off"))
+        if rep == "one" and self._preview_source:
+            self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
+            self.audio_player.play(self._preview_source)
+            return
+        rows = self._visible_playable_rows()
+        if len(rows) < 2:
+            return
+        is_playlist_or_album = (
+            self._mode == "gd"
+            and hasattr(self, "search_mode_bar")
+            and self.search_mode_bar.current_mode in ("album", "playlist")
+        )
+        if rep == "all" or getattr(self, "_preview_shuffle", False) or is_playlist_or_album:
+            if rep != "all" and not getattr(self, "_preview_shuffle", False):
+                cur = self.candidate_table.currentRow() if self._mode in ("gd", "local") else self.batch_table.currentRow()
+                if cur in rows and rows.index(cur) == len(rows) - 1:
+                    return
+            self._step_preview_track(1, autoplay=True)
+
     def _update_preview_source(self, source: str, duration_sec: float | None = None) -> None:
         clean_src = source.strip()
         if clean_src == self._preview_source and self.audio_player.state != "stopped":
             if duration_sec and duration_sec > 0:
                 self._preview_duration = float(duration_sec)
+                self.preview_total_label.setText(format_mmss_hundredths(self._preview_duration))
             self._sync_copy_url_visibility()
+            self._refresh_preview_transport_state()
             return
         if clean_src != self._preview_source and self.audio_player.state != "stopped":
             self.audio_player.stop()
         self._preview_source = clean_src
         self._preview_duration = float(duration_sec) if duration_sec and duration_sec > 0 else 0.0
+        self._pending_seek_target = None
+        self._pending_seek_until = 0.0
         self._reset_preview_controls(has_src=bool(self._preview_source))
         self._sync_copy_url_visibility()
 
     def _reset_preview_controls(self, *, has_src: bool) -> None:
-        self.preview_play_btn.setText("試聽")
-        self.preview_play_btn.setIcon(make_icon("play", self._palette.text, size=14))
-        self.preview_play_btn.setEnabled(has_src)
-        self.preview_stop_btn.setEnabled(False)
-        self.preview_stop_btn.setIcon(make_icon("stop", self._palette.text_tertiary, size=14))
-        self.preview_slider.setEnabled(False)
+        self._pending_seek_target = None
+        self._pending_seek_until = 0.0
         self.preview_slider.blockSignals(True)
         self.preview_slider.setValue(0)
         self.preview_slider.blockSignals(False)
-        self.preview_time_label.setText(f"00:00 / {format_mmss(self._preview_duration)}")
+        self.preview_elapsed_label.setText(format_mmss_hundredths(0.0))
+        self.preview_total_label.setText(format_mmss_hundredths(self._preview_duration))
+        self._refresh_preview_transport_state()
+        if not has_src and not self._visible_playable_rows():
+            self.preview_play_btn.setEnabled(False)
 
     def _toggle_preview_play(self) -> None:
         if not self._preview_source:
+            rows = self._visible_playable_rows()
+            if rows and self._mode in ("gd", "local"):
+                self._step_preview_track(0, autoplay=True)
             return
         state = self.audio_player.state
         if state == "playing":
@@ -271,18 +448,8 @@ class _InspectorMixin:
             self.audio_player.play(self._preview_source)
 
     def _on_preview_state_changed(self, state: str) -> None:
-        if state == "playing":
-            self.preview_play_btn.setText("暫停")
-            self.preview_play_btn.setIcon(make_icon("pause", self._palette.text, size=14))
-            self.preview_stop_btn.setEnabled(True)
-            self.preview_stop_btn.setIcon(make_icon("stop", self._palette.text, size=14))
-            self.preview_slider.setEnabled(True)
-        elif state == "paused":
-            self.preview_play_btn.setText("繼續")
-            self.preview_play_btn.setIcon(make_icon("play", self._palette.text, size=14))
-            self.preview_stop_btn.setEnabled(True)
-            self.preview_stop_btn.setIcon(make_icon("stop", self._palette.text, size=14))
-            self.preview_slider.setEnabled(True)
+        if state in ("playing", "paused"):
+            self._refresh_preview_transport_state()
         else:
             self._reset_preview_controls(has_src=bool(self._preview_source))
             self._highlight_lyric_line(None)
@@ -291,12 +458,22 @@ class _InspectorMixin:
         if dur_sec > 0:
             self._preview_duration = dur_sec
         dur = self._preview_duration
+        self.preview_total_label.setText(format_mmss_hundredths(dur))
+
+        pending = getattr(self, "_pending_seek_target", None)
+        if pending is not None:
+            if abs(pos_sec - pending) <= 1.2 or time.monotonic() >= getattr(self, "_pending_seek_until", 0.0):
+                self._pending_seek_target = None
+                self._pending_seek_until = 0.0
+            else:
+                return
+
         if not self._slider_dragging and dur > 0:
-            ratio = max(0, min(1000, int((pos_sec / dur) * 1000)))
+            ratio = max(0, min(1000, int(round((pos_sec / dur) * 1000))))
             self.preview_slider.blockSignals(True)
             self.preview_slider.setValue(ratio)
             self.preview_slider.blockSignals(False)
-            self.preview_time_label.setText(f"{format_mmss(pos_sec)} / {format_mmss(dur)}")
+            self.preview_elapsed_label.setText(format_mmss_hundredths(pos_sec))
         if self.audio_player.state == "playing" and self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT:
             if self._lyric_ts_cache is None:
                 self._lyric_ts_cache = parse_lyric_timestamps(self.lyrics_edit.toPlainText())
@@ -307,7 +484,7 @@ class _InspectorMixin:
 
     def _on_lyrics_preview_seek(self, pos_sec: float) -> None:
         if self._preview_source and self.audio_player.state in ("playing", "paused"):
-            self.audio_player.seek(pos_sec)
+            self._commit_preview_seek(pos_sec)
 
     def _highlight_lyric_line(self, line_idx: int | None) -> None:
         if line_idx == self._last_highlighted_line:
@@ -348,12 +525,13 @@ class _InspectorMixin:
     def _on_preview_slider_moved(self, value: int) -> None:
         if self._preview_duration > 0:
             target = (value / 1000.0) * self._preview_duration
-            self.preview_time_label.setText(f"{format_mmss(target)} / {format_mmss(self._preview_duration)}")
+            self.preview_elapsed_label.setText(format_mmss_hundredths(target))
 
     def _on_preview_slider_released(self) -> None:
         self._slider_dragging = False
         if self._preview_duration > 0:
-            self.audio_player.seek((self.preview_slider.value() / 1000.0) * self._preview_duration)
+            target = (self.preview_slider.value() / 1000.0) * self._preview_duration
+            self._commit_preview_seek(target)
 
     def _on_preview_error(self, msg: str) -> None:
         self.status_label.setText(msg)
@@ -418,7 +596,7 @@ class _InspectorMixin:
         val = self.preview_volume_slider.value()
         icon_name = "volume_mute" if val <= 0 else ("volume_low" if val < 50 else "volume_high")
         col = self._palette.muted if val <= 0 else self._palette.text
-        self.preview_mute_btn.setIcon(make_icon(icon_name, col, size=16))
+        self.preview_mute_btn.setIcon(make_icon(icon_name, col, size=15))
 
     def _update_more_tags_icon(self) -> None:
         expanded = self.more_tags_btn.isChecked()

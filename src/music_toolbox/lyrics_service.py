@@ -29,6 +29,42 @@ _LDDC_CACHE_RECOVER_LOCK = threading.Lock()
 _LAST_CACHE_RECOVER_AT = 0.0
 _LOGGER = logging.getLogger("music_toolbox.lyrics_service")
 
+_LYRIC_SOURCE_HEALTH_LOCK = threading.Lock()
+_LYRIC_SOURCE_FAILURES: dict[Source, tuple[int, float]] = {}
+_LYRIC_SOURCE_COOLDOWN_SEC = 45.0
+
+
+def reset_lyric_source_health() -> None:
+    """Clear per-source LDDC failure cooldowns (invoked on explicit user retry/refetch)."""
+    with _LYRIC_SOURCE_HEALTH_LOCK:
+        _LYRIC_SOURCE_FAILURES.clear()
+
+
+def _is_lyric_source_cooled_down(source: Source) -> bool:
+    now = time.monotonic()
+    with _LYRIC_SOURCE_HEALTH_LOCK:
+        entry = _LYRIC_SOURCE_FAILURES.get(source)
+        if entry is None:
+            return False
+        _, until = entry
+        if until > now:
+            return True
+        if until > 0.0:
+            _LYRIC_SOURCE_FAILURES.pop(source, None)
+        return False
+
+
+def _record_lyric_source_outcome(source: Source, *, failed: bool) -> None:
+    now = time.monotonic()
+    with _LYRIC_SOURCE_HEALTH_LOCK:
+        if not failed:
+            _LYRIC_SOURCE_FAILURES.pop(source, None)
+            return
+        prev_cnt, _ = _LYRIC_SOURCE_FAILURES.get(source, (0, 0.0))
+        cnt = prev_cnt + 1
+        until = (now + _LYRIC_SOURCE_COOLDOWN_SEC) if cnt >= 2 else 0.0
+        _LYRIC_SOURCE_FAILURES[source] = (cnt, until)
+
 _CORRUPT_SQLITE_MARKERS = (
     "malformed",
     "not a database",
@@ -780,13 +816,18 @@ def _search_and_fetch_source(
 
     query_variants = detect_variant_tokens(orig_title)
     scored_candidates: list[tuple[float, SongInfo]] = []
+    any_ok = False
+    any_err = False
 
     for kw in keywords:
         if cancel_event is not None and cancel_event.is_set():
             return []
         try:
             results = _call_lddc_resilient(search, source, kw, SearchType.SONG, page=1)
-        except Exception:
+            any_ok = True
+        except Exception as exc:
+            any_err = True
+            _LOGGER.debug("LDDC 搜尋失敗 (%s, %s): %s", source.name, kw, exc)
             continue
         _maybe_tune_lddc_clients()
 
@@ -799,6 +840,12 @@ def _search_and_fetch_source(
 
         if scored_candidates:
             break
+
+    if any_err and not any_ok:
+        _record_lyric_source_outcome(source, failed=True)
+        return []
+    if any_ok:
+        _record_lyric_source_outcome(source, failed=False)
 
     if not scored_candidates:
         return []
@@ -884,9 +931,14 @@ def _run_source_stage(
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCancelledError("已取消")
 
+    active_sources = tuple(src for src in sources if not _is_lyric_source_cooled_down(src))
+    if not active_sources:
+        # If every source in the stage is cooled down, probe all of them rather than silently returning nothing
+        active_sources = sources
+
     collected: list[tuple[Source, LyricResult]] = []
     results_q: queue.Queue[list[tuple[Source, LyricResult]] | None] = queue.Queue()
-    remaining = len(sources)
+    remaining = len(active_sources)
     clean_verbatim_at: float | None = None
     stage_started_at = time.monotonic()
 
@@ -909,10 +961,11 @@ def _run_source_stage(
             )
             results_q.put(batch)
         except Exception:
+            _record_lyric_source_outcome(src, failed=True)
             results_q.put(None)
 
     # Use daemon threads instead of ThreadPoolExecutor so slow upstream servers never block process exit
-    for src in sources:
+    for src in active_sources:
         threading.Thread(target=_worker, args=(src,), name=f"LyricsFetch-{src.name}", daemon=True).start()
 
     while remaining > 0:
@@ -961,10 +1014,13 @@ def fetch_best_lyrics(
     cancel_event: threading.Event | None = None,
     *,
     include_translation: bool = False,
+    force_refresh: bool = False,
 ) -> tuple[LyricResult | None, list[LyricResult]]:
     """Fetch verbatim original lyrics (with optional bilingual translation, LRCLIB uncensoring & GD fallback)."""
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCancelledError("已取消")
+    if force_refresh:
+        reset_lyric_source_health()
 
     clean_title = strip_benign_edition(title) or title.strip()
     if not clean_title:

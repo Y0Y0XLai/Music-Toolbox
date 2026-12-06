@@ -21,7 +21,7 @@ from .models import (
 )
 from .updater import normalize_github_repo
 
-SETTINGS_SCHEMA_VERSION = 1
+SETTINGS_SCHEMA_VERSION = 2
 VALID_THEME_PRESETS = ("default", "oled", "graphite", "midnight_blue", "nord", "warm_light")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -243,7 +243,12 @@ def migrate_settings_dict(data: dict[str, Any]) -> dict[str, Any]:
                 if migrated["minimize_to_tray"]
                 else CloseBehavior.ASK.value
             )
-        migrated["schema_version"] = SETTINGS_SCHEMA_VERSION
+    if version < 2:
+        # Legacy <= v0.2.4 installs defaulted `check_update_on_startup` to False; enable once on upgrade
+        # while respecting any explicit toggle made after migrating to schema v2.
+        if migrated.get("check_update_on_startup") is not True:
+            migrated["check_update_on_startup"] = True
+    migrated["schema_version"] = SETTINGS_SCHEMA_VERSION
     return migrated
 
 

@@ -65,13 +65,14 @@ def _build_setting_row(
 
     text_col = QVBoxLayout()
     text_col.setContentsMargins(0, 0, 0, 0)
-    text_col.setSpacing(4)
+    text_col.setSpacing(2)
+    text_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
     lbl_title = QLabel(title)
-    lbl_title.setStyleSheet("font-weight: 600;")
+    lbl_title.setObjectName("SettingTitle")
     text_col.addWidget(lbl_title)
     if description:
         lbl_desc = QLabel(description)
-        lbl_desc.setObjectName("MutedLabel")
+        lbl_desc.setObjectName("SettingDesc")
         lbl_desc.setWordWrap(True)
         text_col.addWidget(lbl_desc)
 
@@ -234,7 +235,7 @@ class SettingsDialog(ThemedDialog):
             self.filename_template_combo.addItem(pat, pat)
         self.filename_template_combo.setEditText(settings.filename_template)
         self.filename_preview_label = QLabel("")
-        self.filename_preview_label.setObjectName("MutedLabel")
+        self.filename_preview_label.setObjectName("SettingDesc")
         self.filename_template_combo.editTextChanged.connect(self._update_filename_preview)
         tmpl_col.addWidget(self.filename_template_combo)
         tmpl_col.addWidget(self.filename_preview_label)
@@ -270,7 +271,7 @@ class SettingsDialog(ThemedDialog):
         gd_src_row.addWidget(self.gd_source_mode_combo)
         gd_src_row.addWidget(self.gd_custom_sources_btn)
         self.gd_custom_sources_label = QLabel("")
-        self.gd_custom_sources_label.setObjectName("MutedLabel")
+        self.gd_custom_sources_label.setObjectName("SettingDesc")
         gd_src_col.addLayout(gd_src_row)
         gd_src_col.addWidget(self.gd_custom_sources_label)
 
@@ -383,12 +384,12 @@ class SettingsDialog(ThemedDialog):
         p0_r2 = _build_setting_row(
             "輸出檔名範本",
             tmpl_wrap,
-            description="可用欄位：{artist} {title} {album} {track} {year}",
+            description="{artist} {title} {album} {track} {year}",
         )
         p0_r3 = _build_setting_row(
             "本地補全直接覆寫原檔",
             self.local_overwrite_cb,
-            description="關閉時另存複本至輸出資料夾",
+            description="關閉時另存至輸出資料夾",
         )
         p0_r4 = _build_setting_row("同名檔案處理策略", self.conflict_policy_combo, is_last=True)
         p0_r5 = _build_setting_row("關閉視窗", self.close_behavior_combo)
@@ -420,19 +421,10 @@ class SettingsDialog(ThemedDialog):
             ],
         )
 
-        p1_r0 = _build_setting_row(
-            "預設搜尋音源",
-            gd_src_wrap,
-            description="預設查詢 JOOX 與網易雲，亦可自訂其他音源",
-        )
+        p1_r0 = _build_setting_row("預設搜尋音源", gd_src_wrap)
         p1_r_q = _build_setting_row("目標音質", self.gd_quality_combo)
         p1_r1 = _build_setting_row("僅限下載 24-bit 無損 FLAC", self.strict_24bit_cb, is_last=True)
-        p1_r2 = _build_setting_row(
-            "GD API 最小請求間隔",
-            self.interval_spin,
-            description="避免觸發公開額度限制",
-            is_last=True,
-        )
+        p1_r2 = _build_setting_row("GD API 最小請求間隔", self.interval_spin, is_last=True)
         self._add_category(
             1,
             "下載與音質",
@@ -456,18 +448,13 @@ class SettingsDialog(ThemedDialog):
         p2_r_tr = _build_setting_row(
             "包含雙語／翻譯歌詞",
             self.include_translation_cb,
-            description="預設僅保留原文；開啟後若來源提供譯文則一併輸出",
+            description="來源支援時附帶譯文",
         )
-        p2_r3 = _build_setting_row(
-            "同步產生同名 .lrc 歌詞檔",
-            self.export_sidecar_lrc_cb,
-            description="輸出音訊時一併儲存外掛 .lrc 檔",
-            is_last=True,
-        )
+        p2_r3 = _build_setting_row("同步產生同名 .lrc 歌詞檔", self.export_sidecar_lrc_cb, is_last=True)
         p2_r4 = _build_setting_row(
             "保留封面原圖不壓縮",
             self.preserve_cover_cb,
-            description="超過 3.8 MB 可能影響 Windows 內建播放器",
+            description="超過 3.8 MB 可能影響部分播放器",
             is_last=True,
         )
         self._add_category(
@@ -558,15 +545,11 @@ class SettingsDialog(ThemedDialog):
         p5_r2_hbox.addWidget(self.update_status_label)
         p5_r2_hbox.addWidget(self.check_update_btn)
 
-        p5_r1 = _build_setting_row(
-            f"Music Toolbox v{APP_VERSION}",
-            icon_preview,
-            description="桌面音訊下載與標籤歌詞整合工具",
-        )
+        p5_r1 = _build_setting_row(f"Music Toolbox v{APP_VERSION}", icon_preview)
         p5_r2 = _build_setting_row("檢查最新版本", p5_r2_ctrl)
         p5_r3 = _build_setting_row("啟動時自動檢查更新", self.check_update_startup_cb)
         self.cache_status_label = QLabel("")
-        self.cache_status_label.setObjectName("MutedLabel")
+        self.cache_status_label.setObjectName("SettingDesc")
         self.cache_status_label.setVisible(False)
 
         self.clear_cache_btn = QPushButton("清理快取")
@@ -584,27 +567,22 @@ class SettingsDialog(ThemedDialog):
         p5_r4 = _build_setting_row(
             "GitHub 更新來源",
             self.github_repo_edit,
-            description="留空使用官方預設儲存庫",
+            description="留空使用預設",
         )
         p5_r_cache = _build_setting_row(
             "清理暫存與快取",
             p5_cache_ctrl,
-            description="僅清除暫存圖示與歌詞快取，不影響設定與音檔",
+            description="不影響設定與音檔",
             is_last=False,
         )
         self.open_logs_btn = QPushButton("開啟日誌資料夾")
         self.open_logs_btn.setAccessibleName("開啟應用程式日誌資料夾")
         self.open_logs_btn.clicked.connect(self._handle_open_logs_dir)
-        p5_r_logs = _build_setting_row(
-            "診斷與錯誤日誌",
-            self.open_logs_btn,
-            description="檢視 logs/app.log 以便回報異常或排錯",
-            is_last=True,
-        )
+        p5_r_logs = _build_setting_row("錯誤日誌", self.open_logs_btn, is_last=True)
         p5_r5 = _build_setting_row(
             "資料來源與授權",
             QLabel("GPL-3.0"),
-            description="GD Studio API（CC BY-NC 4.0）· LDDC（GPL-3.0）· mutagen",
+            description="GD Studio API · LDDC · mutagen",
             is_last=True,
         )
         self._add_category(

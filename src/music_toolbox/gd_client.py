@@ -34,6 +34,56 @@ from .models import (
 GD_API_URL = "https://music-api.gdstudio.xyz/api.php"
 _DEAD_URL_STATUS_CODES = (403, 404, 410)
 _RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
+_SERVER_OUTAGE_STATUS_CODES = (500, 502, 503, 504)
+_HOST_COOLDOWN_SEC = 20.0
+_SOURCE_COOLDOWN_SEC = 45.0
+
+
+class GDServiceUnavailableError(RuntimeError):
+    """Human-readable error raised when GD API or an upstream source is temporarily unavailable."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        source: str = "",
+        reason: str = "",
+        host_wide: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.source = source
+        self.reason = reason or message
+        self.host_wide = host_wide
+
+
+def format_gd_error_message(
+    exc: Exception,
+    *,
+    status_code: int | None = None,
+) -> tuple[str, str, int | None, bool]:
+    """Translate raw httpx/JSON failures into ``(user_message, short_reason, status_code, is_host_wide)``."""
+    if isinstance(exc, GDServiceUnavailableError):
+        return str(exc), exc.reason, exc.status_code, exc.host_wide
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code == 429:
+            return "GD API 請求次數達上限，請稍後再試", "HTTP 429 請求受限", code, True
+        if code in (502, 503, 504):
+            return f"GD API 暫時無法連線（HTTP {code}），伺服器可能正在維護或過載", f"HTTP {code} 暫時維護", code, True
+        if code >= 500:
+            return f"GD API 伺服器錯誤（HTTP {code}），請稍後再試", f"HTTP {code} 伺服器錯誤", code, True
+        if code in (401, 403):
+            return f"GD API 拒絕存取（HTTP {code}）", f"HTTP {code} 拒絕存取", code, True
+        return f"GD API 回應異常（HTTP {code}）", f"HTTP {code}", code, False
+    if isinstance(exc, httpx.TimeoutException):
+        return "GD API 連線逾時，請稍後再試", "連線逾時", status_code, False
+    if isinstance(exc, httpx.TransportError):
+        return "無法連線至 GD API，請檢查網路或代理設定", "無法連線", status_code, True
+    if isinstance(exc, ValueError):
+        return "GD API 回應格式異常，伺服器可能正在維護中", "回應格式異常", status_code, True
+    return str(exc) or "GD API 請求失敗", "請求失敗", status_code, False
 _QOBUZ_SIZE_RE = re.compile(r"_(?:230|300|600|max)\.jpg$", re.IGNORECASE)
 _APPLE_SIZE_RE = re.compile(r"/\d+x\d+bb\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
 _TIDAL_SIZE_RE = re.compile(r"/\d+x\d+\.jpg$", re.IGNORECASE)
@@ -261,6 +311,14 @@ class GDClient:
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[tuple[Any, ...], tuple[float, Any]] = OrderedDict()
         self._cover_cache: OrderedDict[tuple[Any, ...], tuple[float, CoverArt]] = OrderedDict()
+        self._health_lock = threading.Lock()
+        self._service_state = "ok"
+        self._service_reason = ""
+        self._consecutive_host_failures = 0
+        self._host_cooldown_until = 0.0
+        self._source_failures: dict[str, tuple[int, float]] = {}
+        self._health_listeners: list[Callable[[str, str], None]] = []
+        self.last_partial_failures: list[tuple[str, str]] = []
         self._owns_api = api_client is None
         self._owns_cdn = cdn_client is None
         pool_limits = httpx.Limits(
@@ -295,6 +353,145 @@ class GDClient:
     def get_quota_status(self) -> tuple[int, int, float]:
         """Return ``(used, limit, cooldown_sec)`` for the active GD API rate-limit bucket."""
         return self.rate_limiter.get_status(bucket=self.API_BUCKET)
+
+    def add_health_listener(self, callback: Callable[[str, str], None]) -> None:
+        with self._health_lock:
+            if callback not in self._health_listeners:
+                self._health_listeners.append(callback)
+
+    def remove_health_listener(self, callback: Callable[[str, str], None]) -> None:
+        with self._health_lock:
+            if callback in self._health_listeners:
+                self._health_listeners.remove(callback)
+
+    def get_service_health(self) -> tuple[str, str]:
+        """Return ``(state, reason)`` where state is ``'ok'``, ``'degraded'``, or ``'offline'``."""
+        with self._health_lock:
+            return self._service_state, self._service_reason
+
+    def _notify_health(self, state: str, reason: str) -> None:
+        with self._health_lock:
+            listeners = list(self._health_listeners)
+        for cb in listeners:
+            try:
+                cb(state, reason)
+            except Exception:
+                pass
+
+    def _record_request_success(self, source: str = "") -> None:
+        changed = False
+        with self._health_lock:
+            if source:
+                self._source_failures.pop(source, None)
+            self._consecutive_host_failures = 0
+            self._host_cooldown_until = 0.0
+            if self._service_state != "ok" or self._service_reason:
+                self._service_state = "ok"
+                self._service_reason = ""
+                changed = True
+        if changed:
+            self._notify_health("ok", "")
+
+    def _record_request_failure(
+        self,
+        *,
+        source: str = "",
+        reason: str = "",
+        host_wide: bool = True,
+        trip_host_immediately: bool = False,
+        force_notify: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        notify_payload: tuple[str, str] | None = None
+        with self._health_lock:
+            if source:
+                prev_cnt, _ = self._source_failures.get(source, (0, 0.0))
+                cnt = prev_cnt + 1
+                until = (now + _SOURCE_COOLDOWN_SEC) if cnt >= 2 else 0.0
+                self._source_failures[source] = (cnt, until)
+            if host_wide:
+                self._consecutive_host_failures += 1
+                if trip_host_immediately or self._consecutive_host_failures >= 2:
+                    self._host_cooldown_until = max(self._host_cooldown_until, now + _HOST_COOLDOWN_SEC)
+                new_state = "offline"
+            else:
+                new_state = self._service_state if self._service_state == "offline" else "degraded"
+            if force_notify or new_state != self._service_state or reason != self._service_reason:
+                self._service_state = new_state
+                self._service_reason = reason
+                notify_payload = (new_state, reason)
+        if notify_payload is not None:
+            self._notify_health(*notify_payload)
+
+    def _is_source_cooled_down(self, source: str) -> bool:
+        if not source:
+            return False
+        now = time.monotonic()
+        with self._health_lock:
+            entry = self._source_failures.get(source)
+            if entry is None:
+                return False
+            _, until = entry
+            if until > now:
+                return True
+            if until > 0.0:
+                self._source_failures.pop(source, None)
+            return False
+
+    def _host_cooldown_remaining(self) -> float:
+        with self._health_lock:
+            return max(0.0, self._host_cooldown_until - time.monotonic())
+
+    def clear_retry_cooldowns(self) -> None:
+        """Clear host/source cooldown timers before a manual retry while keeping the current outage status visible."""
+        with self._health_lock:
+            self._consecutive_host_failures = 0
+            self._host_cooldown_until = 0.0
+            self._source_failures.clear()
+
+    def reset_service_health(self) -> None:
+        """Clear host circuit-breaker, per-source cooldowns, and service health status."""
+        changed = False
+        with self._health_lock:
+            self._consecutive_host_failures = 0
+            self._host_cooldown_until = 0.0
+            self._source_failures.clear()
+            if self._service_state != "ok" or self._service_reason:
+                self._service_state = "ok"
+                self._service_reason = ""
+                changed = True
+        if changed:
+            self._notify_health("ok", "")
+
+    def check_connection(self, cancel_event: threading.Event | None = None) -> tuple[bool, str]:
+        """Run one lightweight non-cached connectivity check against GD API without clearing outage status upfront."""
+        self.clear_retry_cooldowns()
+        try:
+            self._request_json_with_meta(
+                {
+                    "types": "search",
+                    "source": "netease",
+                    "name": "test",
+                    "count": 1,
+                    "pages": 1,
+                },
+                cancel_event=cancel_event,
+                bypass_cache=True,
+                max_server_retries=0,
+                bypass_health_guard=True,
+            )
+            return True, "GD API 連線已恢復正常"
+        except DownloadCancelledError:
+            raise
+        except Exception as exc:
+            msg, short_reason, _, _ = format_gd_error_message(exc)
+            self._record_request_failure(
+                source="netease",
+                reason=short_reason or msg,
+                host_wide=True,
+                force_notify=True,
+            )
+            return False, msg
 
     def trim_memory_caches(self, *, keep_cover_keys: set[tuple[Any, ...]] | None = None) -> tuple[int, int]:
         """Release cached high-res cover bytes and expired JSON entries to reduce idle RAM footprint."""
@@ -380,6 +577,8 @@ class GDClient:
         *,
         ttl_sec: float | None = None,
         bypass_cache: bool = False,
+        max_server_retries: int = 1,
+        bypass_health_guard: bool = False,
     ) -> tuple[Any, bool]:
         cache_key = ("json", tuple(sorted((k, str(v)) for k, v in params.items())))
         if not bypass_cache:
@@ -387,10 +586,27 @@ class GDClient:
             if cached is not None:
                 return cached, True
 
-        backoffs = (2.0, 5.0, 10.0)
+        src_id = str(params.get("source") or "")
+        if not bypass_health_guard:
+            cd_rem = self._host_cooldown_remaining()
+            if cd_rem > 0.0:
+                _, reason = self.get_service_health()
+                suffix = f"（{reason}）" if reason else ""
+                raise GDServiceUnavailableError(
+                    f"GD API 暫時無法連線{suffix}，請稍後點擊重試",
+                    source=src_id,
+                    reason=reason or "服務暫時中斷",
+                    host_wide=True,
+                )
+
+        rate_limit_backoffs = (2.0, 5.0, 10.0)
+        server_retry_cap = max(0, int(max_server_retries))
         bucket = self.API_BUCKET
+        rl_retries = 0
+        srv_retries = 0
         last_exc: Exception | None = None
-        for attempt in range(len(backoffs) + 1):
+
+        while True:
             self.rate_limiter.acquire(cancel_event=cancel_event, wait_cb=wait_cb, bucket=bucket)
             # Re-check cache in case a concurrent caller populated the same key while waiting
             if not bypass_cache:
@@ -399,44 +615,90 @@ class GDClient:
                     return cached, True
             try:
                 resp = self.api_client.get(GD_API_URL, params=params)
-                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < len(backoffs):
-                    delay = self._compute_retry_delay(resp, backoffs[attempt])
-                    if resp.status_code == 429:
-                        self.rate_limiter.record_server_cooldown(delay, bucket=bucket)
+                if resp.status_code == 429 and rl_retries < len(rate_limit_backoffs):
+                    delay = self._compute_retry_delay(resp, rate_limit_backoffs[rl_retries])
+                    rl_retries += 1
+                    self.rate_limiter.record_server_cooldown(delay, bucket=bucket)
                     if wait_cb is not None and delay >= 1.5:
                         wait_cb(delay)
                     RateLimiter._sleep_cancellable(delay, cancel_event)
-                    if resp.status_code == 429:
-                        self.rate_limiter.clear_server_cooldown(bucket=bucket)
+                    self.rate_limiter.clear_server_cooldown(bucket=bucket)
+                    continue
+                if resp.status_code in (502, 503, 504) and srv_retries < server_retry_cap:
+                    delay = self._compute_retry_delay(resp, 1.2)
+                    srv_retries += 1
+                    if wait_cb is not None and delay >= 1.0:
+                        wait_cb(delay)
+                    RateLimiter._sleep_cancellable(delay, cancel_event)
                     continue
                 resp.raise_for_status()
-                data = resp.json()
+                try:
+                    data = resp.json()
+                except ValueError as json_exc:
+                    msg, reason, code, host_wide = format_gd_error_message(json_exc, status_code=resp.status_code)
+                    self._record_request_failure(source=src_id, reason=reason, host_wide=host_wide, force_notify=True)
+                    raise GDServiceUnavailableError(
+                        msg,
+                        status_code=code,
+                        source=src_id,
+                        reason=reason,
+                        host_wide=host_wide,
+                    ) from json_exc
+                self._record_request_success(src_id)
                 self._cache_set(cache_key, data, ttl_sec=ttl_sec)
                 return data, False
+            except DownloadCancelledError:
+                raise
+            except GDServiceUnavailableError:
+                raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
-                if attempt < len(backoffs):
-                    delay = backoffs[attempt] * random.uniform(0.85, 1.15)
+                if srv_retries < server_retry_cap:
+                    srv_retries += 1
+                    delay = 1.2 * random.uniform(0.85, 1.15)
                     RateLimiter._sleep_cancellable(delay, cancel_event)
                     continue
-                raise
+                msg, reason, code, host_wide = format_gd_error_message(exc)
+                self._record_request_failure(source=src_id, reason=reason, host_wide=host_wide, force_notify=True)
+                raise GDServiceUnavailableError(
+                    msg,
+                    status_code=code,
+                    source=src_id,
+                    reason=reason,
+                    host_wide=host_wide,
+                ) from exc
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
-                if exc.response.status_code in _RETRYABLE_STATUS_CODES and attempt < len(backoffs):
-                    delay = self._compute_retry_delay(exc.response, backoffs[attempt])
-                    if exc.response.status_code == 429:
-                        self.rate_limiter.record_server_cooldown(delay, bucket=bucket)
+                code = exc.response.status_code
+                if code == 429 and rl_retries < len(rate_limit_backoffs):
+                    delay = self._compute_retry_delay(exc.response, rate_limit_backoffs[rl_retries])
+                    rl_retries += 1
+                    self.rate_limiter.record_server_cooldown(delay, bucket=bucket)
                     if wait_cb is not None and delay >= 1.5:
                         wait_cb(delay)
                     RateLimiter._sleep_cancellable(delay, cancel_event)
-                    if exc.response.status_code == 429:
-                        self.rate_limiter.clear_server_cooldown(bucket=bucket)
+                    self.rate_limiter.clear_server_cooldown(bucket=bucket)
                     continue
-                raise
+                if code in (502, 503, 504) and srv_retries < server_retry_cap:
+                    delay = self._compute_retry_delay(exc.response, 1.2)
+                    srv_retries += 1
+                    if wait_cb is not None and delay >= 1.0:
+                        wait_cb(delay)
+                    RateLimiter._sleep_cancellable(delay, cancel_event)
+                    continue
+                msg, reason, st_code, host_wide = format_gd_error_message(exc)
+                self._record_request_failure(source=src_id, reason=reason, host_wide=host_wide, force_notify=True)
+                raise GDServiceUnavailableError(
+                    msg,
+                    status_code=st_code,
+                    source=src_id,
+                    reason=reason,
+                    host_wide=host_wide,
+                ) from exc
 
         if last_exc is not None:
             raise last_exc
-        raise RuntimeError("GD API request failed unexpectedly")
+        raise GDServiceUnavailableError("GD API 請求失敗")
 
     @staticmethod
     def _compute_retry_delay(resp: httpx.Response, base_backoff: float) -> float:
@@ -465,6 +727,8 @@ class GDClient:
         *,
         ttl_sec: float | None = None,
         bypass_cache: bool = False,
+        max_server_retries: int = 1,
+        bypass_health_guard: bool = False,
     ) -> Any:
         data, _ = self._request_json_with_meta(
             params,
@@ -472,6 +736,8 @@ class GDClient:
             wait_cb=wait_cb,
             ttl_sec=ttl_sec,
             bypass_cache=bypass_cache,
+            max_server_retries=max_server_retries,
+            bypass_health_guard=bypass_health_guard,
         )
         return data
 
@@ -483,6 +749,9 @@ class GDClient:
         page: int = 1,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
+        *,
+        max_server_retries: int = 1,
+        bypass_health_guard: bool = False,
     ) -> list[GDTrack]:
         """Search songs on a single GD source (e.g. `joox`, `netease`, `bilibili`, `qobuz`)."""
         clean_kw = unicodedata.normalize("NFC", keyword).strip()
@@ -502,6 +771,8 @@ class GDClient:
             },
             cancel_event=cancel_event,
             wait_cb=wait_cb,
+            max_server_retries=max_server_retries,
+            bypass_health_guard=bypass_health_guard,
         )
         if not isinstance(data, list):
             return []
@@ -612,8 +883,17 @@ class GDClient:
 
         combined: list[GDTrack] = []
         errors: list[Exception] = []
+        partial_failures: list[tuple[str, str]] = []
+        host_err_count = 0
+        healthy_first = [s for s in ordered if not self._is_source_cooled_down(s)]
+        cooled_sources = [s for s in ordered if self._is_source_cooled_down(s)]
+        query_order = healthy_first + cooled_sources
 
-        for source in ordered:
+        for idx, source in enumerate(query_order):
+            # If cooled-down sources remain but healthy sources already returned matches, skip degraded ones
+            if source in cooled_sources and combined:
+                partial_failures.append((source, "暫時略過異常音源"))
+                continue
             try:
                 combined.extend(
                     self.search(
@@ -623,15 +903,38 @@ class GDClient:
                         page=1,
                         cancel_event=cancel_event,
                         wait_cb=wait_cb,
+                        max_server_retries=0 if host_err_count > 0 else 1,
+                        bypass_health_guard=(idx == 0 and host_err_count == 0 and self._host_cooldown_remaining() <= 0),
                     )
                 )
             except DownloadCancelledError:
                 raise
             except Exception as exc:
                 errors.append(exc)
+                _, short_reason, _, is_host = format_gd_error_message(exc)
+                partial_failures.append((source, short_reason))
+                if is_host:
+                    host_err_count += 1
+                    # Two distinct sources hit host-wide 5xx/connect failure -> short-circuit remaining sources
+                    if host_err_count >= 2 and not combined:
+                        break
 
+        self.last_partial_failures = partial_failures if combined else []
         if not combined and errors:
+            _, short_reason, _, _ = format_gd_error_message(errors[0])
+            self._record_request_failure(
+                reason=short_reason or "GD 暫時無法連線",
+                host_wide=True,
+                force_notify=True,
+            )
             raise errors[0]
+        if combined and partial_failures:
+            failed_srcs = "、".join(s for s, _ in partial_failures)
+            self._record_request_failure(
+                reason=f"{failed_srcs} 異常",
+                host_wide=False,
+                force_notify=True,
+            )
 
         for track in combined:
             score, penalized = score_gd_candidate(
@@ -685,6 +988,7 @@ class GDClient:
         """Query netease first; if top match >= 98.0 (unpenalized), skip joox to save batch quota."""
         combined: list[GDTrack] = []
         errors: list[Exception] = []
+        host_err_count = 0
 
         try:
             ne_tracks = self.search(
@@ -712,6 +1016,9 @@ class GDClient:
             raise
         except Exception as exc:
             errors.append(exc)
+            _, _, _, is_host = format_gd_error_message(exc)
+            if is_host:
+                host_err_count += 1
 
         try:
             jx_tracks = self.search(
@@ -721,6 +1028,7 @@ class GDClient:
                 page=1,
                 cancel_event=cancel_event,
                 wait_cb=wait_cb,
+                max_server_retries=0 if host_err_count > 0 else 1,
             )
             for track in jx_tracks:
                 score, penalized = score_gd_candidate(
@@ -738,6 +1046,12 @@ class GDClient:
             errors.append(exc)
 
         if not combined and errors:
+            _, short_reason, _, _ = format_gd_error_message(errors[0])
+            self._record_request_failure(
+                reason=short_reason or "GD 暫時無法連線",
+                host_wide=True,
+                force_notify=True,
+            )
             raise errors[0]
 
         combined.sort(
@@ -845,7 +1159,7 @@ class GDClient:
                 )
             except DownloadCancelledError:
                 raise
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError, GDServiceUnavailableError):
                 return "", None, False
 
             if not url:
@@ -882,7 +1196,7 @@ class GDClient:
                             )
                         except DownloadCancelledError:
                             raise
-                        except (httpx.HTTPError, ValueError):
+                        except (httpx.HTTPError, ValueError, GDServiceUnavailableError):
                             fresh_url, fresh_br, fresh_size = "", -1, 0
                         if fresh_url and fresh_url != url:
                             try:
@@ -1130,7 +1444,7 @@ class GDClient:
             )
         except DownloadCancelledError:
             raise
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, GDServiceUnavailableError):
             return None
         base_url = str(data.get("url") or "").strip() if isinstance(data, dict) else ""
         if not base_url:
@@ -1177,7 +1491,7 @@ class GDClient:
             )
         except DownloadCancelledError:
             raise
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, GDServiceUnavailableError):
             return ""
         if not isinstance(data, dict):
             return ""

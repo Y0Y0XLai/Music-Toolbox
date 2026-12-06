@@ -302,6 +302,86 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         p.drawLine(QPointF(15.5, 8.5), QPointF(19.0, 12.0))
         p.drawLine(QPointF(15.5, 15.5), QPointF(19.0, 12.0))
 
+    elif name in ("shuffle", "shuffle_off"):
+        p.drawLine(QPointF(4.0, 7.0), QPointF(8.5, 7.0))
+        p.drawLine(QPointF(8.5, 7.0), QPointF(15.5, 17.0))
+        p.drawLine(QPointF(15.5, 17.0), QPointF(20.0, 17.0))
+        p.drawLine(QPointF(17.2, 14.5), QPointF(20.0, 17.0))
+        p.drawLine(QPointF(17.2, 19.5), QPointF(20.0, 17.0))
+        p.drawLine(QPointF(4.0, 17.0), QPointF(8.5, 17.0))
+        p.drawLine(QPointF(8.5, 17.0), QPointF(15.5, 7.0))
+        p.drawLine(QPointF(15.5, 7.0), QPointF(20.0, 7.0))
+        p.drawLine(QPointF(17.2, 4.5), QPointF(20.0, 7.0))
+        p.drawLine(QPointF(17.2, 9.5), QPointF(20.0, 7.0))
+        if name == "shuffle_off":
+            p.drawLine(QPointF(4.5, 4.5), QPointF(19.5, 19.5))
+
+    elif name == "skip_prev":
+        p.drawLine(QPointF(6.0, 6.0), QPointF(6.0, 18.0))
+        tri = QPainterPath()
+        tri.moveTo(18.0, 6.2)
+        tri.lineTo(9.5, 12.0)
+        tri.lineTo(18.0, 17.8)
+        tri.closeSubpath()
+        p.setBrush(QColor(color_hex))
+        p.drawPath(tri)
+
+    elif name == "skip_next":
+        tri = QPainterPath()
+        tri.moveTo(6.0, 6.2)
+        tri.lineTo(14.5, 12.0)
+        tri.lineTo(6.0, 17.8)
+        tri.closeSubpath()
+        p.setBrush(QColor(color_hex))
+        p.drawPath(tri)
+        p.drawLine(QPointF(18.0, 6.0), QPointF(18.0, 18.0))
+
+    elif name in ("rewind_10", "forward_30"):
+        is_back = name == "rewind_10"
+        if is_back:
+            p.drawArc(QRectF(4.5, 5.0, 15.0, 14.5), 18 * 16, 132 * 16)
+            p.drawLine(QPointF(5.5, 8.2), QPointF(5.2, 4.6))
+            p.drawLine(QPointF(5.5, 8.2), QPointF(9.1, 7.8))
+        else:
+            p.drawArc(QRectF(4.5, 5.0, 15.0, 14.5), 30 * 16, 132 * 16)
+            p.drawLine(QPointF(18.5, 8.2), QPointF(18.8, 4.6))
+            p.drawLine(QPointF(18.5, 8.2), QPointF(14.9, 7.8))
+        num_font = QFont("Segoe UI")
+        num_font.setPixelSize(9)
+        num_font.setBold(True)
+        p.setFont(num_font)
+        p.setPen(QColor(color_hex))
+        p.drawText(QRectF(2.0, 10.5, 20.0, 11.0), Qt.AlignmentFlag.AlignCenter, "10" if is_back else "30")
+
+    elif name in ("repeat", "repeat_one", "repeat_off"):
+        top = QPainterPath()
+        top.moveTo(4.5, 10.5)
+        top.lineTo(4.5, 8.0)
+        top.quadTo(4.5, 6.5, 6.5, 6.5)
+        top.lineTo(18.5, 6.5)
+        p.drawPath(top)
+        p.drawLine(QPointF(16.0, 4.2), QPointF(18.8, 6.5))
+        p.drawLine(QPointF(16.0, 8.8), QPointF(18.8, 6.5))
+
+        bot = QPainterPath()
+        bot.moveTo(19.5, 13.5)
+        bot.lineTo(19.5, 16.0)
+        bot.quadTo(19.5, 17.5, 17.5, 17.5)
+        bot.lineTo(5.5, 17.5)
+        p.drawPath(bot)
+        p.drawLine(QPointF(8.0, 15.2), QPointF(5.2, 17.5))
+        p.drawLine(QPointF(8.0, 19.8), QPointF(5.2, 17.5))
+
+        if name == "repeat_one":
+            one_font = QFont("Segoe UI")
+            one_font.setPixelSize(8)
+            one_font.setBold(True)
+            p.setFont(one_font)
+            p.setPen(QColor(color_hex))
+            p.drawText(QRectF(7.0, 8.0, 10.0, 8.5), Qt.AlignmentFlag.AlignCenter, "1")
+        elif name == "repeat_off":
+            p.drawLine(QPointF(4.5, 4.5), QPointF(19.5, 19.5))
+
 
 @lru_cache(maxsize=256)
 def make_pixmap(name: str, color_hex: str, size: int = 18) -> QPixmap:

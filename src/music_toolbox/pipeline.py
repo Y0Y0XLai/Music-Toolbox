@@ -16,7 +16,7 @@ import httpx
 from .audio_probe import parse_filename_query, read_local_audio_info
 from .formatting import SpeedTracker
 from .duplicate_guard import build_local_search_query
-from .gd_client import DownloadCancelledError, GDClient
+from .gd_client import DownloadCancelledError, GDClient, GDServiceUnavailableError
 from .lyrics_service import fetch_best_lyrics
 from .matcher import is_same_song, score_gd_candidate, select_best_audio_candidate
 from .models import (
@@ -32,7 +32,7 @@ from .models import (
     gd_quality_label,
     normalize_gd_source_id,
 )
-from .tagger import embed_all_metadata, sanitize_filename
+from .tagger import embed_all_metadata, extract_embedded_cover, sanitize_filename
 
 SUPPORTED_AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".wav", ".ogg", ".opus"}
 
@@ -250,6 +250,7 @@ class MusicPipeline:
                 wait_cb=wait_cb,
             )
 
+        self.gd_client.last_partial_failures = []
         tracks = self.gd_client.search(
             keyword,
             source=sources[0],
@@ -295,7 +296,7 @@ class MusicPipeline:
                 )
             except DownloadCancelledError:
                 raise
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError, GDServiceUnavailableError):
                 return replace(target, audio_url="", quality=None)
 
         probed_selected = _safe_probe(selected)
@@ -316,7 +317,11 @@ class MusicPipeline:
 
         best = select_best_audio_candidate(probed_list, strict_24bit=effective_strict)
         if best is None:
-            if effective_strict:
+            gd_state, gd_reason = self.gd_client.get_service_health()
+            if gd_state == "offline":
+                suffix = f"（{gd_reason}）" if gd_reason else ""
+                note = f"GD API 暫時無法連線{suffix}"
+            elif effective_strict:
                 note = "僅限 24-bit 無損已啟用：此曲目前未取得驗證 24-bit FLAC 音源"
             else:
                 note = "未取得可播放音訊連結"
@@ -464,6 +469,8 @@ class MusicPipeline:
             wait_cb=wait_cb,
             album_key=sel_alb_key,
         )
+        if cover is None:
+            cover = extract_embedded_cover(local_path)
 
         if status_cb:
             status_cb("正在抓取逐字原文歌詞...")
@@ -497,13 +504,78 @@ class MusicPipeline:
             original_meta=existing_meta,
         )
 
+    def prepare_local_fallback_bundle(
+        self,
+        local_path: Path,
+        *,
+        title: str = "",
+        artists: list[str] | None = None,
+        album: str = "",
+        reason: str = "",
+        status_cb: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> TrackBundle:
+        """Build an export-ready local TrackBundle using embedded metadata/cover and LDDC lyrics when GD is unavailable."""
+        cfg = replace(self.settings)
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
+        if status_cb:
+            status_cb("正在讀取本地音訊資訊...")
+        local_quality, existing_meta = read_local_audio_info(local_path)
+        _, parsed_artist, parsed_title = parse_filename_query(local_path)
+
+        eff_title = (title or "").strip() or existing_meta.get("title", "").strip() or (parsed_title or "").strip() or local_path.stem
+        if artists:
+            eff_artists = [a.strip() for a in artists if a.strip()]
+        else:
+            raw_art = existing_meta.get("artist", "").strip() or (parsed_artist or "").strip()
+            eff_artists = [a.strip() for a in raw_art.split("/") if a.strip()] if raw_art else []
+        eff_album = (album or "").strip() or existing_meta.get("album", "").strip()
+
+        cover = extract_embedded_cover(local_path)
+
+        if status_cb:
+            status_cb("正在透過其他歌詞來源抓取逐字原文歌詞...")
+        best_lyric, lyric_candidates = fetch_best_lyrics(
+            title=eff_title,
+            artists=eff_artists,
+            album=eff_album,
+            duration_sec=local_quality.duration_sec,
+            style=cfg.lyrics_style,
+            ms_digits=cfg.lrc_ms_digits,
+            gd_fallback_fn=None,
+            cancel_event=cancel_event,
+            include_translation=cfg.include_translation_lyrics,
+        )
+
+        synthetic_track = GDTrack(
+            id="",
+            name=eff_title,
+            artists=eff_artists,
+            album=eff_album,
+            pic_id="",
+            lyric_id="",
+            source="local",
+        )
+        suffix = f"（{reason}，已自動從其他來源載入歌詞）" if reason else "（已從其他來源載入歌詞）"
+        return TrackBundle(
+            selected_track=synthetic_track,
+            local_audio_path=local_path,
+            local_quality=local_quality,
+            cover=cover,
+            lyrics=best_lyric,
+            lyric_candidates=lyric_candidates,
+            selection_note=f"本地音檔：{local_path.name}（{local_quality.quality_label()}）{suffix}",
+            original_meta=existing_meta,
+        )
+
     def prepare_local_file_auto(
         self,
         local_path: Path,
         status_cb: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> TrackBundle:
-        """Auto-search GD prioritizing clean embedded tags, falling back to filename parsing."""
+        """Auto-search GD prioritizing clean embedded tags, falling back to local+LDDC lyrics if GD is unavailable."""
         existing_meta: dict[str, str] = {}
         try:
             _, existing_meta = read_local_audio_info(local_path)
@@ -524,14 +596,28 @@ class MusicPipeline:
         )
         if status_cb:
             status_cb(f"正在搜尋 GD：{local_path.name}")
-        cands = self.gd_client.search_fast_for_local(
-            query,
-            count=8,
-            expected_artist=exp_artist,
-            expected_title=exp_title,
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
+        try:
+            cands = self.gd_client.search_fast_for_local(
+                query,
+                count=8,
+                expected_artist=exp_artist,
+                expected_title=exp_title,
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
+            )
+        except GDServiceUnavailableError as exc:
+            fallback = self.prepare_local_fallback_bundle(
+                local_path,
+                title=existing_meta.get("title", "") or (exp_title or ""),
+                artists=[existing_meta["artist"]] if existing_meta.get("artist") else ([exp_artist] if exp_artist else []),
+                album=existing_meta.get("album", ""),
+                reason="GD 暫時離線",
+                status_cb=status_cb,
+                cancel_event=cancel_event,
+            )
+            if fallback.lyrics is not None or fallback.cover is not None:
+                return fallback
+            raise exc
         if not cands or cands[0].match_score < 45.0:
             raise ValueError(f"找不到足夠匹配的歌曲 ({local_path.name})")
 
@@ -669,6 +755,7 @@ class MusicPipeline:
         ok = 0
         failed = 0
         pos = -1
+        consecutive_outages = 0
         tracker = SpeedTracker()
 
         def _next_target() -> tuple[int, GDQueueItem] | None:
@@ -721,6 +808,13 @@ class MusicPipeline:
                         item.candidates or [item.track],
                         **prep_kwargs,  # type: ignore[arg-type]
                     )
+                    if not bundle.selected_track.audio_url and self.gd_client.get_service_health()[0] == "offline":
+                        _, gd_reason = self.gd_client.get_service_health()
+                        suffix = f"（{gd_reason}）" if gd_reason else ""
+                        raise GDServiceUnavailableError(
+                            f"GD API 暫時無法連線{suffix}",
+                            reason=gd_reason or "服務暫時中斷",
+                        )
                     if bundle.selected_track.quality is not None:
                         item.quality_text = bundle.selected_track.quality.quality_label()
                         if bundle.selected_track.quality.total_bytes:
@@ -776,6 +870,7 @@ class MusicPipeline:
                     item.progress = 100
                     item.speed_bps = 0.0
                     item.status = "已完成"
+                    consecutive_outages = 0
                     ok += 1
                 except OutputSkippedError as exc:
                     item.output_path = exc.existing_path
@@ -783,6 +878,7 @@ class MusicPipeline:
                     item.speed_bps = 0.0
                     item.error = ""
                     item.status = "已跳過（檔案已存在）"
+                    consecutive_outages = 0
                     ok += 1
                 except DownloadCancelledError:
                     item.speed_bps = 0.0
@@ -790,11 +886,27 @@ class MusicPipeline:
                     if item_cb:
                         item_cb(idx, item)
                     break
+                except GDServiceUnavailableError as exc:
+                    item.speed_bps = 0.0
+                    item.error = str(exc)
+                    item.status = f"失敗：{item.error}"
+                    failed += 1
+                    consecutive_outages += 1
+                    if item_cb:
+                        item_cb(idx, item)
+                    if progress_cb:
+                        progress_cb(pos + 1, total)
+                    if consecutive_outages >= 2:
+                        if status_cb:
+                            status_cb("GD API 暫時無法連線，已暫停剩餘佇列任務")
+                        break
+                    continue
                 except Exception as exc:
                     item.speed_bps = 0.0
                     item.error = str(exc) or exc.__class__.__name__
                     item.status = f"失敗：{item.error}"
                     failed += 1
+                    consecutive_outages = 0
 
                 if item_cb:
                     item_cb(idx, item)
@@ -1021,6 +1133,7 @@ class MusicPipeline:
             gd_fallback_fn=fb,
             cancel_event=cancel_event,
             include_translation=cfg.include_translation_lyrics,
+            force_refresh=True,
         )
 
     def _build_output_path(

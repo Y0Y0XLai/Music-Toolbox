@@ -14,6 +14,7 @@ from ..audio_probe import parse_filename_query, read_local_audio_info
 from ..config import save_settings
 from ..duplicate_guard import build_local_search_query, find_existing_duplicates
 from ..gd_import import load_gd_export_file
+from ..lyrics_service import reset_lyric_source_health
 from ..models import (
     AppSettings,
     AudioQualityInfo,
@@ -26,7 +27,7 @@ from ..models import (
     gd_source_label,
 )
 from ..pipeline import SUPPORTED_AUDIO_EXTS
-from ..tagger import load_cover_from_file
+from ..tagger import extract_embedded_cover, load_cover_from_file
 from .batch_controller import _batch_item_state
 from .dialogs import GDCustomSourceDialog
 from .main_window_builders import SUPPORTED_IMAGE_EXTS
@@ -243,8 +244,22 @@ class _WorkspaceMixin:
                 self.candidate_table.setColumnHidden(3, False)
                 self._cand_col_layout.refit()
             self.export_btn.setText("下載並內嵌輸出")
-            if self._gd_searched and not self._candidates:
-                self.cand_table_wrap.set_content("查無相符歌曲", "調整上方關鍵字或切換音源", "search")
+            if self._gd_last_error and not self._candidates:
+                self.cand_table_wrap.set_content(
+                    "GD 搜尋暫時無法連線",
+                    f"{self._gd_last_error}\n本地補全與歌詞來源不受影響",
+                    "refresh",
+                    cta_text="重試搜尋",
+                    on_cta=self._retry_gd_search,
+                )
+            elif self._gd_searched and not self._candidates:
+                self.cand_table_wrap.set_content(
+                    "查無相符歌曲",
+                    "調整上方關鍵字或切換音源",
+                    "search",
+                    cta_text="重試搜尋",
+                    on_cta=self._retry_gd_search,
+                )
             else:
                 sub_mode = self.search_mode_bar.current_mode if hasattr(self, "search_mode_bar") else "track"
                 empty_copy = {
@@ -254,6 +269,9 @@ class _WorkspaceMixin:
                 }
                 etitle, esub = empty_copy.get(sub_mode, ("搜尋歌曲", "於上方輸入歌名或歌手"))
                 self.cand_table_wrap.set_content(etitle, esub, "search")
+            if hasattr(self, "gd_retry_btn"):
+                has_gd_q = bool(self.search_input.text().strip()) or self._last_gd_search is not None
+                self.gd_retry_btn.setEnabled(not self._workers.is_busy() and has_gd_q)
         elif self._mode == "local":
             self.mode_stack.setCurrentIndex(1)
             self.left_table_stack.setCurrentIndex(0)
@@ -263,12 +281,28 @@ class _WorkspaceMixin:
                 self.candidate_table.setColumnHidden(3, True)
                 self._cand_col_layout.refit()
             self.local_file_label.setVisible(self._local_audio_path is not None)
+            if hasattr(self, "local_retry_btn"):
+                self.local_retry_btn.setEnabled(not self._workers.is_busy() and self._local_audio_path is not None)
             self.export_btn.setText(
                 "內嵌並覆寫原檔" if self.settings.local_overwrite_in_place else "內嵌並輸出檔案"
             )
             if self._local_audio_path is not None:
-                if self._workspace_states["local"].searched:
-                    self.cand_table_wrap.set_content("查無相符歌曲", "調整上方關鍵字重新搜尋", "music")
+                if self._local_last_error and not self._candidates:
+                    self.cand_table_wrap.set_content(
+                        "GD 匹配暫時無法連線",
+                        f"{self._local_last_error}\n右側已改由其他來源載入歌詞，可直接編輯輸出",
+                        "refresh",
+                        cta_text="重試匹配",
+                        on_cta=self._retry_local_match,
+                    )
+                elif self._workspace_states["local"].searched:
+                    self.cand_table_wrap.set_content(
+                        "查無相符歌曲",
+                        "調整上方關鍵字重新搜尋，或直接編輯右側標籤與歌詞",
+                        "music",
+                        cta_text="重試匹配",
+                        on_cta=self._retry_local_match,
+                    )
                 else:
                     self.cand_table_wrap.set_content("已載入本地音檔", "於上方輸入關鍵字搜尋匹配封面與歌詞", "music")
             else:
@@ -305,8 +339,8 @@ class _WorkspaceMixin:
 
         self.view_toggle_btn.setVisible(self._mode != "queue")
         self._animate_inspector_visibility(show_inspector)
+        self._sync_progress_visibility(self._workers.is_busy())
 
-        self.gd_queue_bar.setVisible(self._mode == "gd")
         self.cand_table_wrap.set_icon_color(self._palette.muted)
         is_cand_loading = self._mode in ("gd", "local") and (self._searching_mode == self._mode)
         self.cand_table_wrap.set_empty(len(self._candidates) == 0)
@@ -315,6 +349,7 @@ class _WorkspaceMixin:
         self.queue_table_wrap.set_empty(len(self._gd_queue) == 0)
         self._refresh_gd_queue_bar()
         self._sync_copy_url_visibility()
+        self._refresh_preview_transport_state()
         self._refresh_tag_diff()
         self._update_export_enabled()
         self._refresh_filter_bars()
@@ -394,6 +429,7 @@ class _WorkspaceMixin:
                     or (filter_key not in ("all", "clean", "variant") and t.source == filter_key)
                 )
                 self.candidate_table.setRowHidden(row, not show)
+            self._refresh_preview_transport_state()
         elif self._mode == "batch":
             self._batch_filter = filter_key
             q = self.batch_filter_input.text().strip().lower()
@@ -401,6 +437,7 @@ class _WorkspaceMixin:
                 cat_ok = filter_key == "all" or _batch_item_state(it) == filter_key
                 text_ok = (not q) or (q in it.audio_path.name.lower()) or (q in self._batch_match_summary(it).lower())
                 self.batch_table.setRowHidden(row, not (cat_ok and text_ok))
+            self._refresh_preview_transport_state()
         else:
             self._queue_filter = filter_key
             q = self.queue_filter_input.text().strip().lower()
@@ -710,6 +747,7 @@ class _WorkspaceMixin:
         """Switch to local mode, inspect file specs, and trigger GD search from filename."""
         self.set_mode("local")
         self._local_audio_path = path
+        self._local_last_error = ""
         self._workspace_states["local"].searched = False
         self._source_filter = "all"
         self.populate_candidates([])
@@ -738,6 +776,10 @@ class _WorkspaceMixin:
             self.local_file_label.setText(path.name)
             self.local_file_label.setToolTip(str(path))
 
+        embedded_cover = extract_embedded_cover(path)
+        if embedded_cover is not None:
+            self._set_cover(embedded_cover)
+
         query, exp_artist, exp_title, _origin = build_local_search_query(
             path,
             self._original_meta,
@@ -745,6 +787,7 @@ class _WorkspaceMixin:
         )
         self.local_search_input.setText(query)
         self.local_search_input.setCursorPosition(0)
+        self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip() or exp_title))
 
         self._sync_mode_ui()
         self._update_preview_source(str(path), local_dur)
@@ -793,6 +836,8 @@ class _WorkspaceMixin:
 
     def _start_album_search(self, keyword: str, source_mode: str) -> None:
         self._searching_mode = "gd"
+        self._gd_last_error = ""
+        self._last_gd_search = ("album", keyword, source_mode)
         self.cand_filter_bar.setVisible(False)
         self.cand_table_wrap.set_loading(True)
         src = source_mode if source_mode not in ("auto", "custom") else "netease"
@@ -802,22 +847,26 @@ class _WorkspaceMixin:
             source=src,
             count=30,
             on_success=lambda tracks: self._on_search_finished(tracks, target_mode="gd"),
-            on_error=lambda _msg: self._on_search_aborted("gd"),
+            on_error=lambda msg: self._on_search_failed(msg, target_mode="gd"),
             status_text=f"正在搜尋專輯「{keyword}」...",
             use_cancel_callback=True,
+            suppress_error_dialog=True,
         )
 
     def _start_playlist_fetch(self, playlist_input: str) -> None:
         self._searching_mode = "gd"
+        self._gd_last_error = ""
+        self._last_gd_search = ("playlist", playlist_input, "netease")
         self.cand_filter_bar.setVisible(False)
         self.cand_table_wrap.set_loading(True)
         self._launch_worker(
             self.pipeline.gd_client.fetch_playlist,
             playlist_input,
             on_success=lambda tracks: self._on_search_finished(tracks, target_mode="gd"),
-            on_error=lambda _msg: self._on_search_aborted("gd"),
+            on_error=lambda msg: self._on_search_failed(msg, target_mode="gd"),
             status_text=f"正在解析歌單「{playlist_input}」...",
             use_cancel_callback=True,
+            suppress_error_dialog=True,
         )
 
     def _prompt_import_gd_json(self) -> None:
@@ -861,6 +910,100 @@ class _WorkspaceMixin:
             self.cand_table_wrap.set_loading(False)
             self._refresh_filter_bars()
 
+    def _on_search_failed(self, msg: str, *, target_mode: str = "gd") -> None:
+        self._on_search_aborted(target_mode)
+        if "已取消" in msg:
+            return
+        if target_mode == "gd":
+            self._gd_last_error = msg
+        elif target_mode == "local":
+            self._local_last_error = msg
+        self._sync_mode_ui()
+        self.toast.show_toast(msg, level="warning", duration_ms=5000)
+
+        # In local mode, never leave lyrics blank when GD fails: automatically fetch LDDC lyrics
+        if (
+            target_mode == "local"
+            and self._local_audio_path is not None
+            and self._local_audio_path.is_file()
+        ):
+            self._load_local_fallback_lyrics(reason="GD 暫時無法連線")
+
+    def _load_local_fallback_lyrics(self, *, reason: str = "") -> None:
+        if self._local_audio_path is None or not self._local_audio_path.is_file():
+            return
+        local_path = self._local_audio_path
+        title = self.title_edit.text().strip()
+        artists = [a.strip() for a in self.artist_edit.text().split("/") if a.strip()]
+        album = self.album_edit.text().strip()
+        self._launch_worker(
+            self.pipeline.prepare_local_fallback_bundle,
+            local_path,
+            title=title,
+            artists=artists,
+            album=album,
+            reason=reason,
+            on_success=lambda b: self._on_bundle_ready_for_mode(b, "local"),
+            status_text="GD 暫時無法連線，正在從其他來源載入歌詞...",
+            use_status_callback=True,
+            use_cancel_callback=True,
+            suppress_error_dialog=True,
+        )
+
+    def _retry_gd_search(self) -> None:
+        if self._workers.is_busy():
+            return
+        if hasattr(self.pipeline.gd_client, "clear_retry_cooldowns"):
+            self.pipeline.gd_client.clear_retry_cooldowns()
+        elif hasattr(self.pipeline.gd_client, "reset_service_health"):
+            self.pipeline.gd_client.reset_service_health()
+        reset_lyric_source_health()
+        self._gd_last_error = ""
+        kw = self.search_input.text().strip()
+        if not kw and self._last_gd_search is not None:
+            sub_mode, last_kw, last_src = self._last_gd_search
+            self.search_input.setText(last_kw)
+            if hasattr(self, "search_mode_bar"):
+                self.search_mode_bar.set_mode(sub_mode)
+            if last_src:
+                idx = self.source_combo.findData(last_src)
+                if idx >= 0:
+                    self.source_combo.setCurrentIndex(idx)
+            kw = last_kw
+        if not kw:
+            self.toast.show_toast("請先輸入搜尋關鍵字", level="info")
+            return
+        self.set_mode("gd")
+        self.trigger_search()
+
+    def _retry_local_match(self) -> None:
+        if self._workers.is_busy():
+            return
+        if self._local_audio_path is None or not self._local_audio_path.is_file():
+            self.toast.show_toast("請先選擇或拖放一個本地音檔", level="info")
+            return
+        if hasattr(self.pipeline.gd_client, "clear_retry_cooldowns"):
+            self.pipeline.gd_client.clear_retry_cooldowns()
+        elif hasattr(self.pipeline.gd_client, "reset_service_health"):
+            self.pipeline.gd_client.reset_service_health()
+        reset_lyric_source_health()
+        self._local_last_error = ""
+        self.set_mode("local")
+        kw = self.local_search_input.text().strip()
+        if not kw:
+            query, _, _, _ = build_local_search_query(
+                self._local_audio_path,
+                self._original_meta,
+                parse_filename_query,
+            )
+            if query:
+                self.local_search_input.setText(query)
+                kw = query
+        if kw:
+            self.trigger_search()
+        else:
+            self._load_local_fallback_lyrics(reason="依本地標籤載入")
+
     def _start_search(
         self,
         keyword: str,
@@ -870,6 +1013,11 @@ class _WorkspaceMixin:
     ) -> None:
         target_mode = self._mode if self._mode in ("gd", "local") else "gd"
         self._searching_mode = target_mode
+        if target_mode == "gd":
+            self._gd_last_error = ""
+            self._last_gd_search = ("track", keyword, source_mode)
+        else:
+            self._local_last_error = ""
         if self._mode == target_mode:
             self.cand_filter_bar.setVisible(False)
             self.cand_table_wrap.set_loading(True)
@@ -881,9 +1029,10 @@ class _WorkspaceMixin:
             expected_title,
             custom_sources=list(self.settings.gd_custom_sources) if source_mode == "custom" else None,
             on_success=lambda tracks, m=target_mode: self._on_search_finished(tracks, target_mode=m),
-            on_error=lambda _msg, m=target_mode: self._on_search_aborted(m),
+            on_error=lambda msg, m=target_mode: self._on_search_failed(msg, target_mode=m),
             status_text=f"正在搜尋 GD「{keyword}」...",
             use_cancel_callback=True,
+            suppress_error_dialog=True,
         )
 
     def _on_search_finished(self, tracks: list[GDTrack], *, target_mode: str | None = None) -> None:
@@ -892,8 +1041,16 @@ class _WorkspaceMixin:
             self._searching_mode = None
         if mode == "gd":
             self._gd_searched = True
+            self._gd_last_error = ""
+        elif mode == "local":
+            self._local_last_error = ""
         if mode in self._workspace_states:
             self._workspace_states[mode].searched = True
+
+        partial = list(getattr(self.pipeline.gd_client, "last_partial_failures", []) or [])
+        if partial and tracks:
+            failed_names = "、".join(gd_source_label(sid) for sid, _ in partial)
+            self.toast.show_toast(f"{failed_names} 暫時異常，已顯示其他音源結果", level="warning", duration_ms=4200)
 
         if self._mode != mode:
             if mode in self._workspace_states:
@@ -910,6 +1067,8 @@ class _WorkspaceMixin:
         if not tracks:
             self._sync_mode_ui()
             self.status_label.setText("查無相符歌曲，請調整關鍵字或切換音源")
+            if mode == "local" and self._local_audio_path is not None and self._current_bundle is None:
+                self._load_local_fallback_lyrics(reason="GD 查無相符曲目")
             return
         self.status_label.setText(f"找到 {len(tracks)} 筆結果，正在載入最佳匹配詳情...")
         self._suppress_table_select = True
@@ -1046,6 +1205,7 @@ class _WorkspaceMixin:
         if self._mode in ("gd", "local"):
             self._refresh_filter_bars()
             self.apply_sidebar_filter(self._source_filter)
+        self._refresh_preview_transport_state()
 
     def _refresh_candidate_duplicate_badges(self) -> None:
         """Apply instant in-memory duplicate badges (`已擁有` / `已在佇列`) on GD candidate rows."""
@@ -1100,6 +1260,32 @@ class _WorkspaceMixin:
             if self._mode == "gd" and self._select_probed_counterpart(clicked):
                 return
             self._load_candidate_bundle(clicked)
+
+    def _on_candidate_double_clicked(self, row: int, _col: int) -> None:
+        if not (0 <= row < len(self._candidates)):
+            return
+        clicked = self._candidates[row]
+        self._autoplay_after_bundle_load = True
+        self._suppress_table_select = True
+        self.candidate_table.selectRow(row)
+        self._suppress_table_select = False
+        if (
+            self._current_bundle is not None
+            and self._current_bundle.selected_track.source == clicked.source
+            and self._current_bundle.selected_track.id == clicked.id
+            and self._preview_source
+        ):
+            self._autoplay_after_bundle_load = False
+            self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
+            self.audio_player.play(self._preview_source)
+            return
+        if self._mode == "gd" and self._select_probed_counterpart(clicked):
+            self._autoplay_after_bundle_load = False
+            if self._preview_source:
+                self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
+                self.audio_player.play(self._preview_source)
+            return
+        self._load_candidate_bundle(clicked)
 
     def _selected_candidate_rows(self) -> list[int]:
         sel_model = self.candidate_table.selectionModel()

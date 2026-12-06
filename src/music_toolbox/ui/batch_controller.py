@@ -11,8 +11,10 @@ from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QTableWidgetItem
 
 from ..audio_probe import parse_filename_query, read_local_audio_info
+from ..lyrics_service import reset_lyric_source_health
 from ..models import BatchItem, GDQueueItem, TrackBundle
 from ..pipeline import scan_audio_folder
+from ..tagger import extract_embedded_cover
 from .icons import make_icon
 from .theme import ThemePalette, accent_fg_hex
 from .widgets import ROLE_ICON_COLOR, ROLE_ICON_NAME, ROLE_PRIMARY, ROLE_SUBTITLE, StyledMenu
@@ -119,6 +121,7 @@ class _BatchMixin:
         self.batch_table_wrap.set_empty(len(self._batch_items) == 0)
         if self._mode == "batch":
             self.apply_sidebar_filter(self._batch_filter)
+        self._refresh_preview_transport_state()
 
     @staticmethod
     def _batch_match_summary(item: BatchItem) -> str:
@@ -353,6 +356,14 @@ class _BatchMixin:
         self._active_batch_idx = row
         self._apply_batch_item_to_right_pane(self._batch_items[row])
 
+    def _on_batch_row_double_clicked(self, row: int, _col: int) -> None:
+        if not (0 <= row < len(self._batch_items)):
+            return
+        self.batch_table.selectRow(row)
+        if self._preview_source:
+            self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
+            self.audio_player.play(self._preview_source)
+
     def _show_unmatched_batch_preview(self, item: BatchItem) -> None:
         self._current_bundle = None
         self._suppress_editor_sync = True
@@ -364,7 +375,7 @@ class _BatchMixin:
         self.year_edit.setText("")
         self.album_artist_edit.setText("")
         self.quality_badge.set_options([])
-        self._set_cover(None)
+        self._set_cover(extract_embedded_cover(item.audio_path))
         self._populate_lyric_candidates([], None)
         local_dur: float | None = None
         self._original_meta = {}
@@ -385,6 +396,7 @@ class _BatchMixin:
             self.toast.show_toast(item.error, level="warning")
         self._update_preview_source(str(item.audio_path), local_dur)
         self._suppress_editor_sync = False
+        self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
         self._refresh_tag_diff()
         self._update_export_enabled()
 
@@ -438,6 +450,11 @@ class _BatchMixin:
     def _trigger_batch_retry_failed(self) -> None:
         if not any(_batch_item_state(it) == "failed" for it in self._batch_items):
             return
+        if hasattr(self.pipeline.gd_client, "clear_retry_cooldowns"):
+            self.pipeline.gd_client.clear_retry_cooldowns()
+        elif hasattr(self.pipeline.gd_client, "reset_service_health"):
+            self.pipeline.gd_client.reset_service_health()
+        reset_lyric_source_health()
         self._sync_right_pane_to_active_batch_item()
         self._launch_worker(
             self.pipeline.run_batch_retry_failed,
@@ -495,6 +512,11 @@ class _BatchMixin:
     def _run_single_batch_rematch(self, row: int, custom_query: str) -> None:
         if not (0 <= row < len(self._batch_items)):
             return
+        if hasattr(self.pipeline.gd_client, "clear_retry_cooldowns"):
+            self.pipeline.gd_client.clear_retry_cooldowns()
+        elif hasattr(self.pipeline.gd_client, "reset_service_health"):
+            self.pipeline.gd_client.reset_service_health()
+        reset_lyric_source_health()
         item = self._batch_items[row]
         item.bundle = None
         item.error = ""
@@ -551,11 +573,13 @@ class _BatchMixin:
             self.batch_table.selectRow(0)
             self._apply_batch_item_to_right_pane(self._batch_items[0])
         if failed > 0:
-            msg = f"匹配完成：成功 {ok} 首，失敗 {failed} 首（已自動取消勾選 {auto_unchecked} 首未完成項目）"
+            msg = (
+                f"批次匹配完成：成功 {ok} 首，失敗 {failed} 首"
+                + (f"（已自動取消勾選 {auto_unchecked} 首）" if auto_unchecked else "")
+            )
             self.status_label.setText(msg)
             self.toast.show_toast(msg, level="warning")
         else:
-            self.status_label.setText(f"匹配完成：共 {ok} 首已備妥")
-        msg = f"批次匹配完成：成功 {ok} 首，失敗 {failed} 首"
-        self.status_label.setText(msg)
-        self.toast.show_toast(msg, level="success" if failed == 0 else "warning")
+            msg = f"批次匹配完成：共 {ok} 首已備妥"
+            self.status_label.setText(msg)
+            self.toast.show_toast(msg, level="success")

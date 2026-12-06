@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import logging
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -58,6 +59,9 @@ __all__ = [
 ]
 
 
+_LOGGER = logging.getLogger("music_toolbox")
+
+
 class MainWindow(
     _WindowBuilderMixin,
     _ChromeMixin,
@@ -70,6 +74,7 @@ class MainWindow(
     """Unified single-sidebar desktop GUI for GD search, local repair, batch completion, and download queue."""
 
     _api_quota_changed = Signal(int, int, float)
+    _api_health_changed = Signal(str, str)
     _output_index_ready = Signal()
 
     def __init__(
@@ -98,6 +103,9 @@ class MainWindow(
         self._mode = "gd"  # "gd" | "local" | "batch" | "queue"
         self._gd_searched = False
         self._searching_mode: str | None = None
+        self._last_gd_search: tuple[str, str, str] | None = None
+        self._gd_last_error = ""
+        self._local_last_error = ""
         self._workspace_states: dict[str, _ModeWorkspaceState] = {
             "gd": _ModeWorkspaceState(),
             "local": _ModeWorkspaceState(),
@@ -167,6 +175,11 @@ class MainWindow(
         self._preview_duration = 0.0
         self._last_nonzero_volume = 80
         self._slider_dragging = False
+        self._preview_shuffle = False
+        self._preview_repeat = "off"  # "off" | "all" | "one"
+        self._autoplay_after_bundle_load = False
+        self._pending_seek_target: float | None = None
+        self._pending_seek_until = 0.0
         self._last_highlighted_line: int | None = None
         self._lyric_ts_cache: list[tuple[float, int]] | None = None
         self._raw_lyric_offset_ms = 0
@@ -190,13 +203,16 @@ class MainWindow(
         self._setup_shortcuts()
         self.audio_player.state_changed.connect(self._on_preview_state_changed)
         self.audio_player.position_changed.connect(self._on_preview_position_changed)
+        self.audio_player.playback_ended.connect(self._on_preview_playback_ended)
         self.audio_player.error_occurred.connect(self._on_preview_error)
         self._update_output_label()
         self._refresh_queue_table()
         self._sync_mode_ui()
         self._apply_theme()
         self._api_quota_changed.connect(self._on_api_quota_updated)
+        self._api_health_changed.connect(self._on_api_health_updated)
         self._output_index_ready.connect(self._on_output_dir_index_ready)
+        self.api_quota_capsule.retry_requested.connect(self._recheck_gd_connection)
         gd_client = self.pipeline.gd_client
         rl = getattr(gd_client, "rate_limiter", None)
         if rl is not None and hasattr(rl, "add_listener"):
@@ -207,6 +223,11 @@ class MainWindow(
             elif hasattr(rl, "get_status"):
                 used, lim, cd = rl.get_status()
                 self._on_api_quota_updated(used, lim, cd)
+        if hasattr(gd_client, "add_health_listener"):
+            gd_client.add_health_listener(self._emit_api_health)
+            if hasattr(gd_client, "get_service_health"):
+                h_state, h_reason = gd_client.get_service_health()
+                self._on_api_health_updated(h_state, h_reason)
 
         if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
             QTimer.singleShot(800, self._schedule_output_dir_refresh)
@@ -250,10 +271,51 @@ class MainWindow(
 
     # --- Background Job Orchestration ---
 
+    def _sync_progress_widgets(self, cur: int, tot: int) -> None:
+        """Keep footer progress bar + percentage and hidden-inspector status fallback in sync."""
+        is_indet = tot <= 0
+        if is_indet:
+            pct_text = ""
+        else:
+            pct = max(0, min(100, int(round((cur / tot) * 100))))
+            pct_text = f"{pct}%"
+
+        for bar, lbl in (
+            (self.progress_bar, self.progress_pct_label),
+            (self.status_progress_bar, self.status_progress_pct_label),
+        ):
+            if is_indet:
+                bar.setRange(0, 0)
+                bar.setValue(0)
+            else:
+                bar.setRange(0, tot)
+                bar.setValue(max(0, min(tot, cur)))
+            lbl.setText(pct_text)
+            lbl.setVisible(not is_indet)
+
+    def _sync_progress_visibility(self, busy: bool) -> None:
+        inspector_visible = (self._mode != "queue") and (not self._inspector_hidden_by_user)
+        show_in_footer = bool(busy and inspector_visible)
+        show_in_status = bool(busy and not inspector_visible)
+        self.footer_progress_wrap.setVisible(show_in_footer)
+        self.progress_bar.setVisible(show_in_footer)
+        self.status_progress_wrap.setVisible(show_in_status)
+        if hasattr(self, "_status_prog_sep"):
+            self._status_prog_sep.setVisible(show_in_status)
+        if hasattr(self, "_status_cancel_sep"):
+            self._status_cancel_sep.setVisible(bool(busy))
+        if hasattr(self, "gd_queue_bar"):
+            self.gd_queue_bar.setVisible(self._mode == "gd" and not show_in_footer)
+
     def _set_busy(self, busy: bool, status_text: str | None = None) -> None:
         self.search_btn.setEnabled(not busy)
         self.gd_search_box.icon_btn.setEnabled(not busy)
         self.local_search_btn.setEnabled(not busy)
+        if hasattr(self, "gd_retry_btn"):
+            has_gd_q = bool(self.search_input.text().strip()) or self._last_gd_search is not None
+            self.gd_retry_btn.setEnabled(not busy and has_gd_q)
+        if hasattr(self, "local_retry_btn"):
+            self.local_retry_btn.setEnabled(not busy and self._local_audio_path is not None)
         self.batch_match_btn.setEnabled(not busy and bool(self._batch_items))
         has_failed = any(_batch_item_state(it) == "failed" for it in self._batch_items)
         self.batch_retry_failed_btn.setEnabled(not busy and has_failed)
@@ -270,7 +332,7 @@ class MainWindow(
         self.queue_clear_all_btn.setEnabled(not busy and bool(self._gd_queue))
         self.cancel_btn.setVisible(busy)
         self.cancel_btn.setEnabled(busy)
-        self.progress_bar.setVisible(busy)
+        self._sync_progress_visibility(busy)
         if busy:
             self.export_btn.setEnabled(False)
         else:
@@ -293,8 +355,7 @@ class MainWindow(
             job_kind = self._active_job_kind
             self._active_job_kind = None
             self._on_search_aborted(self._searching_mode)
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(0)
+            self._sync_progress_widgets(0, 100)
             self._set_busy(False, "已取消")
             if job_kind in ("batch_match", "batch_retry", "batch_export", "batch_rematch"):
                 self._handle_batch_cancelled(job_kind)
@@ -315,17 +376,16 @@ class MainWindow(
         use_speed_callback: bool = False,
         is_queue_job: bool = False,
         job_kind: str | None = None,
+        suppress_error_dialog: bool = False,
         **extra_kwargs: Any,
     ) -> None:
         self._active_job_kind = job_kind or ("queue" if is_queue_job else None)
-        self.progress_bar.setRange(0, 100 if use_worker_callbacks else 0)
-        self.progress_bar.setValue(0)
+        self._sync_progress_widgets(0, 100 if use_worker_callbacks else 0)
         self._set_busy(True, status_text)
 
         def _done(res: Any) -> None:
             self._active_job_kind = None
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(100)
+            self._sync_progress_widgets(100, 100)
             self._set_busy(False)
             on_success(res)
             if not self.isVisible() and not self._is_closing and not self._workers.is_busy():
@@ -333,19 +393,17 @@ class MainWindow(
 
         def _err(msg: str) -> None:
             self._active_job_kind = None
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(0)
+            self._sync_progress_widgets(0, 100)
             self._set_busy(False, f"失敗：{msg}")
             if on_error is not None:
                 on_error(msg)
-            if "已取消" not in msg:
+            if "已取消" not in msg and not suppress_error_dialog:
                 QMessageBox.warning(self, "操作失敗", msg)
             if not self.isVisible() and not self._is_closing and not self._workers.is_busy():
                 self._tray_sleep_timer.start(2500)
 
         def _on_prog(cur: int, tot: int) -> None:
-            self.progress_bar.setRange(0, tot)
-            self.progress_bar.setValue(cur)
+            self._sync_progress_widgets(cur, tot)
             if use_speed_callback and tot > 0 and cur > 0 and cur < tot and self._last_speed_bps > 1.0:
                 eta = format_eta(tot - cur, self._last_speed_bps)
                 if eta:
@@ -521,6 +579,8 @@ class MainWindow(
                 self.status_update_pill.setText(f"v{rel.version}")
                 self.status_update_pill.setIcon(make_icon("arrow_up_circle", self._palette.accent, size=14))
                 self.status_update_pill.setVisible(True)
+                if hasattr(self, "_status_update_sep"):
+                    self._status_update_sep.setVisible(True)
                 if not silent:
                     self._open_latest_update_dialog()
                 elif rel.version != self.settings.skipped_update_version:
@@ -532,6 +592,8 @@ class MainWindow(
                     )
             elif not silent:
                 self.toast.show_toast(msg, level="info")
+            elif rel is None and msg:
+                _LOGGER.warning("啟動自動檢查更新未取得版本資訊: %s", msg)
 
         def _on_check_err(err: str) -> None:
             if self._is_closing:
@@ -540,6 +602,8 @@ class MainWindow(
                 on_status(f"檢查失敗：{err}")
             if not silent:
                 self.toast.show_toast(f"檢查更新失敗：{err}", level="warning")
+            else:
+                _LOGGER.warning("啟動自動檢查更新失敗: %s", err)
 
         self._workers.launch_update_check(
             check_for_updates,
@@ -668,6 +732,8 @@ class MainWindow(
         rl = getattr(self.pipeline.gd_client, "rate_limiter", None)
         if rl is not None and hasattr(rl, "remove_listener"):
             rl.remove_listener(self._emit_api_quota)
+        if hasattr(self.pipeline.gd_client, "remove_health_listener"):
+            self.pipeline.gd_client.remove_health_listener(self._emit_api_health)
         self._taskbar_progress.clear(self)
         self._taskbar_progress.release()
         self.pipeline.close()
@@ -686,6 +752,75 @@ class MainWindow(
         cap = getattr(self, "api_quota_capsule", None)
         if cap is not None:
             cap.update_quota(used, limit, cooldown_sec)
+
+    def _emit_api_health(self, state: str, reason: str) -> None:
+        try:
+            self._api_health_changed.emit(str(state), str(reason))
+        except RuntimeError:
+            pass
+
+    def _on_api_health_updated(self, state: str, reason: str) -> None:
+        cap = getattr(self, "api_quota_capsule", None)
+        if cap is not None and hasattr(cap, "set_service_health"):
+            cap.set_service_health(state, reason)
+
+    def _recheck_gd_connection(self) -> None:
+        """Manually probe GD API availability when user clicks the degraded/offline status capsule."""
+        if self._is_closing:
+            return
+        cap = getattr(self, "api_quota_capsule", None)
+        if cap is not None and hasattr(cap, "set_checking"):
+            cap.set_checking(True)
+        self.status_label.setText("正在重測 GD API 連線...")
+
+        def _finish_checking() -> None:
+            if cap is not None and hasattr(cap, "set_checking"):
+                cap.set_checking(False)
+
+        def _on_ok(res: Any) -> None:
+            if self._is_closing:
+                return
+            ok, msg = res
+            _finish_checking()
+            if ok:
+                self._on_api_health_updated("ok", "")
+                self.status_label.setText(msg)
+                self.toast.show_toast(msg, level="success", duration_ms=4000)
+                if self._mode == "gd" and self._gd_last_error:
+                    self._retry_gd_search()
+                elif self._mode == "local" and self._local_last_error:
+                    self._retry_local_match()
+            else:
+                h_state, h_reason = (
+                    self.pipeline.gd_client.get_service_health()
+                    if hasattr(self.pipeline.gd_client, "get_service_health")
+                    else ("offline", msg)
+                )
+                self._on_api_health_updated(h_state if h_state != "ok" else "offline", h_reason or msg)
+                self.status_label.setText(f"重測仍異常：{msg}")
+                self.toast.show_toast(f"仍無法連線：{msg}", level="warning", duration_ms=4500)
+                if self._mode == "gd" and not self._candidates:
+                    self._gd_last_error = msg
+                    self._sync_mode_ui()
+                elif self._mode == "local" and self._local_audio_path is not None and not self._candidates:
+                    self._local_last_error = msg
+                    self._sync_mode_ui()
+
+        def _on_err(err: str) -> None:
+            if self._is_closing:
+                return
+            _finish_checking()
+            self._on_api_health_updated("offline", err)
+            self.status_label.setText(f"GD 連線重測失敗：{err}")
+            self.toast.show_toast(f"仍無法連線：{err}", level="warning", duration_ms=4500)
+
+        started = self._workers.launch_health_check(
+            self.pipeline.gd_client.check_connection,
+            on_success=_on_ok,
+            on_error=_on_err,
+        )
+        if started is None:
+            _finish_checking()
 
     def _schedule_output_dir_refresh(self, *, force: bool = False) -> None:
         out_dir = Path(self.settings.output_dir)
@@ -717,6 +852,9 @@ class MainWindow(
         for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
             if hasattr(wrap, "_skeleton") and hasattr(wrap._skeleton, "_timer"):
                 wrap._skeleton._timer.stop()
+        for pbar in (self.progress_bar, self.status_progress_bar, self.queue_stage_bar.progress_bar):
+            if hasattr(pbar, "stop_animation"):
+                pbar.stop_animation()
 
         audio_released = False
         if self.audio_player.state in ("paused", "stopped", "error"):

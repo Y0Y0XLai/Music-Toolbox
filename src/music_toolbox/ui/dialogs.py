@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
-    QProgressBar,
     QPushButton,
     QRadioButton,
     QVBoxLayout,
@@ -37,7 +36,7 @@ from ..models import (
 from ..updater import APP_VERSION, ReleaseInfo, download_update_asset, install_update_and_restart
 from .icons import make_pixmap
 from .theme import ThemePalette
-from .widgets import SafeComboBox, ThemedDialog
+from .widgets import RoundedProgressBar, SafeComboBox, ThemedDialog
 from .workers import TaskWorker
 
 
@@ -236,9 +235,10 @@ class UpdateDialog(ThemedDialog):
         self.asset_info_label.setWordWrap(True)
         vbox.addWidget(self.asset_info_label)
 
-        self.progress_bar = QProgressBar()
+        self.progress_bar = RoundedProgressBar()
         self.progress_bar.setObjectName("UpdateProgress")
-        self.progress_bar.setTextVisible(False)
+        self.progress_bar.set_theme_colors(fill_hex=palette.accent, is_dark=palette.is_dark)
+        self.progress_bar.setFixedHeight(8)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(False)
@@ -518,7 +518,7 @@ class GDCustomSourceDialog(ThemedDialog):
         for col in range(3):
             source_grid.setColumnStretch(col, 1)
 
-        stable_hdr = QLabel("目前公開可用音源", body)
+        stable_hdr = QLabel("常用音源", body)
         stable_hdr.setObjectName("SectionHeader")
         source_grid.addWidget(stable_hdr, 0, 0, 1, 3)
 
@@ -531,7 +531,7 @@ class GDCustomSourceDialog(ThemedDialog):
             source_grid.addWidget(cb, 1 + idx // 3, idx % 3)
 
         other_row_start = 1 + (len(stable_items) + 2) // 3
-        other_hdr = QLabel("其他音源（動態開放）", body)
+        other_hdr = QLabel("其他音源", body)
         other_hdr.setObjectName("SectionHeader")
         other_hdr.setContentsMargins(0, 8, 0, 0)
         source_grid.addWidget(other_hdr, other_row_start, 0, 1, 3)
@@ -546,7 +546,7 @@ class GDCustomSourceDialog(ThemedDialog):
 
         vbox.addLayout(source_grid)
 
-        extra_hdr = QLabel("自訂來源代碼（選填，逗號分隔）", body)
+        extra_hdr = QLabel("額外來源代碼（選填）", body)
         extra_hdr.setObjectName("SectionHeader")
         vbox.addWidget(extra_hdr)
 

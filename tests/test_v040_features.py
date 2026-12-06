@@ -276,7 +276,7 @@ def test_output_dir_index_badges_qss_split_stage_bar_and_tray_sleep(tmp_path: Pa
         close_behavior=CloseBehavior.EXIT,
         check_update_on_startup=False,
     )
-    win = MainWindow(settings)
+    win = MainWindow(settings, settings_path=tmp_path / "settings.json", tasks_path=tmp_path / "tasks.json")
     try:
         # 1. Duplicate badges on candidate table
         win._output_dir_index.refresh_sync(out_dir)

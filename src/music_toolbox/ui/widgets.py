@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 import re
 from typing import Any, Callable
@@ -17,6 +18,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPen,
     QResizeEvent,
@@ -39,8 +41,10 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
@@ -742,6 +746,256 @@ class FluxSearchBox(QFrame):
             elif event.type() == QEvent.Type.FocusOut:
                 set_widget_prop(self, "focused", "false")
         return super().eventFilter(watched, event)
+
+
+class RoundedProgressBar(QProgressBar):
+    """Clipped QPainter pill progress bar whose track and indeterminate/determinate fill never clip square edges."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setTextVisible(False)
+        self._fill_color = QColor("#007AFF")
+        self._track_color = QColor(148, 163, 184, 56)
+        self._phase = 0.0
+        self._indet_timer = QTimer(self)
+        self._indet_timer.setInterval(24)
+        self._indet_timer.timeout.connect(self._tick_indeterminate)
+
+    def set_theme_colors(self, *, fill_hex: str, is_dark: bool, track_color: QColor | None = None) -> None:
+        self._fill_color = QColor(fill_hex)
+        if track_color is not None:
+            self._track_color = QColor(track_color)
+        else:
+            self._track_color = QColor(148, 163, 184, 56) if is_dark else QColor(15, 23, 42, 32)
+        self.update()
+
+    @staticmethod
+    def _can_animate() -> bool:
+        return os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+
+    def _is_indeterminate(self) -> bool:
+        return self.minimum() == 0 and self.maximum() == 0
+
+    def _sync_timer(self) -> None:
+        if self._is_indeterminate() and self.isVisible() and self._can_animate():
+            if not self._indet_timer.isActive():
+                self._indet_timer.start()
+        else:
+            if self._indet_timer.isActive():
+                self._indet_timer.stop()
+
+    def stop_animation(self) -> None:
+        if self._indet_timer.isActive():
+            self._indet_timer.stop()
+
+    def _tick_indeterminate(self) -> None:
+        self._phase = (self._phase + 0.025) % 2.0
+        self.update()
+
+    def setRange(self, minimum: int, maximum: int) -> None:
+        super().setRange(minimum, maximum)
+        self._sync_timer()
+        self.update()
+
+    def setMinimum(self, minimum: int) -> None:
+        super().setMinimum(minimum)
+        self._sync_timer()
+        self.update()
+
+    def setMaximum(self, maximum: int) -> None:
+        super().setMaximum(maximum)
+        self._sync_timer()
+        self.update()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event: Any) -> None:
+        self.stop_animation()
+        super().hideEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        _ = event
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 0.0 or h <= 0.0:
+            return
+
+        r = h / 2.0
+        track_rect = QRectF(0.0, 0.0, w, h)
+        track_path = QPainterPath()
+        track_path.addRoundedRect(track_rect, r, r)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+
+        p.setBrush(self._track_color)
+        p.drawPath(track_path)
+
+        p.setClipPath(track_path)
+        p.setBrush(self._fill_color)
+        if self._is_indeterminate():
+            seg_w = max(h * 2.2, w * 0.34)
+            # Smooth sine ping-pong strictly inside [0, w - seg_w] so both ends stay full semicircles
+            t = 0.5 - 0.5 * math.cos(self._phase * math.pi)
+            x0 = t * max(0.0, w - seg_w)
+            p.drawRoundedRect(QRectF(x0, 0.0, min(seg_w, w), h), r, r)
+        else:
+            span = max(1, self.maximum() - self.minimum())
+            ratio = max(0.0, min(1.0, (self.value() - self.minimum()) / float(span)))
+            if ratio > 0.0:
+                fill_w = max(h if ratio > 0.0 else 0.0, w * ratio)
+                fill_w = min(w, fill_w)
+                p.drawRoundedRect(QRectF(0.0, 0.0, fill_w, h), r, r)
+        p.end()
+
+
+class RoundedSlider(QSlider):
+    """Anti-aliased QPainter horizontal slider with true pill-rounded groove/fill, hover knob, and click-to-seek."""
+
+    def __init__(
+        self,
+        orientation: Qt.Orientation = Qt.Orientation.Horizontal,
+        parent: QWidget | None = None,
+        *,
+        ignore_wheel: bool = True,
+    ) -> None:
+        super().__init__(orientation, parent)
+        self._ignore_wheel = bool(ignore_wheel)
+        self._fill_color = QColor("#007AFF")
+        self._track_color = QColor("#4C566A")
+        self._ring_color = QColor("#2E3440")
+        self._disabled_fill = QColor("#6E6E73")
+        self._hovered = False
+        self._dragging = False
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(20)
+
+    def set_theme_colors(
+        self,
+        *,
+        fill_hex: str,
+        track_hex: str,
+        ring_hex: str,
+        disabled_hex: str = "#6E6E73",
+    ) -> None:
+        self._fill_color = QColor(fill_hex)
+        self._track_color = QColor(track_hex)
+        self._ring_color = QColor(ring_hex)
+        self._disabled_fill = QColor(disabled_hex)
+        self.update()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._ignore_wheel:
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+    def enterEvent(self, event: Any) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def _value_for_x(self, x_pos: float) -> int:
+        pad = 7.0
+        usable = max(1.0, float(self.width()) - 2.0 * pad)
+        ratio = max(0.0, min(1.0, (x_pos - pad) / usable))
+        return int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self._dragging = True
+            self.setSliderDown(True)
+            self.sliderPressed.emit()
+            val = self._value_for_x(float(event.position().x()))
+            if val != self.value():
+                self.setValue(val)
+            self.sliderMoved.emit(val)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._dragging and self.isEnabled():
+            val = self._value_for_x(float(event.position().x()))
+            if val != self.value():
+                self.setValue(val)
+            self.sliderMoved.emit(val)
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self.setSliderDown(False)
+            val = self._value_for_x(float(event.position().x()))
+            if val != self.value():
+                self.setValue(val)
+            self.sliderReleased.emit()
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        _ = event
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 14.0 or h <= 0.0:
+            return
+
+        pad = 7.0
+        groove_h = 4.0
+        groove_r = groove_h / 2.0
+        groove_y = (h - groove_h) / 2.0
+        groove_w = max(4.0, w - 2.0 * pad)
+        groove_rect = QRectF(pad, groove_y, groove_w, groove_h)
+
+        span = max(1, self.maximum() - self.minimum())
+        ratio = max(0.0, min(1.0, (self.value() - self.minimum()) / float(span)))
+        knob_cx = pad + groove_w * ratio
+        knob_cy = h / 2.0
+
+        fill_col = self._fill_color if self.isEnabled() else self._disabled_fill
+        track_col = QColor(self._track_color)
+        if not self.isEnabled():
+            track_col.setAlpha(110)
+
+        groove_path = QPainterPath()
+        groove_path.addRoundedRect(groove_rect, groove_r, groove_r)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+
+        p.setBrush(track_col)
+        p.drawPath(groove_path)
+
+        if ratio > 0.0:
+            p.save()
+            p.setClipPath(groove_path)
+            p.setBrush(fill_col)
+            fill_w = max(groove_h, knob_cx - pad + groove_r)
+            p.drawRoundedRect(QRectF(pad, groove_y, min(groove_w, fill_w), groove_h), groove_r, groove_r)
+            p.restore()
+
+        if self.isEnabled() or ratio > 0.0:
+            knob_r = 6.5 if (self._hovered or self._dragging) and self.isEnabled() else 5.5
+            p.setPen(QPen(self._ring_color, 1.5))
+            p.setBrush(fill_col)
+            p.drawEllipse(QRectF(knob_cx - knob_r, knob_cy - knob_r, knob_r * 2.0, knob_r * 2.0))
+        p.end()
 
 
 class ToggleSwitch(QAbstractButton):

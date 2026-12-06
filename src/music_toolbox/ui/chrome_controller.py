@@ -248,6 +248,8 @@ class _ChromeMixin:
         show = not self.inspector_pane.isVisible()
         self._inspector_hidden_by_user = not show
         self._animate_inspector_visibility(show, animate=animate)
+        if hasattr(self, "_sync_progress_visibility"):
+            self._sync_progress_visibility(self._workers.is_busy())
 
     # --- System Tray & Shortcuts ---
 
@@ -546,7 +548,7 @@ class _ChromeMixin:
                     cursor = self.lyrics_edit.cursorForPosition(event.pos())
                     ts = parse_line_timestamp_sec(cursor.block().text())
                     if ts is not None:
-                        self.audio_player.seek(ts)
+                        self._commit_preview_seek(ts)
                         return True
 
         if etype == QEvent.Type.KeyPress:
@@ -573,9 +575,8 @@ class _ChromeMixin:
                     return True
                 if key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and self.audio_player.state in ("playing", "paused"):
                     if self._preview_duration > 0:
-                        cur = (self.preview_slider.value() / 1000.0) * self._preview_duration
                         step = -5.0 if key == Qt.Key.Key_Left else 5.0
-                        self.audio_player.seek(max(0.0, min(self._preview_duration, cur + step)))
+                        self._seek_preview_relative(step)
                         return True
         return super().eventFilter(obj, event)
 
@@ -852,6 +853,18 @@ class _ChromeMixin:
         qbar = getattr(self, "queue_stage_bar", None)
         if qbar is not None:
             qbar.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
+        for pbar in (getattr(self, "progress_bar", None), getattr(self, "status_progress_bar", None)):
+            if pbar is not None and hasattr(pbar, "set_theme_colors"):
+                pbar.set_theme_colors(fill_hex=pal.accent, is_dark=self._is_dark)
+        slider_track = pal.border if pal.is_dark else "#D1D5DB"
+        for sld in (getattr(self, "preview_slider", None), getattr(self, "preview_volume_slider", None)):
+            if sld is not None and hasattr(sld, "set_theme_colors"):
+                sld.set_theme_colors(
+                    fill_hex=pal.accent,
+                    track_hex=slider_track,
+                    ring_hex=pal.surface2,
+                    disabled_hex=pal.text_tertiary,
+                )
         lview = getattr(self, "lyrics_view", None)
         if lview is not None:
             lview.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
@@ -922,6 +935,10 @@ class _ChromeMixin:
         self.cmd_palette_btn.setIcon(make_icon("terminal", pal.muted, size=18))
         self.view_toggle_btn.setIcon(make_icon("panel_right", pal.text if insp_active else pal.muted, size=18))
         self.pick_local_btn.setIcon(make_icon("file_audio", primary_fg, size=16))
+        if hasattr(self, "gd_retry_btn"):
+            self.gd_retry_btn.setIcon(make_icon("refresh", pal.muted, size=16))
+        if hasattr(self, "local_retry_btn"):
+            self.local_retry_btn.setIcon(make_icon("refresh", pal.muted, size=16))
         self.queue_new_btn.setIcon(make_icon("plus", primary_fg, size=16))
         self.batch_select_all_btn.setIcon(make_icon("check_all", pal.muted, size=16))
         self.batch_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
@@ -938,11 +955,7 @@ class _ChromeMixin:
         for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
             wrap.set_icon_color(pal.muted)
 
-        state = self.audio_player.state
-        self.preview_play_btn.setIcon(make_icon("pause" if state == "playing" else "play", pal.text, size=14))
-        self.preview_stop_btn.setIcon(
-            make_icon("stop", pal.text if state != "stopped" else pal.text_tertiary, size=14)
-        )
+        self._refresh_preview_transport_icons()
         self._update_volume_icon()
         self._update_more_tags_icon()
         self.copy_url_btn.setIcon(make_icon("copy", pal.muted, size=14))

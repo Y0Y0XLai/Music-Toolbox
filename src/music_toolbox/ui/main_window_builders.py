@@ -14,10 +14,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QProgressBar,
     QPushButton,
     QSizePolicy,
-    QSlider,
     QSplitter,
     QStackedWidget,
     QTableWidget,
@@ -39,6 +37,8 @@ from .widgets import (
     LyricOffsetSpinBox,
     NavSidebarButton,
     QualityBadgeButton,
+    RoundedProgressBar,
+    RoundedSlider,
     SafeComboBox,
     TableWithEmptyState,
     TaskProgressDelegate,
@@ -266,10 +266,18 @@ class _WindowBuilderMixin:
         self.search_btn.setObjectName("PrimaryButton")
         self.search_btn.clicked.connect(self.trigger_search)
 
+        self.gd_retry_btn = QPushButton("重試")
+        self.gd_retry_btn.setObjectName("IconToolBtn")
+        self.gd_retry_btn.setToolTip("重新搜尋目前關鍵字")
+        self.gd_retry_btn.setAccessibleName("重新搜尋")
+        self.gd_retry_btn.setEnabled(False)
+        self.gd_retry_btn.clicked.connect(self._retry_gd_search)
+
         gd_row.addWidget(self.gd_search_box)
         gd_row.addWidget(self.source_combo)
         gd_row.addWidget(self.gd_quality_combo)
         gd_row.addWidget(self.search_btn)
+        gd_row.addWidget(self.gd_retry_btn)
         gd_row.addStretch(1)
         self.mode_stack.addWidget(gd_page)
 
@@ -292,6 +300,13 @@ class _WindowBuilderMixin:
         self.pick_local_btn.setObjectName("PrimaryButton")
         self.pick_local_btn.clicked.connect(self._pick_local_file)
 
+        self.local_retry_btn = QPushButton("重試")
+        self.local_retry_btn.setObjectName("IconToolBtn")
+        self.local_retry_btn.setToolTip("重新匹配目前本地音檔")
+        self.local_retry_btn.setAccessibleName("重新匹配本地音檔")
+        self.local_retry_btn.setEnabled(False)
+        self.local_retry_btn.clicked.connect(self._retry_local_match)
+
         self.local_file_label = QLabel("")
         self.local_file_label.setObjectName("LocalFileBadge")
         self.local_file_label.setMaximumWidth(360)
@@ -300,6 +315,7 @@ class _WindowBuilderMixin:
         local_row.addWidget(self.local_search_box)
         local_row.addWidget(self._make_toolbar_sep())
         local_row.addWidget(self.pick_local_btn)
+        local_row.addWidget(self.local_retry_btn)
         local_row.addWidget(self.local_file_label)
         local_row.addStretch(1)
         self.mode_stack.addWidget(local_page)
@@ -445,6 +461,7 @@ class _WindowBuilderMixin:
             extra_pad=28,
         )
         self.candidate_table.itemSelectionChanged.connect(self._on_candidate_selected)
+        self.candidate_table.cellDoubleClicked.connect(self._on_candidate_double_clicked)
         self.candidate_table.customContextMenuRequested.connect(self._on_candidate_context_menu)
 
         self.search_mode_bar = SearchModeCapsuleBar()
@@ -484,6 +501,7 @@ class _WindowBuilderMixin:
         )
         self.batch_table.cellChanged.connect(self._on_batch_cell_changed)
         self.batch_table.itemSelectionChanged.connect(self._on_batch_row_selected)
+        self.batch_table.cellDoubleClicked.connect(self._on_batch_row_double_clicked)
         self.batch_table.customContextMenuRequested.connect(self._on_batch_context_menu)
 
         self.batch_filter_bar = FilterPillBar()
@@ -592,13 +610,15 @@ class _WindowBuilderMixin:
         insp_body.setObjectName("TransparentWrap")
         right_layout = QVBoxLayout(insp_body)
         right_layout.setContentsMargins(16, 12, 16, 12)
-        right_layout.setSpacing(12)
+        right_layout.setSpacing(10)
 
         meta_top = QHBoxLayout()
+        meta_top.setContentsMargins(0, 0, 0, 0)
         meta_top.setSpacing(16)
 
         cover_col = QVBoxLayout()
-        cover_col.setSpacing(8)
+        cover_col.setContentsMargins(0, 0, 0, 0)
+        cover_col.setSpacing(6)
         self.cover_label = QLabel("尚無封面")
         self.cover_label.setFixedSize(128, 128)
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -606,6 +626,7 @@ class _WindowBuilderMixin:
         self.cover_label.setProperty("hasCover", "false")
         self.cover_label.setToolTip("點擊放大 · 拖放更換")
         self.cover_dim_label = QLabel("—")
+        self.cover_dim_label.setFixedHeight(18)
         self.cover_dim_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cover_dim_label.setObjectName("MutedLabel")
 
@@ -614,7 +635,7 @@ class _WindowBuilderMixin:
         cover_btn_wrap.setFixedWidth(128)
         cover_btn_row = QHBoxLayout(cover_btn_wrap)
         cover_btn_row.setContentsMargins(0, 0, 0, 0)
-        cover_btn_row.setSpacing(4)
+        cover_btn_row.setSpacing(6)
         self.replace_cover_btn = QPushButton("更換")
         self.replace_cover_btn.setObjectName("InlineBtn")
         self.replace_cover_btn.setToolTip("更換封面")
@@ -637,6 +658,7 @@ class _WindowBuilderMixin:
         cover_col.addStretch(1)
 
         fields_col = QVBoxLayout()
+        fields_col.setContentsMargins(0, 0, 0, 0)
         fields_col.setSpacing(8)
         self.quality_badge = QualityBadgeButton("未選取歌曲")
         self.quality_badge.setAccessibleName("音質資訊與音源切換")
@@ -708,83 +730,177 @@ class _WindowBuilderMixin:
 
         self.preview_bar = QFrame()
         self.preview_bar.setObjectName("PreviewBar")
-        self.preview_bar.setFixedHeight(44)
-        preview_row = QHBoxLayout(self.preview_bar)
-        preview_row.setContentsMargins(6, 6, 6, 6)
-        preview_row.setSpacing(4)
+        preview_vbox = QVBoxLayout(self.preview_bar)
+        preview_vbox.setContentsMargins(10, 6, 10, 6)
+        preview_vbox.setSpacing(4)
 
-        self.preview_play_btn = QPushButton("試聽")
-        self.preview_play_btn.setObjectName("InlineBtn")
-        self.preview_play_btn.setFixedWidth(66)
-        self.preview_play_btn.setIconSize(QSize(14, 14))
-        self.preview_play_btn.setAccessibleName("試聽或暫停")
-        self.preview_play_btn.setEnabled(False)
-        self.preview_play_btn.clicked.connect(self._toggle_preview_play)
+        time_font = QFont("Cascadia Mono")
+        if not time_font.exactMatch():
+            time_font = QFont("Consolas")
+        time_font.setPixelSize(12)
 
-        self.preview_stop_btn = QPushButton()
-        self.preview_stop_btn.setObjectName("IconToolBtn")
-        self.preview_stop_btn.setProperty("iconOnly", "true")
-        self.preview_stop_btn.setProperty("compact", "true")
-        self.preview_stop_btn.setFixedSize(26, 26)
-        self.preview_stop_btn.setIconSize(QSize(14, 14))
-        self.preview_stop_btn.setAccessibleName("停止試聽")
-        self.preview_stop_btn.setToolTip("停止試聽")
-        self.preview_stop_btn.setEnabled(False)
-        self.preview_stop_btn.clicked.connect(self.audio_player.stop)
+        seek_row = QHBoxLayout()
+        seek_row.setContentsMargins(0, 0, 0, 0)
+        seek_row.setSpacing(8)
 
-        self.preview_slider = QSlider(Qt.Orientation.Horizontal)
+        self.preview_elapsed_label = QLabel("00:00.00")
+        self.preview_elapsed_label.setObjectName("PreviewTimeLabel")
+        self.preview_elapsed_label.setFont(time_font)
+        self.preview_elapsed_label.setFixedWidth(58)
+        self.preview_elapsed_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        self.preview_slider = RoundedSlider(Qt.Orientation.Horizontal, ignore_wheel=True)
         self.preview_slider.setAccessibleName("試聽進度")
-        self.preview_slider.setMinimumWidth(44)
+        self.preview_slider.setMinimumWidth(64)
         self.preview_slider.setRange(0, 1000)
         self.preview_slider.setEnabled(False)
         self.preview_slider.sliderPressed.connect(self._on_preview_slider_pressed)
         self.preview_slider.sliderMoved.connect(self._on_preview_slider_moved)
         self.preview_slider.sliderReleased.connect(self._on_preview_slider_released)
 
-        self.preview_time_label = QLabel("00:00 / 00:00")
-        self.preview_time_label.setObjectName("MutedLabel")
-        self.preview_time_label.setFixedWidth(78)
-        self.preview_time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_total_label = QLabel("00:00.00")
+        self.preview_total_label.setObjectName("PreviewTimeLabel")
+        self.preview_total_label.setFont(time_font)
+        self.preview_total_label.setFixedWidth(58)
+        self.preview_total_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        self.preview_mute_btn = QPushButton()
-        self.preview_mute_btn.setObjectName("IconToolBtn")
-        self.preview_mute_btn.setProperty("iconOnly", "true")
-        self.preview_mute_btn.setProperty("compact", "true")
-        self.preview_mute_btn.setFixedSize(26, 26)
-        self.preview_mute_btn.setIconSize(QSize(16, 16))
-        self.preview_mute_btn.setAccessibleName("靜音或取消靜音")
-        self.preview_mute_btn.setToolTip("靜音 / 取消靜音")
+        seek_row.addWidget(self.preview_elapsed_label)
+        seek_row.addWidget(self.preview_slider, 1)
+        seek_row.addWidget(self.preview_total_label)
+        preview_vbox.addLayout(seek_row)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setContentsMargins(0, 0, 0, 0)
+        ctrl_row.setSpacing(4)
+
+        def _make_transport_btn(
+            *,
+            tooltip: str,
+            accessible_name: str,
+            icon_px: int = 15,
+            checkable: bool = False,
+            enabled: bool = True,
+        ) -> QPushButton:
+            btn = QPushButton()
+            btn.setObjectName("IconToolBtn")
+            btn.setProperty("iconOnly", "true")
+            btn.setProperty("compact", "true")
+            btn.setFixedSize(26, 26)
+            btn.setIconSize(QSize(icon_px, icon_px))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tooltip)
+            btn.setAccessibleName(accessible_name)
+            btn.setCheckable(checkable)
+            btn.setEnabled(enabled)
+            return btn
+
+        self.preview_shuffle_btn = _make_transport_btn(
+            tooltip="隨機播放：關",
+            accessible_name="切換隨機播放",
+            checkable=True,
+        )
+        self.preview_shuffle_btn.clicked.connect(self._toggle_preview_shuffle)
+
+        self.preview_prev_btn = _make_transport_btn(
+            tooltip="上一首",
+            accessible_name="上一首",
+            enabled=False,
+        )
+        self.preview_prev_btn.clicked.connect(lambda: self._step_preview_track(-1))
+
+        self.preview_back10_btn = _make_transport_btn(
+            tooltip="倒轉 10 秒",
+            accessible_name="倒轉 10 秒",
+            icon_px=16,
+            enabled=False,
+        )
+        self.preview_back10_btn.clicked.connect(lambda: self._seek_preview_relative(-10.0))
+
+        self.preview_play_btn = QPushButton()
+        self.preview_play_btn.setObjectName("PreviewPlayBtn")
+        self.preview_play_btn.setFixedSize(32, 32)
+        self.preview_play_btn.setIconSize(QSize(16, 16))
+        self.preview_play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_play_btn.setToolTip("播放")
+        self.preview_play_btn.setAccessibleName("播放或暫停")
+        self.preview_play_btn.setEnabled(False)
+        self.preview_play_btn.clicked.connect(self._toggle_preview_play)
+
+        self.preview_fwd30_btn = _make_transport_btn(
+            tooltip="快轉 30 秒",
+            accessible_name="快轉 30 秒",
+            icon_px=16,
+            enabled=False,
+        )
+        self.preview_fwd30_btn.clicked.connect(lambda: self._seek_preview_relative(30.0))
+
+        self.preview_next_btn = _make_transport_btn(
+            tooltip="下一首",
+            accessible_name="下一首",
+            enabled=False,
+        )
+        self.preview_next_btn.clicked.connect(lambda: self._step_preview_track(1))
+
+        self.preview_repeat_btn = _make_transport_btn(
+            tooltip="循環模式：關閉",
+            accessible_name="切換循環模式",
+            checkable=True,
+        )
+        self.preview_repeat_btn.clicked.connect(self._cycle_preview_repeat)
+
+        self.preview_mute_btn = _make_transport_btn(
+            tooltip="靜音 / 取消靜音",
+            accessible_name="靜音或取消靜音",
+            icon_px=15,
+        )
         self.preview_mute_btn.clicked.connect(self._toggle_preview_mute)
 
-        self.preview_volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.preview_volume_slider = RoundedSlider(Qt.Orientation.Horizontal, ignore_wheel=False)
         self.preview_volume_slider.setAccessibleName("試聽音量")
         self.preview_volume_slider.setRange(0, 100)
         self.preview_volume_slider.setValue(80)
-        self.preview_volume_slider.setFixedWidth(44)
+        self.preview_volume_slider.setFixedWidth(60)
         self.preview_volume_slider.valueChanged.connect(self._on_volume_slider_changed)
 
-        self.copy_url_btn = QPushButton("複製連結")
-        self.copy_url_btn.setObjectName("InlineBtn")
-        self.copy_url_btn.setFixedWidth(84)
-        self.copy_url_btn.setIconSize(QSize(14, 14))
-        self.copy_url_btn.setAccessibleName("複製試聽連結")
+        self.copy_url_btn = _make_transport_btn(
+            tooltip="複製試聽連結",
+            accessible_name="複製試聽連結",
+            icon_px=14,
+            enabled=False,
+        )
         self.copy_url_btn.setVisible(False)
-        self.copy_url_btn.setEnabled(False)
         self.copy_url_btn.clicked.connect(self._copy_preview_url)
 
-        preview_row.addWidget(self.preview_play_btn)
-        preview_row.addWidget(self.preview_stop_btn)
-        preview_row.addWidget(self.preview_slider, 1)
-        preview_row.addWidget(self.preview_time_label)
-        preview_row.addWidget(self.preview_mute_btn)
-        preview_row.addWidget(self.preview_volume_slider)
-        preview_row.addWidget(self.copy_url_btn)
+        ctrl_row.addWidget(self.preview_shuffle_btn)
+        ctrl_row.addWidget(self.preview_prev_btn)
+        ctrl_row.addWidget(self.preview_back10_btn)
+        ctrl_row.addWidget(self.preview_play_btn)
+        ctrl_row.addWidget(self.preview_fwd30_btn)
+        ctrl_row.addWidget(self.preview_next_btn)
+        ctrl_row.addWidget(self.preview_repeat_btn)
+        ctrl_row.addStretch(1)
+        ctrl_row.addWidget(self.preview_mute_btn)
+        ctrl_row.addWidget(self.preview_volume_slider)
+        ctrl_row.addWidget(self.copy_url_btn)
+        preview_vbox.addLayout(ctrl_row)
         right_layout.addWidget(self.preview_bar)
 
+        self.inspector_section_divider = QFrame()
+        self.inspector_section_divider.setObjectName("InspectorDivider")
+        self.inspector_section_divider.setFixedHeight(1)
+        right_layout.addSpacing(2)
+        right_layout.addWidget(self.inspector_section_divider)
+        right_layout.addSpacing(2)
+
+        lyric_controls = QVBoxLayout()
+        lyric_controls.setContentsMargins(0, 0, 0, 0)
+        lyric_controls.setSpacing(8)
+
         lyric_row1 = QHBoxLayout()
-        lyric_row1.setSpacing(8)
+        lyric_row1.setContentsMargins(0, 0, 0, 0)
+        lyric_row1.setSpacing(6)
         lyric_title = QLabel("歌詞")
-        lyric_title.setStyleSheet("font-weight: 600;")
+        lyric_title.setObjectName("InspectorSectionTitle")
 
         self.lyric_type_badge = QLabel("尚無歌詞")
         self.lyric_type_badge.setObjectName("LyricBadge")
@@ -801,27 +917,30 @@ class _WindowBuilderMixin:
 
         self.refetch_lyrics_btn = QPushButton("重抓")
         self.refetch_lyrics_btn.setObjectName("InlineBtn")
+        self.refetch_lyrics_btn.setFixedWidth(52)
         self.refetch_lyrics_btn.setToolTip("重抓歌詞")
         self.refetch_lyrics_btn.setAccessibleName("重新抓取歌詞")
         self.refetch_lyrics_btn.clicked.connect(self._refetch_lyrics)
 
         self.save_lyrics_btn = QPushButton("下載")
         self.save_lyrics_btn.setObjectName("InlineBtn")
+        self.save_lyrics_btn.setFixedWidth(52)
         self.save_lyrics_btn.setToolTip("另存歌詞檔案")
         self.save_lyrics_btn.setAccessibleName("下載歌詞檔案")
         self.save_lyrics_btn.setEnabled(False)
         self.save_lyrics_btn.clicked.connect(self._save_lyrics_to_file)
 
-        lyric_row1.addWidget(lyric_title)
-        lyric_row1.addWidget(self.lyric_type_badge)
+        lyric_row1.addWidget(lyric_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        lyric_row1.addWidget(self.lyric_type_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         lyric_row1.addStretch(1)
-        lyric_row1.addWidget(self.lyric_style_combo)
-        lyric_row1.addWidget(self.refetch_lyrics_btn)
-        lyric_row1.addWidget(self.save_lyrics_btn)
-        right_layout.addLayout(lyric_row1)
+        lyric_row1.addWidget(self.lyric_style_combo, 0, Qt.AlignmentFlag.AlignVCenter)
+        lyric_row1.addWidget(self.refetch_lyrics_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        lyric_row1.addWidget(self.save_lyrics_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        lyric_controls.addLayout(lyric_row1)
 
         lyric_row2 = QHBoxLayout()
-        lyric_row2.setSpacing(8)
+        lyric_row2.setContentsMargins(0, 0, 0, 0)
+        lyric_row2.setSpacing(6)
         self.lyric_combo = SafeComboBox()
         self.lyric_combo.setObjectName("CompactCombo")
         self.lyric_combo.setAccessibleName("切換歌詞候選來源")
@@ -831,11 +950,13 @@ class _WindowBuilderMixin:
         self.lyric_combo.currentIndexChanged.connect(self._on_lyric_candidate_changed)
 
         self.lyric_offset_spin = LyricOffsetSpinBox()
+        self.lyric_offset_spin.setFixedWidth(110)
         self.lyric_offset_spin.valueChanged.connect(self._on_lyric_offset_changed)
 
         lyric_row2.addWidget(self.lyric_combo, 1)
         lyric_row2.addWidget(self.lyric_offset_spin, 0)
-        right_layout.addLayout(lyric_row2)
+        lyric_controls.addLayout(lyric_row2)
+        right_layout.addLayout(lyric_controls)
 
         self.lyrics_view = DualModeLyricsView()
         self.lyrics_view.seek_requested.connect(self._on_lyrics_preview_seek)
@@ -881,6 +1002,29 @@ class _WindowBuilderMixin:
         q_row.addWidget(self.queue_start_btn)
         q_row.addWidget(self.queue_clear_btn)
 
+        self.footer_progress_wrap = QWidget()
+        self.footer_progress_wrap.setObjectName("TransparentWrap")
+        fp_row = QHBoxLayout(self.footer_progress_wrap)
+        fp_row.setContentsMargins(0, 0, 0, 0)
+        fp_row.setSpacing(6)
+
+        self.progress_bar = RoundedProgressBar()
+        self.progress_bar.setObjectName("SlimProgress")
+        self.progress_bar.setFixedSize(96, 8)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+
+        self.progress_pct_label = QLabel("")
+        self.progress_pct_label.setObjectName("FooterProgressPct")
+        self.progress_pct_label.setMinimumWidth(32)
+        self.progress_pct_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.progress_pct_label.setVisible(False)
+
+        fp_row.addWidget(self.progress_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+        fp_row.addWidget(self.progress_pct_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.footer_progress_wrap.setVisible(False)
+
         self.export_btn = QPushButton("下載並內嵌輸出")
         self.export_btn.setObjectName("PrimaryButton")
         self.export_btn.setEnabled(False)
@@ -888,6 +1032,7 @@ class _WindowBuilderMixin:
 
         foot_row.addWidget(self.gd_queue_bar)
         foot_row.addStretch(1)
+        foot_row.addWidget(self.footer_progress_wrap)
         foot_row.addWidget(self.export_btn)
         insp_outer.addWidget(self.inspector_footer)
         return self.inspector_pane
@@ -909,19 +1054,32 @@ class _WindowBuilderMixin:
         self.status_label.setMinimumWidth(0)
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setObjectName("SlimProgress")
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedWidth(120)
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setVisible(False)
+        # Fallback progress cluster shown in the status bar only when the inspector footer is hidden (e.g. Queue view)
+        self.status_progress_wrap = QWidget()
+        self.status_progress_wrap.setObjectName("TransparentWrap")
+        sp_row = QHBoxLayout(self.status_progress_wrap)
+        sp_row.setContentsMargins(0, 0, 0, 0)
+        sp_row.setSpacing(6)
+        self.status_progress_bar = RoundedProgressBar()
+        self.status_progress_bar.setObjectName("SlimProgress")
+        self.status_progress_bar.setFixedSize(96, 8)
+        self.status_progress_bar.setRange(0, 100)
+        self.status_progress_bar.setValue(0)
+        self.status_progress_pct_label = QLabel("")
+        self.status_progress_pct_label.setObjectName("FooterProgressPct")
+        self.status_progress_pct_label.setMinimumWidth(32)
+        self.status_progress_pct_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        sp_row.addWidget(self.status_progress_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+        sp_row.addWidget(self.status_progress_pct_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.status_progress_wrap.setVisible(False)
 
         self.cancel_btn = QPushButton("取消")
         self.cancel_btn.setObjectName("StatusCancelBtn")
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._cancel_active_task)
+
+        self.api_quota_capsule = ApiQuotaCapsule()
 
         self.open_output_btn = QPushButton("輸出")
         self.open_output_btn.setObjectName("StatusPillBtn")
@@ -945,16 +1103,34 @@ class _WindowBuilderMixin:
         self.version_label = QLabel(f"v{APP_VERSION}")
         self.version_label.setObjectName("MutedLabel")
 
+        self._status_separators: list[QFrame] = []
+
+        def _add_sep(*, visible: bool = True) -> QFrame:
+            sep = self._make_status_sep(self.status_bar)
+            self._status_separators.append(sep)
+            sb_row.addWidget(sep, 0, Qt.AlignmentFlag.AlignVCenter)
+            if not visible:
+                sep.setVisible(False)
+            return sep
+
         sb_row.addWidget(self.speed_label)
+        _add_sep()
         sb_row.addWidget(self.status_label, 1)
-        sb_row.addWidget(self.progress_bar)
-        self.api_quota_capsule = ApiQuotaCapsule()
+        self._status_prog_sep = _add_sep(visible=False)
+        sb_row.addWidget(self.status_progress_wrap)
+        self._status_cancel_sep = _add_sep(visible=False)
         sb_row.addWidget(self.cancel_btn)
+        _add_sep()
         sb_row.addWidget(self.api_quota_capsule)
+        _add_sep()
         sb_row.addWidget(self.open_output_btn)
+        _add_sep()
         sb_row.addWidget(self.status_24bit_pill)
+        _add_sep()
         sb_row.addWidget(self.status_preset_pill)
+        self._status_update_sep = _add_sep(visible=False)
         sb_row.addWidget(self.status_update_pill)
+        _add_sep()
         sb_row.addWidget(self.version_label)
         return self.status_bar
 
@@ -971,6 +1147,13 @@ class _WindowBuilderMixin:
     def _make_toolbar_sep() -> QFrame:
         sep = QFrame()
         sep.setObjectName("ToolbarSep")
+        return sep
+
+    @staticmethod
+    def _make_status_sep(parent: QWidget | None = None) -> QFrame:
+        sep = QFrame(parent)
+        sep.setObjectName("StatusSep")
+        sep.setFixedSize(1, 14)
         return sep
 
     @staticmethod

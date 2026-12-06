@@ -24,6 +24,7 @@ from .image_ops import (
     load_qimage,
     scale_down_keep_aspect,
     to_rgb_qimage,
+    validate_and_probe_image,
 )
 from .io_utils import atomic_copy_and_transform
 from .models import CoverArt
@@ -109,6 +110,51 @@ def load_cover_from_file(path: Path) -> CoverArt:
     raw = path.read_bytes()
     data, mime, w, h = prepare_cover_bytes(raw)
     return CoverArt(data=data, mime=mime, width=w, height=h, source_url=str(path))
+
+
+def extract_embedded_cover(path: Path) -> CoverArt | None:
+    """Extract the existing embedded front cover art from a local audio file, returning None if absent."""
+    try:
+        audio = MutagenFile(path)
+    except Exception:
+        return None
+    if audio is None:
+        return None
+
+    raw_bytes: bytes | None = None
+    if isinstance(audio, FLAC):
+        pics = getattr(audio, "pictures", None) or []
+        chosen = next((p for p in pics if getattr(p, "type", None) == 3), pics[0] if pics else None)
+        if chosen is not None and getattr(chosen, "data", None):
+            raw_bytes = bytes(chosen.data)
+    elif isinstance(audio, MP4):
+        covr = audio.tags.get("covr") if audio.tags else None
+        if covr:
+            raw_bytes = bytes(covr[0])
+    elif isinstance(audio, (OggVorbis, OggOpus)):
+        b64_list = audio.tags.get("metadata_block_picture") if audio.tags else None
+        if b64_list:
+            try:
+                pic = Picture(base64.b64decode(b64_list[0]))
+                if pic.data:
+                    raw_bytes = bytes(pic.data)
+            except Exception:
+                raw_bytes = None
+    elif getattr(audio, "tags", None) is not None:
+        apics = [v for k, v in audio.tags.items() if str(k).startswith("APIC")]
+        chosen = next((p for p in apics if getattr(p, "type", None) == 3), apics[0] if apics else None)
+        if chosen is not None and getattr(chosen, "data", None):
+            raw_bytes = bytes(chosen.data)
+
+    if not raw_bytes:
+        return None
+    try:
+        _, mime, w, h = validate_and_probe_image(raw_bytes)
+        if w <= 0 or h <= 0:
+            return None
+        return CoverArt(data=raw_bytes, mime=mime, width=w, height=h, source_url=str(path))
+    except Exception:
+        return None
 
 
 def _set_vorbis_field(tags: Any, key: str, value: str) -> None:

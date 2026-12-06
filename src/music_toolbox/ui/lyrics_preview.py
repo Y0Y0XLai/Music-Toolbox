@@ -7,6 +7,7 @@ import re
 from PySide6.QtCore import QEvent, QModelIndex, QObject, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPainter
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from .theme import lyric_highlight_colors
+from .widgets import set_widget_prop
 
 _LINE_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
 _WORD_TS_RE = re.compile(r"<\d{1,3}:\d{2}(?:\.\d{1,3})?>")
@@ -106,39 +108,60 @@ class DualModeLyricsView(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(0)
 
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
+        self.card_frame = QFrame(self)
+        self.card_frame.setObjectName("LyricsCard")
+        self.card_frame.setProperty("focused", "false")
+        card_vbox = QVBoxLayout(self.card_frame)
+        card_vbox.setContentsMargins(0, 0, 0, 0)
+        card_vbox.setSpacing(0)
+
+        header_bar = QFrame(self.card_frame)
+        header_bar.setObjectName("LyricsCardHeader")
+        header = QHBoxLayout(header_bar)
+        header.setContentsMargins(8, 6, 8, 6)
         header.setSpacing(4)
         header.addStretch(1)
+
+        seg_wrap = QFrame(header_bar)
+        seg_wrap.setObjectName("LyricsModeSegment")
+        seg_row = QHBoxLayout(seg_wrap)
+        seg_row.setContentsMargins(2, 2, 2, 2)
+        seg_row.setSpacing(2)
 
         self.preview_btn = QPushButton("純淨預覽")
         self.preview_btn.setCheckable(True)
         self.preview_btn.setChecked(True)
-        self.preview_btn.setFixedHeight(24)
-        self.preview_btn.setObjectName("ModePillBtn")
+        self.preview_btn.setFixedHeight(22)
+        self.preview_btn.setObjectName("LyricsModeBtn")
+        self.preview_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_btn.clicked.connect(lambda: self.set_view_mode("preview"))
 
         self.edit_btn = QPushButton("原始碼編輯")
         self.edit_btn.setCheckable(True)
-        self.edit_btn.setFixedHeight(24)
-        self.edit_btn.setObjectName("ModePillBtn")
+        self.edit_btn.setFixedHeight(22)
+        self.edit_btn.setObjectName("LyricsModeBtn")
+        self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.edit_btn.clicked.connect(lambda: self.set_view_mode("edit"))
 
-        header.addWidget(self.preview_btn)
-        header.addWidget(self.edit_btn)
-        layout.addLayout(header)
+        seg_row.addWidget(self.preview_btn)
+        seg_row.addWidget(self.edit_btn)
+        header.addWidget(seg_wrap)
+        card_vbox.addWidget(header_bar)
 
-        self.stack = QStackedWidget()
+        self.stack = QStackedWidget(self.card_frame)
+        self.stack.setObjectName("TransparentWrap")
 
-        self._preview_stack = QStackedWidget()
+        self._preview_stack = QStackedWidget(self.stack)
+        self._preview_stack.setObjectName("TransparentWrap")
         self.preview_empty_label = QLabel("尚無歌詞")
         self.preview_empty_label.setObjectName("LyricsEmptyLabel")
         self.preview_empty_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
         self.preview_list = QListWidget()
         self.preview_list.setObjectName("LyricsPreviewList")
+        self.preview_list.setFrameShape(QFrame.Shape.NoFrame)
         self.preview_list.setWordWrap(True)
         self.preview_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
         self.preview_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
@@ -146,19 +169,23 @@ class DualModeLyricsView(QWidget):
         self._delegate = _LyricLineDelegate(self.preview_list)
         self.preview_list.setItemDelegate(self._delegate)
         self.preview_list.itemClicked.connect(self._on_preview_item_clicked)
-        self.preview_list.installEventFilter(self)
 
         self._preview_stack.addWidget(self.preview_empty_label)
         self._preview_stack.addWidget(self.preview_list)
         self._preview_stack.setCurrentIndex(0)
 
         self.raw_editor = QPlainTextEdit()
+        self.raw_editor.setObjectName("LyricsRawEditor")
+        self.raw_editor.setFrameShape(QFrame.Shape.NoFrame)
         self.raw_editor.setPlaceholderText("在此檢視或編輯含時間軸的 LRC / 逐字歌詞...")
         self.raw_editor.textChanged.connect(self._on_editor_text_changed)
 
         self.stack.addWidget(self._preview_stack)
         self.stack.addWidget(self.raw_editor)
-        layout.addWidget(self.stack, 1)
+        card_vbox.addWidget(self.stack, 1)
+        layout.addWidget(self.card_frame, 1)
+        self.preview_list.installEventFilter(self)
+        self.raw_editor.installEventFilter(self)
 
     @property
     def view_mode(self) -> str:
@@ -256,7 +283,12 @@ class DualModeLyricsView(QWidget):
         return self._active_row
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self.preview_list and event.type() == QEvent.Type.KeyPress:
+        if watched is getattr(self, "preview_list", None) or watched is getattr(self, "raw_editor", None):
+            if event.type() == QEvent.Type.FocusIn:
+                set_widget_prop(self.card_frame, "focused", "true")
+            elif event.type() == QEvent.Type.FocusOut:
+                set_widget_prop(self.card_frame, "focused", "false")
+        if watched is getattr(self, "preview_list", None) and event.type() == QEvent.Type.KeyPress:
             assert isinstance(event, QKeyEvent)
             key = event.key()
             if key == Qt.Key.Key_Up:
