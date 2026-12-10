@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
 import re
 import shutil
@@ -12,24 +14,31 @@ import tempfile
 import threading
 import time
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import unquote
 
 if TYPE_CHECKING:
     import httpx
 
 from . import __version__
 from .formatting import SpeedTracker
+from .io_utils import atomic_write_json
 from .models import DownloadCancelledError
 
 APP_VERSION = __version__
 DEFAULT_GITHUB_REPO = "Y0Y0XLai/Music-Toolbox"
+STARTUP_UPDATE_COOLDOWN_SEC = 1800.0
+DEFAULT_UPDATE_CACHE_FILENAME = "music_toolbox_update_cache.json"
 
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?")
 _GITHUB_URL_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+_RELEASE_TAG_PATH_RE = re.compile(r"/releases/tag/([^/?#]+)", re.IGNORECASE)
+_CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)\s*$")
 
 
 @dataclass(slots=True)
@@ -46,6 +55,7 @@ class ReleaseInfo:
     asset_size: int = 0
     sha256_url: str = ""
     published_at: str = ""
+    from_fallback: bool = False
 
 
 def _version_sort_key(raw: str) -> tuple[tuple[int, ...], int, str]:
@@ -143,22 +153,324 @@ def _pick_release_assets(assets: list[dict[str, Any]]) -> tuple[dict[str, Any] |
     return chosen, sha_url
 
 
+def _default_update_cache_path() -> Path:
+    return Path(tempfile.gettempdir()) / DEFAULT_UPDATE_CACHE_FILENAME
+
+
+def _release_to_dict(rel: ReleaseInfo) -> dict[str, Any]:
+    return {
+        "version": rel.version,
+        "tag_name": rel.tag_name,
+        "title": rel.title,
+        "body": rel.body,
+        "html_url": rel.html_url,
+        "asset_name": rel.asset_name,
+        "asset_url": rel.asset_url,
+        "asset_size": int(rel.asset_size or 0),
+        "sha256_url": rel.sha256_url,
+        "published_at": rel.published_at,
+        "from_fallback": bool(rel.from_fallback),
+    }
+
+
+def _release_from_dict(raw: Any) -> ReleaseInfo | None:
+    if not isinstance(raw, dict):
+        return None
+    version = str(raw.get("version") or "").strip()
+    tag_name = str(raw.get("tag_name") or "").strip()
+    if not version and not tag_name:
+        return None
+    try:
+        size = max(0, int(raw.get("asset_size") or 0))
+    except (TypeError, ValueError):
+        size = 0
+    return ReleaseInfo(
+        version=version or tag_name.lstrip("vV"),
+        tag_name=tag_name or version,
+        title=str(raw.get("title") or tag_name or "新版本"),
+        body=str(raw.get("body") or ""),
+        html_url=str(raw.get("html_url") or ""),
+        asset_name=str(raw.get("asset_name") or ""),
+        asset_url=str(raw.get("asset_url") or ""),
+        asset_size=size,
+        sha256_url=str(raw.get("sha256_url") or ""),
+        published_at=str(raw.get("published_at") or ""),
+        from_fallback=bool(raw.get("from_fallback", False)),
+    )
+
+
+def _load_update_cache_entry(cache_path: Path, repo: str) -> tuple[str, float, ReleaseInfo | None]:
+    if not cache_path.is_file():
+        return "", 0.0, None
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except Exception:
+        return "", 0.0, None
+    if not isinstance(payload, dict):
+        return "", 0.0, None
+    entry = payload.get(repo.lower())
+    if not isinstance(entry, dict):
+        return "", 0.0, None
+    etag = str(entry.get("etag") or "").strip()
+    try:
+        checked_at = float(entry.get("checked_at") or 0.0)
+    except (TypeError, ValueError):
+        checked_at = 0.0
+    rel = _release_from_dict(entry.get("release"))
+    return etag, checked_at, rel
+
+
+def _save_update_cache_entry(
+    cache_path: Path,
+    repo: str,
+    *,
+    etag: str,
+    checked_at: float,
+    release: ReleaseInfo,
+) -> None:
+    try:
+        payload: dict[str, Any] = {}
+        if cache_path.is_file():
+            try:
+                existing = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    payload = existing
+            except Exception:
+                payload = {}
+        payload[repo.lower()] = {
+            "etag": etag.strip(),
+            "checked_at": float(checked_at),
+            "release": _release_to_dict(release),
+        }
+        atomic_write_json(cache_path, payload, prefix=".mtb_upd_cache_", fsync=False)
+    except Exception:
+        pass
+
+
+def _format_reset_hint(headers: Mapping[str, str], *, now: float | None = None) -> str:
+    """Parse `X-RateLimit-Reset` or `Retry-After` into a localized recovery time hint."""
+    now_ts = time.time() if now is None else float(now)
+    reset_ts: float | None = None
+
+    raw_reset = str(headers.get("X-RateLimit-Reset") or headers.get("x-ratelimit-reset") or "").strip()
+    if raw_reset:
+        try:
+            candidate = float(raw_reset)
+            if candidate > now_ts:
+                reset_ts = candidate
+        except ValueError:
+            pass
+
+    if reset_ts is None:
+        raw_retry = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
+        if raw_retry:
+            try:
+                delta = float(raw_retry)
+                if delta > 0:
+                    reset_ts = now_ts + delta
+            except ValueError:
+                pass
+
+    if reset_ts is None:
+        return ""
+    wait_sec = reset_ts - now_ts
+    if wait_sec <= 0 or wait_sec > 86400:
+        return ""
+    hhmm = time.strftime("%H:%M", time.localtime(reset_ts))
+    if wait_sec < 60:
+        return f"約 {max(1, int(round(wait_sec)))} 秒後（{hhmm}）"
+    mins = max(1, int(math.ceil(wait_sec / 60.0)))
+    return f"約 {mins} 分鐘後（{hhmm}）"
+
+
+def format_rate_limit_message(headers: Mapping[str, str], *, now: float | None = None) -> str:
+    """Build a clear Traditional Chinese GitHub rate-limit message including reset time when available."""
+    hint = _format_reset_hint(headers, now=now)
+    if hint:
+        return f"GitHub API 請求次數暫時受限，預計{hint}恢復，請稍後再試。"
+    return "GitHub API 請求次數暫時受限，請稍後再試。"
+
+
+def _probe_release_asset(http: httpx.Client, url: str, headers: dict[str, str]) -> tuple[bool, int]:
+    """Verify a fixed release asset URL exists via HEAD (or 1-byte Range fallback), returning `(exists, size)`."""
+    try:
+        resp = http.head(url, headers=headers, follow_redirects=True)
+    except Exception:
+        return False, 0
+
+    if 200 <= resp.status_code < 300:
+        cl = str(resp.headers.get("Content-Length") or "").strip()
+        return True, (int(cl) if cl.isdigit() else 0)
+
+    if resp.status_code in (405, 501):
+        try:
+            r_get = http.get(url, headers={**headers, "Range": "bytes=0-0"}, follow_redirects=True)
+        except Exception:
+            return False, 0
+        if r_get.status_code in (200, 206):
+            cr = str(r_get.headers.get("Content-Range") or "")
+            m = _CONTENT_RANGE_TOTAL_RE.search(cr)
+            if m:
+                return True, int(m.group(1))
+            cl = str(r_get.headers.get("Content-Length") or "").strip()
+            return True, (int(cl) if cl.isdigit() else 0)
+    return False, 0
+
+
+def _check_via_web_redirect(
+    http: httpx.Client,
+    cleaned_repo: str,
+    current_version: str,
+    *,
+    rate_limit_headers: Mapping[str, str],
+    cached_release: ReleaseInfo | None = None,
+    now: float | None = None,
+) -> tuple[ReleaseInfo | None, bool]:
+    """Fallback to `github.com/{repo}/releases/latest` 302 redirect when `api.github.com` is rate-limited.
+
+    Returns ``(release_or_none, repo_has_no_release)``.
+    """
+    web_url = f"https://github.com/{cleaned_repo}/releases/latest"
+    web_headers = {
+        "User-Agent": f"MusicToolbox/{current_version}",
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    try:
+        resp = http.get(web_url, headers=web_headers, follow_redirects=False)
+    except Exception:
+        return None, False
+
+    if resp.status_code == 404:
+        return None, True
+    if resp.status_code not in (301, 302, 303, 307, 308):
+        return None, False
+
+    location = str(resp.headers.get("Location") or "").strip()
+    m = _RELEASE_TAG_PATH_RE.search(location)
+    if not m:
+        if location.rstrip("/").endswith("/releases"):
+            return None, True
+        return None, False
+
+    tag_name = unquote(m.group(1)).strip()
+    if not tag_name:
+        return None, False
+    remote_ver = tag_name.lstrip("vV") or tag_name
+    html_url = f"https://github.com/{cleaned_repo}/releases/tag/{tag_name}"
+
+    asset_name = ""
+    asset_url = ""
+    asset_size = 0
+    sha256_url = ""
+
+    same_cached = (
+        cached_release is not None
+        and cached_release.tag_name == tag_name
+    )
+    if same_cached and cached_release is not None and cached_release.asset_url:
+        asset_name = cached_release.asset_name
+        asset_url = cached_release.asset_url
+        asset_size = cached_release.asset_size
+        sha256_url = cached_release.sha256_url
+    elif is_newer_version(remote_ver, current_version):
+        candidate_name = f"MusicToolbox-v{remote_ver}-win64-portable.zip"
+        candidate_url = f"https://github.com/{cleaned_repo}/releases/download/{tag_name}/{candidate_name}"
+        candidate_sha_url = f"{candidate_url}.sha256"
+        asset_headers = {"User-Agent": f"MusicToolbox/{current_version}"}
+        zip_ok, zip_size = _probe_release_asset(http, candidate_url, asset_headers)
+        if zip_ok:
+            asset_name = candidate_name
+            asset_url = candidate_url
+            asset_size = zip_size
+            sha_ok, _ = _probe_release_asset(http, candidate_sha_url, asset_headers)
+            if sha_ok:
+                sha256_url = candidate_sha_url
+
+    if same_cached and cached_release is not None and cached_release.body and not cached_release.from_fallback:
+        title = cached_release.title or tag_name
+        body = cached_release.body
+        published_at = cached_release.published_at
+        from_fallback = False
+    else:
+        reset_hint = _format_reset_hint(rate_limit_headers, now=now)
+        reset_clause = f"（API 額度預計{reset_hint}恢復）" if reset_hint else ""
+        if asset_url:
+            action_clause = (
+                "此模式無法載入完整發行說明，您仍可直接點擊「下載並安裝」（含 SHA-256 校驗），"
+                "或點擊下方「開啟 GitHub 頁面」檢視完整更新內容。"
+            )
+        else:
+            action_clause = "此模式無法載入完整發行說明，請點擊下方「開啟 GitHub 頁面」檢視更新內容與下載檔案。"
+        title = tag_name
+        body = (
+            f"目前已達 GitHub API 匿名查詢次數上限，已自動透過備援通道取得最新版本 v{remote_ver}{reset_clause}。\n\n"
+            f"{action_clause}"
+        )
+        published_at = ""
+        from_fallback = True
+
+    return (
+        ReleaseInfo(
+            version=remote_ver,
+            tag_name=tag_name,
+            title=title,
+            body=body,
+            html_url=html_url,
+            asset_name=asset_name,
+            asset_url=asset_url,
+            asset_size=asset_size,
+            sha256_url=sha256_url,
+            published_at=published_at,
+            from_fallback=from_fallback,
+        ),
+        False,
+    )
+
+
+def _format_check_result(info: ReleaseInfo, current_version: str) -> tuple[bool, ReleaseInfo, str]:
+    if is_newer_version(info.version, current_version):
+        return True, info, f"發現新版本 v{info.version}"
+    return False, info, f"目前 v{current_version} 已是最新版本"
+
+
 def check_for_updates(
     repo: str,
     current_version: str = APP_VERSION,
     *,
     client: httpx.Client | None = None,
+    cache_path: Path | None = None,
+    cooldown_sec: float = 0.0,
+    now: float | None = None,
 ) -> tuple[bool, ReleaseInfo | None, str]:
-    """Query GitHub Releases latest endpoint for `repo` and compare against `current_version`."""
+    """Query GitHub Releases latest endpoint with ETag 304 caching, cooldown, and 302 web fallback on 403/429."""
     cleaned = normalize_github_repo(repo)
     if not cleaned:
         return False, None, "尚未設定有效的 GitHub 儲存庫（格式：owner/repo）。"
+
+    now_ts = time.time() if now is None else float(now)
+    effective_cache_path = cache_path if cache_path is not None else (_default_update_cache_path() if client is None else None)
+    cached_etag = ""
+    cached_checked_at = 0.0
+    cached_release: ReleaseInfo | None = None
+    if effective_cache_path is not None:
+        cached_etag, cached_checked_at, cached_release = _load_update_cache_entry(effective_cache_path, cleaned)
+
+    if (
+        cooldown_sec > 0.0
+        and cached_release is not None
+        and cached_checked_at > 0.0
+        and (now_ts - cached_checked_at) < float(cooldown_sec)
+        and (not is_newer_version(cached_release.version, current_version) or bool(cached_release.asset_url) or not cached_release.from_fallback)
+    ):
+        return _format_check_result(cached_release, current_version)
 
     api_url = f"https://api.github.com/repos/{cleaned}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": f"MusicToolbox/{current_version}",
     }
+    if cached_etag and cached_release is not None:
+        headers["If-None-Match"] = cached_etag
 
     owns_client = client is None
     import httpx
@@ -177,12 +489,47 @@ def check_for_updates(
         except httpx.RequestError as exc:
             raise RuntimeError("無法連線至 GitHub 更新伺服器，請檢查網路連線。") from exc
 
+        if resp.status_code == 304 and cached_release is not None:
+            if effective_cache_path is not None:
+                _save_update_cache_entry(
+                    effective_cache_path,
+                    cleaned,
+                    etag=str(resp.headers.get("ETag") or cached_etag),
+                    checked_at=now_ts,
+                    release=cached_release,
+                )
+            return _format_check_result(cached_release, current_version)
+
         if resp.status_code == 404:
             return False, None, "找不到已發布的 GitHub Release 版本。"
+
         if resp.status_code in (403, 429):
-            return False, None, "GitHub API 請求次數暫時受限，請稍後再試。"
+            fallback_rel, no_release = _check_via_web_redirect(
+                http,
+                cleaned,
+                current_version,
+                rate_limit_headers=resp.headers,
+                cached_release=cached_release,
+                now=now_ts,
+            )
+            if fallback_rel is not None:
+                if effective_cache_path is not None:
+                    keep_etag = cached_etag if (cached_release and cached_release.tag_name == fallback_rel.tag_name) else ""
+                    _save_update_cache_entry(
+                        effective_cache_path,
+                        cleaned,
+                        etag=keep_etag,
+                        checked_at=now_ts,
+                        release=fallback_rel,
+                    )
+                return _format_check_result(fallback_rel, current_version)
+            if no_release:
+                return False, None, "找不到已發布的 GitHub Release 版本。"
+            return False, None, format_rate_limit_message(resp.headers, now=now_ts)
+
         resp.raise_for_status()
         payload = resp.json()
+        resp_etag = str(resp.headers.get("ETag") or "").strip()
     finally:
         if owns_client:
             http.close()
@@ -203,11 +550,18 @@ def check_for_updates(
         asset_size=int(asset.get("size") or 0) if asset else 0,
         sha256_url=sha_url,
         published_at=str(payload.get("published_at") or ""),
+        from_fallback=False,
     )
 
-    if is_newer_version(info.version, current_version):
-        return True, info, f"發現新版本 v{info.version}"
-    return False, info, f"目前 v{current_version} 已是最新版本"
+    if effective_cache_path is not None:
+        _save_update_cache_entry(
+            effective_cache_path,
+            cleaned,
+            etag=resp_etag,
+            checked_at=now_ts,
+            release=info,
+        )
+    return _format_check_result(info, current_version)
 
 
 def download_update_asset(
@@ -242,7 +596,7 @@ def download_update_asset(
 
     try:
         headers = {"User-Agent": f"MusicToolbox/{APP_VERSION}"}
-        with http.stream("GET", release.asset_url, headers=headers) as resp:
+        with http.stream("GET", release.asset_url, headers=headers, follow_redirects=True) as resp:
             resp.raise_for_status()
             total_hdr = resp.headers.get("Content-Length", "")
             total_bytes = int(total_hdr) if total_hdr.isdigit() else (release.asset_size or None)
@@ -265,7 +619,7 @@ def download_update_asset(
 
         actual_sha = hasher.hexdigest().lower()
         if release.sha256_url:
-            sha_resp = http.get(release.sha256_url, headers=headers)
+            sha_resp = http.get(release.sha256_url, headers=headers, follow_redirects=True)
             sha_resp.raise_for_status()
             m = _SHA256_RE.search(sha_resp.text)
             if not m:

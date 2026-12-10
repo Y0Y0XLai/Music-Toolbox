@@ -187,6 +187,7 @@ class WorkerManager:
         on_success: Callable[[Any], None],
         on_error: Callable[[str], None],
         bind_cancel: bool = False,
+        **extra_kwargs: Any,
     ) -> TaskWorker | None:
         current = getattr(self, slot_attr)
         if current is not None and current.isRunning():
@@ -194,7 +195,7 @@ class WorkerManager:
 
         seq = getattr(self, seq_attr) + 1
         setattr(self, seq_attr, seq)
-        worker = TaskWorker(fn, *args, parent=self._parent)
+        worker = TaskWorker(fn, *args, parent=self._parent, **extra_kwargs)
         if bind_cancel:
             worker.set_kwarg("cancel_event", worker.cancel_event)
         worker.result_ready.connect(lambda res, s=seq: s == getattr(self, seq_attr) and on_success(res))
@@ -216,6 +217,7 @@ class WorkerManager:
         *args: Any,
         on_success: Callable[[Any], None],
         on_error: Callable[[str], None],
+        **extra_kwargs: Any,
     ) -> TaskWorker | None:
         """Start an isolated update-check worker without interfering with foreground jobs."""
         return self._launch_isolated(
@@ -225,6 +227,7 @@ class WorkerManager:
             *args,
             on_success=on_success,
             on_error=on_error,
+            **extra_kwargs,
         )
 
     def launch_health_check(

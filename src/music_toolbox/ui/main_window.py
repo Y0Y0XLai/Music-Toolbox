@@ -662,7 +662,12 @@ class MainWindow(
         """Check GitHub Releases in a dedicated background thread without cancelling audio jobs."""
         if self._is_closing:
             return
-        from ..updater import ReleaseInfo, check_for_updates, resolve_update_repo
+        from ..updater import (
+            STARTUP_UPDATE_COOLDOWN_SEC,
+            ReleaseInfo,
+            check_for_updates,
+            resolve_update_repo,
+        )
 
         raw_repo = repo_override if repo_override is not None else self.settings.github_repo
         repo = resolve_update_repo(raw_repo, get_app_root())
@@ -715,6 +720,7 @@ class MainWindow(
             check_for_updates,
             repo,
             APP_VERSION,
+            cooldown_sec=STARTUP_UPDATE_COOLDOWN_SEC if silent else 0.0,
             on_success=_on_checked,
             on_error=_on_check_err,
         )

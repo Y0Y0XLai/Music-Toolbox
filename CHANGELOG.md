@@ -2,6 +2,16 @@
 
 本專案版本紀錄格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。
 
+## [0.5.1] - 2026-12-10
+
+### 新增與強化 (Added / Changed)
+- **GitHub 更新檢查 ETag 零額度快取與啟動冷卻**：主通道維持 `api.github.com`，補上 `If-None-Match` (ETag) 條件請求（回傳 `304 Not Modified` 不計入匿名 60 次/小時額度）與暫存快取（`%TEMP%\music_toolbox_update_cache.json`，同步納入「設定 → 關於 → 清理快取」）；啟動自動檢查加入 30 分鐘冷卻快取，避免反覆開關程式重複消耗額度，手動點擊「檢查更新」則仍即時檢查並受惠於 ETag 304。
+- **GitHub API 限流（403 / 429）無縫 302 網頁備援自動更新**：當匿名 `api.github.com` 達限流上限回傳 `403` / `429` 時，自動退回請求 `github.com/<repo>/releases/latest`（不跟隨重導向讀取 `Location` 取得最新 tag），並依專案固定命名驗證 `MusicToolbox-v<ver>-win64-portable.zip` 與 `.sha256` 連結存在性與大小（支援 `HEAD` 與 `Range: bytes=0-0` 備援），在 API 受限下仍可完成版本檢查、SHA-256 校驗與一鍵自動更新；備援模式無完整發行說明時顯示明確提示並將按鈕標示為「開啟 GitHub 頁面」。
+- **限流恢復時間解析**：解析 `X-RateLimit-Reset` 與 `Retry-After` 標頭，於受限或備援提示中清楚顯示預計恢復時間（如 `約 20 分鐘後（22:49）`）。
+
+### 修正 (Fixed)
+- **修正 Windows 共用 `SSLContext` 缺少 `certifi` 憑證鏈**：將 `_get_shared_ssl_context()` 改為明確載入內建 `certifi.where()` 根憑證（取代僅讀系統存放區的預設上下文），徹底修正部分 Windows 環境連線 `api.github.com` 或其他 HTTPS 端點時出現 `CERTIFICATE_VERIFY_FAILED` 的問題。
+
 ## [0.5.0] - 2026-12-10
 
 ### 新增 (Added)

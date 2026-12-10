@@ -409,15 +409,16 @@ def clear_app_caches(
                 freed_total += sub_bytes
             except Exception:
                 continue
-        upd_log = base_tmp / "music_toolbox_update.log"
-        if upd_log.is_file():
-            try:
-                size = upd_log.stat().st_size
-                upd_log.unlink(missing_ok=True)
-                removed_total += 1
-                freed_total += size
-            except Exception:
-                pass
+        for stale_name in ("music_toolbox_update.log", "music_toolbox_update_cache.json"):
+            stale_file = base_tmp / stale_name
+            if stale_file.is_file():
+                try:
+                    size = stale_file.stat().st_size
+                    stale_file.unlink(missing_ok=True)
+                    removed_total += 1
+                    freed_total += size
+                except Exception:
+                    pass
 
     if include_lddc:
         try:

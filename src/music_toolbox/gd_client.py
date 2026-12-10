@@ -367,12 +367,14 @@ _SHARED_SSL_CTX: ssl.SSLContext | None = None
 
 
 def _get_shared_ssl_context() -> ssl.SSLContext:
-    """Create and cache one shared default SSLContext so multiple httpx clients never rescan Windows CA certs."""
+    """Create and cache one shared certifi-backed SSLContext so multiple httpx clients verify reliably without reloading CAs."""
     global _SHARED_SSL_CTX
     if _SHARED_SSL_CTX is None:
         with _SSL_CTX_LOCK:
             if _SHARED_SSL_CTX is None:
-                _SHARED_SSL_CTX = ssl.create_default_context()
+                import certifi
+
+                _SHARED_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
     return _SHARED_SSL_CTX
 
 

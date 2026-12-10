@@ -260,7 +260,7 @@ class UpdateDialog(ThemedDialog):
         self.skip_btn = QPushButton("略過此版本")
         self.skip_btn.clicked.connect(self._handle_skip)
 
-        self.web_btn = QPushButton("發行說明", footer)
+        self.web_btn = QPushButton("開啟 GitHub 頁面" if release.from_fallback else "發行說明", footer)
         self.web_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.release.html_url)))
 
         self.later_btn = QPushButton("稍後提醒", footer)
