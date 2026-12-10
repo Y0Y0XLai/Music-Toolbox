@@ -231,7 +231,7 @@ class _BatchMixin:
         done_cnt = states.count("done")
         pending_cnt = states.count("pending")
         failed_cnt = states.count("failed")
-        busy = self._workers.is_busy()
+        busy = self._workers.is_foreground_busy()
 
         can_resume = (ready_cnt > 0 or done_cnt > 0) and pending_cnt > 0
         self.batch_match_btn.setText("繼續匹配" if can_resume else "自動匹配")
@@ -324,7 +324,7 @@ class _BatchMixin:
     def _on_editor_field_changed(self) -> None:
         self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
         self._refresh_tag_diff()
-        if self._mode == "batch" and not self._suppress_editor_sync:
+        if self._effective_inspector_mode() == "batch" and not self._suppress_editor_sync:
             self._sync_right_pane_to_active_batch_item()
 
     def _apply_batch_item_to_right_pane(self, item: BatchItem) -> None:
@@ -341,7 +341,10 @@ class _BatchMixin:
         self.year_edit.setText(item.edited_year or orig.get("year", ""))
         self.album_artist_edit.setText(item.edited_album_artist or orig.get("album_artist", ""))
         self.lyrics_edit.setPlainText(item.edited_lyrics)
-        self._set_cover(item.edited_cover)
+        cands = list(item.bundle.cover_candidates) if item.bundle.cover_candidates else []
+        if item.bundle.cover is not None and all(c.data != item.bundle.cover.data for c in cands):
+            cands.insert(0, item.bundle.cover)
+        self._set_cover_candidates(cands, item.edited_cover)
         self._suppress_editor_sync = False
         self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
         self._refresh_tag_diff()
@@ -361,8 +364,7 @@ class _BatchMixin:
             return
         self.batch_table.selectRow(row)
         if self._preview_source:
-            self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
-            self.audio_player.play(self._preview_source)
+            self._start_preview_playback(self._preview_source)
 
     def _show_unmatched_batch_preview(self, item: BatchItem) -> None:
         self._current_bundle = None

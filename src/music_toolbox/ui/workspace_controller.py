@@ -29,10 +29,8 @@ from ..models import (
 from ..pipeline import SUPPORTED_AUDIO_EXTS
 from ..tagger import extract_embedded_cover, load_cover_from_file
 from .batch_controller import _batch_item_state
-from .dialogs import GDCustomSourceDialog
 from .main_window_builders import SUPPORTED_IMAGE_EXTS
 from .queue_controller import _queue_item_state
-from .settings_dialog import SettingsDialog
 from .theme import extract_cover_accent
 from .widgets import (
     ROLE_BADGE_COLOR,
@@ -56,6 +54,8 @@ class _ModeWorkspaceState:
     selected_row: int = -1
     bundle: TrackBundle | None = None
     cover: CoverArt | None = None
+    cover_candidates: list[CoverArt] = field(default_factory=list)
+    active_cover_idx: int = -1
     original_meta: dict[str, str] = field(default_factory=dict)
     title: str = ""
     artist: str = ""
@@ -73,6 +73,8 @@ class _ModeWorkspaceState:
     quality_tooltip: str = ""
     quality_state: str = "neutral"
     preview_source: str = ""
+    preview_cache_key: str = ""
+    preview_ext: str = ".flac"
     preview_duration: float = 0.0
 
 
@@ -96,7 +98,7 @@ class _WorkspaceMixin:
         self.quality_badge.setText("未選取歌曲")
         self.quality_badge.setToolTip("")
         self._set_widget_prop(self.quality_badge, "qualityState", "neutral")
-        self._set_cover(None)
+        self._set_cover_candidates([], None)
         self._populate_lyric_candidates([], None)
         self._highlight_lyric_line(None)
         self._update_preview_source("")
@@ -117,6 +119,8 @@ class _WorkspaceMixin:
         st.selected_row = self.candidate_table.currentRow()
         st.bundle = self._current_bundle
         st.cover = self._current_cover
+        st.cover_candidates = list(self._cover_candidates)
+        st.active_cover_idx = self._active_cover_idx
         st.original_meta = dict(self._original_meta)
         st.title = self.title_edit.text()
         st.artist = self.artist_edit.text()
@@ -141,6 +145,8 @@ class _WorkspaceMixin:
         st.quality_tooltip = self.quality_badge.toolTip()
         st.quality_state = str(self.quality_badge.property("qualityState") or "neutral")
         st.preview_source = self._preview_source
+        st.preview_cache_key = self._preview_cache_key
+        st.preview_ext = self._preview_ext
         st.preview_duration = self._preview_duration
 
     def _restore_workspace_state(self, mode: str) -> None:
@@ -176,7 +182,8 @@ class _WorkspaceMixin:
         self.track_num_edit.setText(st.track_number)
         self.year_edit.setText(st.year)
         self.album_artist_edit.setText(st.album_artist)
-        self._set_cover(st.cover)
+        restored_cands = list(st.cover_candidates) if st.cover_candidates else ([st.cover] if st.cover is not None else [])
+        self._set_cover_candidates(restored_cands, st.cover)
 
         self.quality_badge.set_options(st.quality_options, current_index=max(0, st.quality_current_idx))
         self.quality_badge.setText(st.quality_text)
@@ -192,7 +199,12 @@ class _WorkspaceMixin:
         self._raw_lyric_offset_ms = st.raw_lyric_offset_ms
         self.lyrics_edit.setPlainText(st.lyrics)
         self._sync_offset_controls()
-        self._update_preview_source(st.preview_source, st.preview_duration or None)
+        self._update_preview_source(
+            st.preview_source,
+            st.preview_duration or None,
+            cache_key=st.preview_cache_key,
+            ext=st.preview_ext or ".flac",
+        )
         self._suppress_editor_sync = False
         self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
         self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
@@ -206,34 +218,57 @@ class _WorkspaceMixin:
         prev_mode = self._mode
         if prev_mode == mode:
             self._sync_mode_ui()
-            self._refresh_icons(self._palette)
+            self._refresh_nav_icons(self._palette)
             return
 
         if prev_mode == "batch":
             self._sync_right_pane_to_active_batch_item()
         elif prev_mode in ("gd", "local"):
             self._snapshot_workspace_state(prev_mode)
+        elif prev_mode == "queue":
+            owner = self._inspector_owner_mode
+            if owner == "batch":
+                self._sync_right_pane_to_active_batch_item()
+            elif owner in ("gd", "local"):
+                self._snapshot_workspace_state(owner)
 
-        self._update_preview_source("")
         self._mode = mode
         self.gd_mode_btn.setChecked(mode == "gd")
         self.local_mode_btn.setChecked(mode == "local")
         self.batch_mode_btn.setChecked(mode == "batch")
         self.queue_mode_btn.setChecked(mode == "queue")
 
-        if mode in ("gd", "local"):
-            self._restore_workspace_state(mode)
-        elif mode == "batch":
-            if self._active_batch_idx is not None and 0 <= self._active_batch_idx < len(self._batch_items):
-                self._apply_batch_item_to_right_pane(self._batch_items[self._active_batch_idx])
+        if mode == "queue":
+            # Preserve the previous page's right inspector, playback, and background tasks untouched
+            pass
+        elif mode in ("gd", "local"):
+            returning_same_owner = prev_mode == "queue" and self._inspector_owner_mode == mode
+            self._inspector_owner_mode = mode
+            if not returning_same_owner:
+                self._restore_workspace_state(mode)
             else:
-                self._clear_inspector_pane()
+                st = self._workspace_states[mode]
+                self._source_filter = st.source_filter
+                self.populate_candidates(st.candidates)
+                if 0 <= st.selected_row < len(st.candidates):
+                    self._suppress_table_select = True
+                    self.candidate_table.selectRow(st.selected_row)
+                    self._suppress_table_select = False
+        elif mode == "batch":
+            returning_same_owner = prev_mode == "queue" and self._inspector_owner_mode == "batch"
+            self._inspector_owner_mode = "batch"
+            if not returning_same_owner:
+                if self._active_batch_idx is not None and 0 <= self._active_batch_idx < len(self._batch_items):
+                    self._apply_batch_item_to_right_pane(self._batch_items[self._active_batch_idx])
+                else:
+                    self._clear_inspector_pane()
 
         self._sync_mode_ui()
-        self._refresh_icons(self._palette)
+        self._refresh_nav_icons(self._palette)
 
     def _sync_mode_ui(self) -> None:
-        show_inspector = (self._mode != "queue") and (not self._inspector_hidden_by_user)
+        show_inspector = not self._inspector_hidden_by_user
+        eff_insp = self._effective_inspector_mode()
 
         if self._mode == "gd":
             self.mode_stack.setCurrentIndex(0)
@@ -271,7 +306,7 @@ class _WorkspaceMixin:
                 self.cand_table_wrap.set_content(etitle, esub, "search")
             if hasattr(self, "gd_retry_btn"):
                 has_gd_q = bool(self.search_input.text().strip()) or self._last_gd_search is not None
-                self.gd_retry_btn.setEnabled(not self._workers.is_busy() and has_gd_q)
+                self.gd_retry_btn.setEnabled(not self._workers.is_foreground_busy() and has_gd_q)
         elif self._mode == "local":
             self.mode_stack.setCurrentIndex(1)
             self.left_table_stack.setCurrentIndex(0)
@@ -282,7 +317,7 @@ class _WorkspaceMixin:
                 self._cand_col_layout.refit()
             self.local_file_label.setVisible(self._local_audio_path is not None)
             if hasattr(self, "local_retry_btn"):
-                self.local_retry_btn.setEnabled(not self._workers.is_busy() and self._local_audio_path is not None)
+                self.local_retry_btn.setEnabled(not self._workers.is_foreground_busy() and self._local_audio_path is not None)
             self.export_btn.setText(
                 "內嵌並覆寫原檔" if self.settings.local_overwrite_in_place else "內嵌並輸出檔案"
             )
@@ -336,10 +371,20 @@ class _WorkspaceMixin:
         else:
             self.mode_stack.setCurrentIndex(3)
             self.left_table_stack.setCurrentIndex(2)
+            if eff_insp == "gd":
+                self.export_btn.setText("下載並內嵌輸出")
+            elif eff_insp == "local":
+                self.export_btn.setText(
+                    "內嵌並覆寫原檔" if self.settings.local_overwrite_in_place else "內嵌並輸出檔案"
+                )
+            elif eff_insp == "batch":
+                checked = sum(1 for it in self._batch_items if it.checked)
+                prefix = "批次覆寫原檔" if self.settings.local_overwrite_in_place else "批次內嵌輸出"
+                self.export_btn.setText(f"{prefix}（{checked}）")
 
-        self.view_toggle_btn.setVisible(self._mode != "queue")
+        self.view_toggle_btn.setVisible(True)
         self._animate_inspector_visibility(show_inspector)
-        self._sync_progress_visibility(self._workers.is_busy())
+        self._sync_progress_visibility()
 
         self.cand_table_wrap.set_icon_color(self._palette.muted)
         is_cand_loading = self._mode in ("gd", "local") and (self._searching_mode == self._mode)
@@ -406,14 +451,19 @@ class _WorkspaceMixin:
                     for it in self._gd_queue
                     if self._is_flac_queue_item(it) and not self._is_hires_queue_item(it)
                 )
-                specs = [
+                raw_specs = [
                     ("all", "全部", len(self._gd_queue)),
-                    ("hires", "24-bit 無損", hires),
-                    ("flac", "FLAC 標準", flac),
+                    ("hires", "24-bit", hires),
+                    ("flac", "FLAC", flac),
                     ("active", "下載中", states.count("active")),
                     ("done", "已完成", states.count("done") + states.count("skipped")),
                     ("failed", "失敗", states.count("error")),
                     ("pending", "等待中", states.count("pending")),
+                ]
+                specs = [
+                    (k, lbl, cnt)
+                    for k, lbl, cnt in raw_specs
+                    if k == "all" or cnt > 0 or k == self._queue_filter
                 ]
                 self.queue_filter_bar.set_pills(specs, self._queue_filter, self.apply_sidebar_filter)
 
@@ -470,21 +520,13 @@ class _WorkspaceMixin:
         self.open_output_btn.setText(f"輸出：{name}")
         self.open_output_btn.setToolTip(f"開啟輸出資料夾 · {out_str}")
 
-    def _choose_output_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", self.settings.output_dir)
-        if chosen:
-            self._save_persisted_settings(output_dir=chosen)
-            self.pipeline.update_settings(self.settings)
-            self._update_output_label()
-            self._schedule_output_dir_refresh(force=True)
-            self.toast.show_toast("已更新預設輸出資料夾", level="success")
-
     def _commit_dialog_settings(self, updated: AppSettings) -> None:
         old_style = self.settings.lyrics_style
         old_digits = self.settings.lrc_ms_digits
         old_include_tr = self.settings.include_translation_lyrics
         old_out_dir = self.settings.output_dir
         old_br = self.settings.gd_audio_br
+        old_probe_mode = self.settings.gd_probe_mode
         old_theme = self.settings.theme_mode
         old_preset = self.settings.theme_preset
         old_accent = self.settings.adaptive_accent
@@ -511,13 +553,15 @@ class _WorkspaceMixin:
             self._apply_theme()
         else:
             self._refresh_status_pills()
+        if self.settings.gd_audio_br != old_br or self.settings.gd_probe_mode != old_probe_mode:
+            self.pipeline.invalidate_bundle_cache()
         if self.settings.gd_audio_br != old_br:
             self._refresh_candidate_quality_column()
         if (
-            self.settings.gd_audio_br != old_br
-            and self._mode == "gd"
+            (self.settings.gd_audio_br != old_br or self.settings.gd_probe_mode != old_probe_mode)
+            and self._effective_inspector_mode() == "gd"
             and self._current_bundle is not None
-            and not self._is_busy
+            and not self._workers.is_foreground_busy()
         ):
             self._load_candidate_bundle(self._current_bundle.selected_track)
         elif self._current_bundle is not None:
@@ -565,6 +609,8 @@ class _WorkspaceMixin:
     def _on_gd_source_combo_activated(self, index: int) -> None:
         mode = str(self.source_combo.itemData(index) or "auto")
         if mode == "custom":
+            from .dialogs import GDCustomSourceDialog
+
             dlg = GDCustomSourceDialog(
                 self.settings.gd_custom_sources,
                 self.settings.gd_audio_br,
@@ -624,6 +670,8 @@ class _WorkspaceMixin:
         self.toast.show_toast(f"目標音質已切換為 {gd_quality_label(br, short=True)}")
 
     def _open_settings(self, _checked: bool = False, category_index: int = 0) -> None:
+        from .settings_dialog import SettingsDialog
+
         cover_accent = (
             extract_cover_accent(self._current_cover.data, is_dark=self._is_dark)
             if self._current_cover is not None
@@ -726,7 +774,7 @@ class _WorkspaceMixin:
     def _apply_dropped_cover_file(self, path: Path) -> None:
         try:
             cover = load_cover_from_file(path)
-            self._set_cover(cover)
+            self._apply_custom_cover(cover)
             self._on_editor_field_changed()
             self.status_label.setText(f"已套用拖放封面：{path.name} ({cover.width}×{cover.height})")
             self.toast.show_toast(f"已套用封面：{path.name}", level="success")
@@ -951,8 +999,9 @@ class _WorkspaceMixin:
         )
 
     def _retry_gd_search(self) -> None:
-        if self._workers.is_busy():
+        if self._workers.is_foreground_busy():
             return
+        self.pipeline.invalidate_bundle_cache()
         if hasattr(self.pipeline.gd_client, "clear_retry_cooldowns"):
             self.pipeline.gd_client.clear_retry_cooldowns()
         elif hasattr(self.pipeline.gd_client, "reset_service_health"):
@@ -977,8 +1026,9 @@ class _WorkspaceMixin:
         self.trigger_search()
 
     def _retry_local_match(self) -> None:
-        if self._workers.is_busy():
+        if self._workers.is_foreground_busy():
             return
+        self.pipeline.invalidate_bundle_cache()
         if self._local_audio_path is None or not self._local_audio_path.is_file():
             self.toast.show_toast("請先選擇或拖放一個本地音檔", level="info")
             return
@@ -1058,6 +1108,10 @@ class _WorkspaceMixin:
                 st.candidates = list(tracks)
                 st.source_filter = "all"
                 st.selected_row = 0 if tracks else -1
+            if self._mode == "queue" and self._inspector_owner_mode == mode:
+                self._candidates = list(tracks)
+                if tracks:
+                    self._load_candidate_bundle(tracks[0], target_mode_override=mode)
             self.status_label.setText(f"搜尋完成：找到 {len(tracks)} 筆結果")
             return
 
@@ -1276,14 +1330,20 @@ class _WorkspaceMixin:
             and self._preview_source
         ):
             self._autoplay_after_bundle_load = False
-            self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
-            self.audio_player.play(self._preview_source)
+            self._start_preview_playback(
+                self._preview_source,
+                cache_key=self._preview_cache_key,
+                ext=self._preview_ext,
+            )
             return
         if self._mode == "gd" and self._select_probed_counterpart(clicked):
             self._autoplay_after_bundle_load = False
             if self._preview_source:
-                self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
-                self.audio_player.play(self._preview_source)
+                self._start_preview_playback(
+                    self._preview_source,
+                    cache_key=self._preview_cache_key,
+                    ext=self._preview_ext,
+                )
             return
         self._load_candidate_bundle(clicked)
 
@@ -1326,14 +1386,18 @@ class _WorkspaceMixin:
 
     def _on_bundle_ready_for_mode(self, bundle: TrackBundle, target_mode: str) -> None:
         self._record_bundle_probed_qualities(bundle)
-        if self._mode == target_mode:
+        if self._mode == target_mode or (self._mode == "queue" and self._inspector_owner_mode == target_mode):
             self.apply_bundle_to_ui(bundle)
+            if target_mode in self._workspace_states:
+                self._snapshot_workspace_state(target_mode)
             return
         if target_mode in self._workspace_states:
             st = self._workspace_states[target_mode]
             t = bundle.selected_track
             st.bundle = bundle
             st.cover = bundle.cover
+            st.cover_candidates = list(bundle.cover_candidates) if bundle.cover_candidates else ([bundle.cover] if bundle.cover is not None else [])
+            st.active_cover_idx = 0 if st.cover_candidates else -1
             st.original_meta = dict(bundle.original_meta) if bundle.local_audio_path is not None else {}
             st.title = t.name
             st.artist = t.artist_str
@@ -1386,8 +1450,14 @@ class _WorkspaceMixin:
                     tip_parts.append("點擊切換音源")
                 st.quality_tooltip = " · ".join(tip_parts)
 
-    def _load_candidate_bundle(self, track: GDTrack) -> None:
-        target_mode = self._mode if self._mode in ("gd", "local") else "gd"
+    def _load_candidate_bundle(
+        self,
+        track: GDTrack,
+        *,
+        target_mode_override: str | None = None,
+    ) -> None:
+        eff_mode = target_mode_override or self._effective_inspector_mode()
+        target_mode = eff_mode if eff_mode in ("gd", "local") else "gd"
         if target_mode == "local":
             if self._local_audio_path is None or not self._local_audio_path.is_file():
                 QMessageBox.information(self, "提示", "請先選擇或拖放一個本地音訊檔案。")
@@ -1402,12 +1472,17 @@ class _WorkspaceMixin:
                 use_cancel_callback=True,
             )
         else:
+            cands = (
+                list(self._workspace_states["gd"].candidates)
+                if (self._mode != "gd" and self._workspace_states["gd"].candidates)
+                else list(self._candidates)
+            )
             self._launch_worker(
                 self.pipeline.prepare_gd_bundle,
                 track,
-                list(self._candidates),
+                cands,
                 on_success=lambda b, m=target_mode: self._on_bundle_ready_for_mode(b, m),
-                status_text="正在驗證最高音質與抓取逐字歌詞...",
+                status_text="正在取得音質與歌詞...",
                 use_status_callback=True,
                 use_cancel_callback=True,
             )

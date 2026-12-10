@@ -106,6 +106,7 @@ class AudioPreviewPlayer(QObject):
     state_changed = Signal(str)  # "stopped" | "loading" | "playing" | "paused"
     position_changed = Signal(float, float)  # pos_sec, dur_sec
     playback_ended = Signal()
+    stream_stalled = Signal(float)  # last_known_pos_sec when remote stream stalls, drops mid-track, or seek fails
     error_occurred = Signal(str)
 
     _mfplay_lib: Any = None
@@ -116,6 +117,7 @@ class AudioPreviewPlayer(QObject):
         parent: QObject | None = None,
         *,
         loading_timeout_sec: float = 12.0,
+        stall_timeout_sec: float = 6.0,
     ) -> None:
         super().__init__(parent)
         self._state = "stopped"
@@ -123,6 +125,8 @@ class AudioPreviewPlayer(QObject):
         self._volume = 0.8
         self._muted = False
         self._loading_timeout_sec = max(0.1, float(loading_timeout_sec))
+        self._stall_timeout_sec = max(0.5, float(stall_timeout_sec))
+        self._current_source = ""
 
         self._lock = threading.Lock()
         self._load_seq = 0
@@ -171,6 +175,10 @@ class AudioPreviewPlayer(QObject):
     def duration_sec(self) -> float:
         return self._duration_sec
 
+    @property
+    def current_source(self) -> str:
+        return self._current_source
+
     def _ensure_worker(self) -> None:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             return
@@ -187,8 +195,9 @@ class AudioPreviewPlayer(QObject):
         *,
         volume: float | None = None,
         mute: bool = False,
+        start_pos_sec: float = 0.0,
     ) -> None:
-        """Load and begin playing a local file path or HTTP(S) audio stream URL."""
+        """Load and begin playing a local file path or HTTP(S) audio stream URL, optionally seeking to `start_pos_sec`."""
         if not source:
             return
         if not self.is_available():
@@ -201,10 +210,12 @@ class AudioPreviewPlayer(QObject):
             self.state_changed.emit("stopped")
             return
 
+        start_pos = max(0.0, float(start_pos_sec or 0.0))
         with self._lock:
             self._load_seq += 1
             seq = self._load_seq
             self._duration_sec = 0.0
+            self._current_source = source
             if volume is not None:
                 self._volume = max(0.0, min(1.0, float(volume)))
             self._muted = bool(mute)
@@ -214,7 +225,20 @@ class AudioPreviewPlayer(QObject):
 
         self._ensure_worker()
         self.state_changed.emit("loading")
-        self._cmd_queue.put(("load", seq, source, vol, muted))
+        self._cmd_queue.put(("load", seq, source, vol, muted, start_pos))
+
+    def replay(self) -> None:
+        """Restart current source from 0.0s in-place when active, or reload cleanly if stopped."""
+        with self._lock:
+            seq = self._load_seq
+            src = self._current_source
+            st = self._state
+        if not src:
+            return
+        if st in ("playing", "paused") and self._worker_thread is not None and self._worker_thread.is_alive():
+            self._cmd_queue.put(("replay", seq))
+        else:
+            self.play(src)
 
     def pause(self) -> None:
         """Pause current playback if active."""
@@ -306,12 +330,18 @@ class AudioPreviewPlayer(QObject):
         msg = _MSG()
 
         active_seq = 0
+        active_is_remote = False
         has_started_playing = False
         volume_reapplied = False
         load_started_at = 0.0
+        pending_start_pos = 0.0
         last_emitted_state = "stopped"
+        last_emitted_pos = -1.0
+        last_emitted_dur = -1.0
         last_poll = 0.0
         last_known_pos = 0.0
+        last_polled_pos = -1.0
+        last_pos_progress_at = 0.0
         pending_seek_target: float | None = None
         pending_seek_origin = 0.0
         pending_seek_until = 0.0
@@ -322,21 +352,39 @@ class AudioPreviewPlayer(QObject):
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
 
-                handled_cmd = False
                 pending_cmds: list[tuple[Any, ...]] = []
                 if not player.value:
                     try:
                         pending_cmds.append(self._cmd_queue.get(timeout=0.5))
                     except queue.Empty:
                         continue
+                else:
+                    wait_slice = (
+                        0.25
+                        if (last_emitted_state == "paused" and pending_seek_target is None)
+                        else 0.025
+                    )
+                    try:
+                        pending_cmds.append(self._cmd_queue.get(timeout=wait_slice))
+                    except queue.Empty:
+                        pass
                 while True:
                     try:
                         pending_cmds.append(self._cmd_queue.get_nowait())
                     except queue.Empty:
                         break
 
+                # Coalesce rapid consecutive seek commands to prevent Media Foundation pipeline stalls
+                if len(pending_cmds) > 1:
+                    coalesced: list[tuple[Any, ...]] = []
+                    for cmd in pending_cmds:
+                        if cmd[0] == "seek" and coalesced and coalesced[-1][0] == "seek" and coalesced[-1][1] == cmd[1]:
+                            coalesced[-1] = cmd
+                        else:
+                            coalesced.append(cmd)
+                    pending_cmds = coalesced
+
                 for cmd in pending_cmds:
-                    handled_cmd = True
                     op = cmd[0]
 
                     if op == "quit":
@@ -346,24 +394,34 @@ class AudioPreviewPlayer(QObject):
                     if op == "stop":
                         done_ev: threading.Event | None = cmd[1]
                         self._release_player(player)
+                        active_is_remote = False
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        pending_start_pos = 0.0
                         last_known_pos = 0.0
+                        last_polled_pos = -1.0
+                        last_pos_progress_at = 0.0
                         pending_seek_target = None
                         pending_seek_origin = 0.0
                         pending_seek_until = 0.0
                         last_emitted_state = "stopped"
+                        last_emitted_pos = -1.0
+                        last_emitted_dur = -1.0
                         if done_ev is not None:
                             done_ev.set()
 
                     elif op == "load":
-                        _, seq, source, vol, muted = cmd
+                        _, seq, source, vol, muted, start_pos = cmd
                         self._release_player(player)
+                        active_is_remote = str(source).lower().startswith(("http://", "https://"))
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
-                        last_known_pos = 0.0
+                        pending_start_pos = max(0.0, float(start_pos))
+                        last_known_pos = pending_start_pos
+                        last_polled_pos = -1.0
+                        last_pos_progress_at = 0.0
                         pending_seek_target = None
                         pending_seek_origin = 0.0
                         pending_seek_until = 0.0
@@ -402,6 +460,8 @@ class AudioPreviewPlayer(QObject):
                         active_seq = seq
                         load_started_at = time.monotonic()
                         last_emitted_state = "loading"
+                        last_emitted_pos = -1.0
+                        last_emitted_dur = -1.0
                         _vcall(player, _SLOT_SET_MUTE, ctypes.c_long, [wintypes.BOOL], bool(muted))
                         _vcall(player, _SLOT_SET_VOLUME, ctypes.c_long, [ctypes.c_float], float(vol))
 
@@ -411,6 +471,7 @@ class AudioPreviewPlayer(QObject):
                             if hr >= 0:
                                 with self._lock:
                                     self._state = "paused"
+                                last_pos_progress_at = 0.0
                                 if last_emitted_state != "paused":
                                     last_emitted_state = "paused"
                                     self.state_changed.emit("paused")
@@ -421,15 +482,15 @@ class AudioPreviewPlayer(QObject):
                             if hr >= 0:
                                 with self._lock:
                                     self._state = "playing"
+                                last_pos_progress_at = time.monotonic()
                                 if last_emitted_state != "playing":
                                     last_emitted_state = "playing"
                                     self.state_changed.emit("playing")
 
-                    elif op == "seek":
+                    elif op == "replay":
                         if player.value and cmd[1] == active_seq:
-                            target_pos = max(0.0, float(cmd[2]))
-                            pv = _PROPVARIANT(vt=_VT_I8, hVal=int(round(target_pos * 1e7)))
-                            _vcall(
+                            pv = _PROPVARIANT(vt=_VT_I8, hVal=0)
+                            hr_s = _vcall(
                                 player,
                                 _SLOT_SET_POSITION,
                                 ctypes.c_long,
@@ -437,13 +498,62 @@ class AudioPreviewPlayer(QObject):
                                 ctypes.byref(_GUID_NULL),
                                 ctypes.byref(pv),
                             )
-                            # IMFPMediaPlayer::SetPosition is async; do not emit stale pre-seek GetPosition()
-                            pending_seek_origin = last_known_pos
-                            pending_seek_target = target_pos
-                            pending_seek_until = time.monotonic() + 1.5
-                            last_known_pos = target_pos
-                            dur_s = max(self._duration_sec, target_pos)
-                            self.position_changed.emit(target_pos, dur_s)
+                            hr_p = _vcall(player, _SLOT_PLAY, ctypes.c_long, [])
+                            if hr_s < 0 or hr_p < 0:
+                                self._release_player(player)
+                                has_started_playing = False
+                                with self._lock:
+                                    self._state = "stopped"
+                                last_emitted_state = "stopped"
+                                self.state_changed.emit("stopped")
+                                self.stream_stalled.emit(0.0)
+                            else:
+                                pending_seek_origin = last_known_pos
+                                pending_seek_target = 0.0
+                                pending_seek_until = time.monotonic() + 1.5
+                                last_known_pos = 0.0
+                                last_polled_pos = -1.0
+                                last_pos_progress_at = time.monotonic()
+                                with self._lock:
+                                    self._state = "playing"
+                                last_emitted_state = "playing"
+                                last_emitted_pos = 0.0
+                                last_emitted_dur = self._duration_sec
+                                self.state_changed.emit("playing")
+                                self.position_changed.emit(0.0, self._duration_sec)
+
+                    elif op == "seek":
+                        if player.value and cmd[1] == active_seq:
+                            target_pos = max(0.0, float(cmd[2]))
+                            pv = _PROPVARIANT(vt=_VT_I8, hVal=int(round(target_pos * 1e7)))
+                            hr_seek = _vcall(
+                                player,
+                                _SLOT_SET_POSITION,
+                                ctypes.c_long,
+                                [ctypes.POINTER(_GUID), ctypes.POINTER(_PROPVARIANT)],
+                                ctypes.byref(_GUID_NULL),
+                                ctypes.byref(pv),
+                            )
+                            if hr_seek < 0:
+                                self._release_player(player)
+                                has_started_playing = False
+                                with self._lock:
+                                    self._state = "stopped"
+                                last_emitted_state = "stopped"
+                                self.state_changed.emit("stopped")
+                                self.stream_stalled.emit(target_pos)
+                            else:
+                                # IMFPMediaPlayer::SetPosition is async; do not emit stale pre-seek GetPosition()
+                                pending_seek_origin = last_known_pos
+                                pending_seek_target = target_pos
+                                pending_seek_until = time.monotonic() + 1.5
+                                last_known_pos = target_pos
+                                last_polled_pos = -1.0
+                                last_pos_progress_at = time.monotonic()
+                                dur_s = max(self._duration_sec, target_pos)
+                                last_emitted_pos = target_pos
+                                last_emitted_dur = dur_s
+                                self.position_changed.emit(target_pos, dur_s)
 
                     elif op == "volume":
                         if player.value:
@@ -451,13 +561,33 @@ class AudioPreviewPlayer(QObject):
                             _vcall(player, _SLOT_SET_VOLUME, ctypes.c_long, [ctypes.c_float], float(cmd[1]))
 
                 now = time.monotonic()
-                if player.value and (now - last_poll >= 0.08):
+                poll_interval = 0.25 if (last_emitted_state == "paused" and pending_seek_target is None) else 0.08
+                if player.value and (now - last_poll >= poll_interval):
                     last_poll = now
                     st = ctypes.c_int(-1)
                     _vcall(player, _SLOT_GET_STATE, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(st))
 
                     if st.value == _MFP_STATE_PLAYING:
-                        has_started_playing = True
+                        if not has_started_playing:
+                            has_started_playing = True
+                            last_pos_progress_at = now
+                            if pending_start_pos > 0.0:
+                                sp = pending_start_pos
+                                pending_start_pos = 0.0
+                                pv = _PROPVARIANT(vt=_VT_I8, hVal=int(round(sp * 1e7)))
+                                hr_sp = _vcall(
+                                    player,
+                                    _SLOT_SET_POSITION,
+                                    ctypes.c_long,
+                                    [ctypes.POINTER(_GUID), ctypes.POINTER(_PROPVARIANT)],
+                                    ctypes.byref(_GUID_NULL),
+                                    ctypes.byref(pv),
+                                )
+                                if hr_sp >= 0:
+                                    pending_seek_origin = 0.0
+                                    pending_seek_target = sp
+                                    pending_seek_until = now + 1.5
+                                    last_known_pos = sp
                         if not volume_reapplied:
                             volume_reapplied = True
                             with self._lock:
@@ -470,6 +600,7 @@ class AudioPreviewPlayer(QObject):
                             last_emitted_state = "playing"
                             self.state_changed.emit("playing")
                     elif st.value == _MFP_STATE_PAUSED:
+                        last_pos_progress_at = 0.0
                         if last_emitted_state != "paused":
                             with self._lock:
                                 self._state = "paused"
@@ -490,11 +621,17 @@ class AudioPreviewPlayer(QObject):
                             if hr_d == 0 and dur_pv.vt in (20, 21) and dur_pv.hVal > 0
                             else self._duration_sec
                         )
+                        drop_pos = last_known_pos
+                        was_remote = active_is_remote
                         self._release_player(player)
+                        active_is_remote = False
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        pending_start_pos = 0.0
                         last_known_pos = 0.0
+                        last_polled_pos = -1.0
+                        last_pos_progress_at = 0.0
                         pending_seek_target = None
                         pending_seek_origin = 0.0
                         pending_seek_until = 0.0
@@ -502,8 +639,12 @@ class AudioPreviewPlayer(QObject):
                             self._state = "stopped"
                         last_emitted_state = "stopped"
                         self.state_changed.emit("stopped")
-                        self.position_changed.emit(0.0, max(0.0, dur_s))
-                        self.playback_ended.emit()
+                        # Distinguish unexpected mid-track remote stream drop from genuine end-of-track
+                        if was_remote and dur_s > 5.0 and drop_pos < (dur_s - 2.5):
+                            self.stream_stalled.emit(drop_pos)
+                        else:
+                            self.position_changed.emit(0.0, max(0.0, dur_s))
+                            self.playback_ended.emit()
                         continue
                     elif (
                         not has_started_playing
@@ -511,9 +652,11 @@ class AudioPreviewPlayer(QObject):
                         and (now - load_started_at >= self._loading_timeout_sec)
                     ):
                         self._release_player(player)
+                        active_is_remote = False
                         has_started_playing = False
                         volume_reapplied = False
                         load_started_at = 0.0
+                        pending_start_pos = 0.0
                         with self._lock:
                             self._state = "stopped"
                         last_emitted_state = "stopped"
@@ -540,7 +683,6 @@ class AudioPreviewPlayer(QObject):
                             ctypes.byref(_GUID_NULL),
                             ctypes.byref(dur_pv),
                         )
-                        pos_s = pos_pv.hVal / 1e7 if hr_p == 0 and pos_pv.vt in (20, 21) else 0.0
                         dur_s = (
                             dur_pv.hVal / 1e7
                             if hr_d == 0 and dur_pv.vt in (20, 21) and dur_pv.hVal > 0
@@ -548,6 +690,26 @@ class AudioPreviewPlayer(QObject):
                         )
                         if dur_s > 0:
                             self._duration_sec = dur_s
+                        pos_valid = hr_p == 0 and pos_pv.vt in (20, 21)
+                        if not pos_valid:
+                            # Never reset UI position to 0.0 when GetPosition temporarily fails during buffering/seek
+                            if (
+                                active_is_remote
+                                and st.value == _MFP_STATE_PLAYING
+                                and last_pos_progress_at > 0.0
+                                and (now - last_pos_progress_at >= self._stall_timeout_sec)
+                            ):
+                                stall_pos = last_known_pos
+                                self._release_player(player)
+                                active_is_remote = False
+                                has_started_playing = False
+                                with self._lock:
+                                    self._state = "stopped"
+                                last_emitted_state = "stopped"
+                                self.state_changed.emit("stopped")
+                                self.stream_stalled.emit(stall_pos)
+                            continue
+                        pos_s = max(0.0, pos_pv.hVal / 1e7)
                         if pending_seek_target is not None:
                             dist_target = abs(pos_s - pending_seek_target)
                             jump_span = abs(pending_seek_target - pending_seek_origin)
@@ -556,13 +718,34 @@ class AudioPreviewPlayer(QObject):
                                 pending_seek_target = None
                                 pending_seek_origin = 0.0
                                 pending_seek_until = 0.0
+                                last_polled_pos = pos_s
+                                last_pos_progress_at = now
                             else:
                                 continue
-                        last_known_pos = max(0.0, pos_s)
-                        self.position_changed.emit(last_known_pos, max(0.0, dur_s))
-
-                if not handled_cmd:
-                    time.sleep(0.02)
+                        elif active_is_remote and st.value == _MFP_STATE_PLAYING:
+                            if last_polled_pos < 0.0 or abs(pos_s - last_polled_pos) > 0.02:
+                                last_polled_pos = pos_s
+                                last_pos_progress_at = now
+                            elif last_pos_progress_at > 0.0 and (now - last_pos_progress_at >= self._stall_timeout_sec):
+                                stall_pos = last_known_pos
+                                self._release_player(player)
+                                active_is_remote = False
+                                has_started_playing = False
+                                with self._lock:
+                                    self._state = "stopped"
+                                last_emitted_state = "stopped"
+                                self.state_changed.emit("stopped")
+                                self.stream_stalled.emit(stall_pos)
+                                continue
+                        last_known_pos = pos_s
+                        safe_dur = max(0.0, dur_s)
+                        if (
+                            abs(last_known_pos - last_emitted_pos) >= 0.005
+                            or abs(safe_dur - last_emitted_dur) >= 0.05
+                        ):
+                            last_emitted_pos = last_known_pos
+                            last_emitted_dur = safe_dur
+                            self.position_changed.emit(last_known_pos, safe_dur)
         finally:
             self._release_player(player)
             ole32.CoUninitialize()

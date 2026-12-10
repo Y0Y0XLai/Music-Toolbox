@@ -57,3 +57,17 @@ def format_bytes(num_bytes: int) -> str:
     if num_bytes < 1024 * 1024 * 1024:
         return f"{num_bytes / (1024 * 1024):.1f} MB"
     return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def format_eta(remaining_bytes: int, speed_bps: float) -> str:
+    """Format remaining download ETA into a compact Traditional Chinese string."""
+    if remaining_bytes <= 0 or speed_bps <= 1.0:
+        return ""
+    sec = int(round(remaining_bytes / speed_bps))
+    if sec < 60:
+        return f"約 {max(1, sec)}s"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"約 {mins}m {rem:02d}s"
+    hrs, mins = divmod(mins, 60)
+    return f"約 {hrs}h {mins:02d}m"

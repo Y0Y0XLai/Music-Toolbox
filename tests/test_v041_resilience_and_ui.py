@@ -365,13 +365,17 @@ def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_statu
         exp_left = win.export_btn.mapTo(win.inspector_footer, win.export_btn.rect().topLeft()).x()
         assert pbar_right < pct_right < exp_left
 
-        # Queue mode hides inspector -> fallback status_progress_wrap shows percentage in status bar
+        # Queue mode preserves right inspector; collapsing inspector falls back to status_progress_wrap
         win.set_mode("queue")
+        app.processEvents()
+        assert win.inspector_pane.isVisible() is True
+        win._inspector_hidden_by_user = True
         win._sync_progress_visibility(True)
         app.processEvents()
         assert win.status_progress_wrap.isVisible() is True
         assert win.status_progress_pct_label.text() == "42%"
         assert win._status_prog_sep.isVisible() is True
+        win._inspector_hidden_by_user = False
 
         win.set_mode("gd")
         win._set_busy(False, "已就緒")

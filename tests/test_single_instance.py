@@ -223,7 +223,6 @@ def test_startup_and_dialogs_emit_zero_stray_toplevel_shows(tmp_path) -> None:
     from music_toolbox.ui.dialogs import CloseConfirmDialog, GDCustomSourceDialog, UpdateDialog
     from music_toolbox.ui.main_window import MainWindow
     from music_toolbox.ui.settings_dialog import SettingsDialog
-    from music_toolbox.ui.widgets import CommandPaletteDialog, PaletteCommand
     from music_toolbox.updater import ReleaseInfo
 
     app = _get_app()
@@ -266,7 +265,6 @@ def test_startup_and_dialogs_emit_zero_stray_toplevel_shows(tmp_path) -> None:
                 parent=win,
             ),
             GDCustomSourceDialog(["joox", "netease"], 999, win._palette, parent=win),
-            CommandPaletteDialog([PaletteCommand("Action", "Desc", "Ctrl+1", lambda: None)], parent=win),
         ]
         assert stray_shows == [], f"Unexpected top-level window flashes during __init__: {stray_shows}"
     finally:

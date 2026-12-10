@@ -59,7 +59,7 @@ from music_toolbox.ui.theme import (
     theme_id_from_settings,
     theme_label_for_settings,
 )
-from music_toolbox.ui.widgets import CommandPaletteDialog, FluxSearchBox, PaletteCommand, ToggleSwitch
+from music_toolbox.ui.widgets import FluxSearchBox, ToggleSwitch
 
 
 def _get_app() -> QApplication:
@@ -466,7 +466,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(NAV_EXPANDED_WIDTH, 0)
     assert win.top_toolbar.width() == win.width() - NAV_EXPANDED_WIDTH
     assert win.sidebar_toggle_btn.size() == QSize(36, 36)
-    assert win.cmd_palette_btn.size() == QSize(32, 32)
+    assert not hasattr(win, "cmd_palette_btn")
     assert win.view_toggle_btn.size() == QSize(32, 32)
     assert win.view_toggle_btn.isCheckable() is True
     assert win.brand_header_wrap.isVisible() is True
@@ -764,7 +764,6 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
 
     # Distinct vector glyphs across core UI icons
     glyph_names = (
-        "terminal",
         "file_audio",
         "folder_plus",
         "queue",
@@ -874,13 +873,13 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     win._add_selected_to_gd_queue([0, 1])
     assert len(win._gd_queue) == 2
 
-    # Queue view + live filtering + persistence + empty state transition
+    # Queue view preserves previous page's right inspector + live filtering + persistence + empty state transition
     win.set_mode("queue")
     app.processEvents()
     assert win.mode_stack.currentIndex() == 3
     assert win.left_table_stack.currentIndex() == 2
-    assert win.view_toggle_btn.isVisible() is False
-    assert win.inspector_pane.isVisible() is False
+    assert win.view_toggle_btn.isVisible() is True
+    assert win.inspector_pane.isVisible() is True
     assert win.queue_table_wrap.stack.currentIndex() == 1
     assert win.queue_table.rowCount() == 2
     win.queue_filter_input.setText("Live")
@@ -892,21 +891,6 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert (tmp_path / "tasks.json").is_file()
     win._clear_gd_queue()
     assert win.queue_table_wrap.stack.currentIndex() == 0
-
-    # Command palette filtering and keyboard execution
-    triggered: list[str] = []
-    pal = CommandPaletteDialog(
-        [
-            PaletteCommand("Alpha Action", "Desc A", "Ctrl+1", lambda: triggered.append("alpha")),
-            PaletteCommand("Beta Switch", "Desc B", "Ctrl+2", lambda: triggered.append("beta")),
-        ],
-        parent=win,
-    )
-    pal.filter_edit.setText("beta")
-    app.processEvents()
-    assert pal.cmd_list.count() == 1
-    QTest.keyClick(pal.filter_edit, Qt.Key.Key_Return)
-    assert triggered == ["beta"]
 
     # CloseBehavior state machine: ASK -> cancel / MINIMIZE_TO_TRAY + Don't ask again / EXIT active-task guard / _quit_completely
     class _DummyTray:

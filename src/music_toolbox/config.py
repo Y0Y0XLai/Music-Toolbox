@@ -49,10 +49,6 @@ def resolve_app_icon_path() -> Path | None:
     return None
 
 
-PROJECT_ROOT = get_app_root()
-DEFAULT_SETTINGS_PATH = PROJECT_ROOT / "settings.json"
-
-
 def _parse_lyrics_style(raw: Any) -> LyricsStyle:
     if isinstance(raw, LyricsStyle):
         return raw
@@ -159,6 +155,11 @@ def _parse_gd_audio_br(raw: Any) -> int:
     return val if val in GD_VALID_BRS else 999
 
 
+def _parse_gd_probe_mode(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in ("smart", "all", "selected_only") else "smart"
+
+
 def _parse_search_history(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
@@ -201,6 +202,7 @@ def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> 
         "gd_source_mode": _parse_gd_source_mode(settings.gd_source_mode),
         "gd_custom_sources": _parse_gd_custom_sources(settings.gd_custom_sources),
         "gd_audio_br": gd_audio_br,
+        "gd_probe_mode": _parse_gd_probe_mode(settings.gd_probe_mode),
         "lyrics_style": settings.lyrics_style.value,
         "lrc_ms_digits": 2 if settings.lrc_ms_digits == 2 else 3,
         "include_translation_lyrics": bool(settings.include_translation_lyrics),
@@ -313,6 +315,7 @@ def load_settings(path: Path | None = None) -> AppSettings:
         gd_source_mode=_parse_gd_source_mode(data.get("gd_source_mode")),
         gd_custom_sources=_parse_gd_custom_sources(data.get("gd_custom_sources")),
         gd_audio_br=gd_audio_br,
+        gd_probe_mode=_parse_gd_probe_mode(data.get("gd_probe_mode")),
         lyrics_style=_parse_lyrics_style(data.get("lyrics_style")),
         lrc_ms_digits=lrc_ms_digits,
         include_translation_lyrics=_bool_field(
@@ -345,13 +348,14 @@ def load_settings(path: Path | None = None) -> AppSettings:
     )
 
 
-def save_settings(settings: AppSettings, path: Path | None = None) -> Path:
-    """Atomically persist AppSettings as UTF-8 JSON."""
+def save_settings(settings: AppSettings, path: Path | None = None, *, fsync: bool = False) -> Path:
+    """Atomically persist AppSettings as UTF-8 JSON without blocking the UI thread on full disk fsync."""
     target = path or (get_app_root() / "settings.json")
     return atomic_write_json(
         target,
         settings_to_dict(settings, app_root=target.parent),
         prefix=".mtb_settings_",
+        fsync=fsync,
     )
 
 
@@ -388,7 +392,7 @@ def clear_app_caches(
     removed_total = 0
     freed_total = 0
 
-    for sub in ("music_toolbox_ui_icons", "music_toolbox_updates"):
+    for sub in ("music_toolbox_ui_icons", "music_toolbox_updates", "music_toolbox_preview_cache"):
         rem, freed = _clear_directory_contents(base_tmp / sub)
         removed_total += rem
         freed_total += freed

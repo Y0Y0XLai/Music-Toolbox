@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..formatting import format_bytes, format_speed
+from ..formatting import format_bytes, format_eta, format_speed
 from .widgets import RoundedProgressBar
 
 STAGE_LABELS: dict[str, str] = {
@@ -31,22 +31,8 @@ STAGE_LABELS: dict[str, str] = {
 }
 
 
-def format_eta(remaining_bytes: int, speed_bps: float) -> str:
-    """Format remaining download ETA into a compact Traditional Chinese string."""
-    if remaining_bytes <= 0 or speed_bps <= 1.0:
-        return ""
-    sec = int(round(remaining_bytes / speed_bps))
-    if sec < 60:
-        return f"約 {max(1, sec)}s"
-    mins, rem = divmod(sec, 60)
-    if mins < 60:
-        return f"約 {mins}m {rem:02d}s"
-    hrs, mins = divmod(mins, 60)
-    return f"約 {hrs}h {mins:02d}m"
-
-
 class ApiQuotaCapsule(QFrame):
-    """Minimal status-bar API quota pill (`API 42/45`) that morphs into cooldown or service-health retry pill."""
+    """Minimal status-bar API quota pill (`API 7/9`) that morphs into cooldown or service-health retry pill."""
 
     retry_requested = Signal()
 
@@ -54,7 +40,7 @@ class ApiQuotaCapsule(QFrame):
         super().__init__(parent)
         self.setObjectName("ApiQuotaCapsule")
         self._used = 0
-        self._limit = 45
+        self._limit = 9
         self._cooldown_sec = 0.0
         self._cooldown_total = 0.0
         self._next_release_sec = 0.0
@@ -71,7 +57,7 @@ class ApiQuotaCapsule(QFrame):
         layout.setSpacing(6)
         self.setFixedHeight(24)
 
-        self.label = QLabel("API 0/45")
+        self.label = QLabel("API 0/9")
         self.label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.label)
 
@@ -89,7 +75,7 @@ class ApiQuotaCapsule(QFrame):
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._on_cooldown_tick)
 
-        self.setToolTip("5 分鐘滑動額度")
+        self.setToolTip("1 分鐘滑動額度")
         self._apply_visual_state()
 
     @property
@@ -136,8 +122,8 @@ class ApiQuotaCapsule(QFrame):
         if used > 0 and remaining_sec > 0.0:
             sec = max(1, int(round(remaining_sec)))
             rel_txt = f"{sec // 60}m{sec % 60:02d}s" if sec >= 60 else f"{sec}s"
-            return f"5 分鐘滑動額度 · 約 {rel_txt} 後釋放"
-        return "5 分鐘滑動額度"
+            return f"1 分鐘滑動額度 · 約 {rel_txt} 後釋放"
+        return "1 分鐘滑動額度"
 
     def event(self, ev: QEvent) -> bool:
         if (
@@ -239,7 +225,7 @@ class ApiQuotaCapsule(QFrame):
             remaining = max(0, self._limit - self._used)
             self.label.setText(f"API {self._used}/{self._limit}")
             self._animate_bar_to(int(round(ratio * 100)))
-            if ratio >= 0.75 or remaining <= 8:
+            if ratio >= 0.75 or remaining <= max(2, int(self._limit * 0.18)):
                 self._state = "warning"
                 fg = "#FCD34D" if self._is_dark else "#B45309"
                 bg = "rgba(245, 158, 11, 0.16)" if self._is_dark else "rgba(245, 158, 11, 0.12)"

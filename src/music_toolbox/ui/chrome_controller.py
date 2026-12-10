@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import replace
 from typing import Any
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QTimer, QVariantAnimation, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QTimer, QVariantAnimation, Qt
 from PySide6.QtGui import QColor, QCursor, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSystemTrayIcon,
     QTextEdit,
+    QToolTip,
     QWidget,
 )
 
@@ -34,7 +36,7 @@ from .icons import (
     make_text_check_icon,
 )
 from .main_window_builders import BRAND_SLOT_WIDTH, NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH
-from .theme_accent import build_accent_overlay_qss, get_static_base_qss
+from .theme_accent import compose_fast_theme_qss
 from .theme import (
     ACCENT_COLOR_OPTIONS,
     UNIFIED_THEME_OPTIONS,
@@ -48,14 +50,40 @@ from .theme import (
     theme_label_for_settings,
 )
 from .widgets import (
-    CommandPaletteDialog,
     FluxSearchBox,
-    PaletteCommand,
     SearchHistoryPopup,
     StyledMenu,
     set_widget_prop,
 )
 from .win_chrome import apply_windows_titlebar_theme, bring_window_to_front
+
+
+class _SearchClickOutsideFilter(QObject):
+    """Minimal app-level mouse-press filter that clears search focus when clicking anywhere else in MainWindow."""
+
+    def __init__(self, host: Any) -> None:
+        super().__init__(host)
+        self._host = host
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+        if event.type() != QEvent.Type.MouseButtonPress:
+            return False
+        if not isinstance(obj, QWidget):
+            return False
+        host = self._host
+        if obj is not host and not host.isAncestorOf(obj):
+            return False
+        popup = getattr(host, "search_history_popup", None)
+        if popup is not None and popup.isVisible() and (obj is popup or popup.isAncestorOf(obj)):
+            return False
+        for sbox in getattr(host, "_all_search_boxes", ()):
+            if sbox.edit.hasFocus() and obj is not sbox and not sbox.isAncestorOf(obj):
+                sbox.edit.clearFocus()
+        if popup is not None and popup.isVisible():
+            anchor = popup.anchor_widget
+            if anchor is None or (obj is not anchor and not anchor.isAncestorOf(obj)):
+                host._hide_search_history_popup()
+        return False
 
 
 class _ChromeMixin:
@@ -70,7 +98,7 @@ class _ChromeMixin:
             self._saved_inspector_width = self.inspector_pane.width()
 
     def _lock_inspector_width(self, target_w: int) -> None:
-        if self._mode == "queue" or not self.inspector_pane.isVisible() or target_w <= 0:
+        if not self.inspector_pane.isVisible() or target_w <= 0:
             return
         total = self.main_splitter.width() - self.main_splitter.handleWidth()
         if total > target_w + 220:
@@ -243,13 +271,11 @@ class _ChromeMixin:
         anim.start()
 
     def _on_view_button_clicked(self, _checked: bool = False, *, animate: bool | None = None) -> None:
-        if self._mode == "queue":
-            return
         show = not self.inspector_pane.isVisible()
         self._inspector_hidden_by_user = not show
         self._animate_inspector_visibility(show, animate=animate)
         if hasattr(self, "_sync_progress_visibility"):
-            self._sync_progress_visibility(self._workers.is_busy())
+            self._sync_progress_visibility()
 
     # --- System Tray & Shortcuts ---
 
@@ -350,6 +376,8 @@ class _ChromeMixin:
             self._schedule_output_dir_refresh()
         if hasattr(self, "_refresh_api_quota_from_limiter"):
             self._refresh_api_quota_from_limiter()
+        if hasattr(self, "_refresh_now_playing_bar"):
+            self._refresh_now_playing_bar()
 
     def _quit_completely(self) -> None:
         self._force_quit = True
@@ -369,7 +397,6 @@ class _ChromeMixin:
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search_box)
-        QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self.open_command_palette)
         QShortcut(QKeySequence("Ctrl+B"), self).activated.connect(self.toggle_sidebar)
         QShortcut(QKeySequence("Ctrl+,"), self).activated.connect(self._open_settings)
         QShortcut(QKeySequence("Ctrl+1"), self).activated.connect(lambda: self.set_mode("gd"))
@@ -406,6 +433,32 @@ class _ChromeMixin:
             text_hex=self._palette.text,
             border_hex=self._palette.hairline,
         )
+        if (
+            not getattr(self, "_prewarm_started", False)
+            and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+        ):
+            self._prewarm_started = True
+            QTimer.singleShot(120, self._start_backend_prewarm)
+
+    def _start_backend_prewarm(self) -> None:
+        """Warm httpx, mutagen, LDDC, and shared SSL context on a background daemon thread after first paint."""
+        if getattr(self, "_is_closing", False):
+            return
+
+        def _warm() -> None:
+            try:
+                from .. import gd_client as _gdc
+                from .. import lyrics_service as _ls
+                from .. import tagger as _tag
+
+                _gdc._ensure_httpx()
+                _gdc._get_shared_ssl_context()
+                _tag._ensure_mutagen_loaded()
+                _ls._ensure_lddc_loaded()
+            except Exception:
+                pass
+
+        threading.Thread(target=_warm, name="StartupPrewarm", daemon=True).start()
 
     def _setup_search_history_popup(self) -> None:
         self.search_history_popup = SearchHistoryPopup(self)
@@ -413,10 +466,20 @@ class _ChromeMixin:
         self.search_history_popup.query_removed.connect(self._remove_search_history_item)
         self.search_history_popup.clear_all_requested.connect(self._clear_search_history)
         self._history_search_boxes = (self.gd_search_box, self.local_search_box)
+        self._all_search_boxes = (
+            self.gd_search_box,
+            self.local_search_box,
+            self.batch_search_box,
+            self.queue_search_box,
+        )
         for box in self._history_search_boxes:
             box.edit.installEventFilter(self)
             box.edit.textEdited.connect(lambda _txt, b=box: self._refresh_search_history_popup(b, filter_text=True))
             box.edit.textChanged.connect(lambda txt, b=box: self._on_history_edit_text_changed(b, txt))
+        self._click_outside_filter = _SearchClickOutsideFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self._click_outside_filter)
 
     def _on_history_edit_text_changed(self, box: FluxSearchBox, text: str) -> None:
         if self._suppress_history_popup or not box.edit.hasFocus():
@@ -492,13 +555,6 @@ class _ChromeMixin:
             QEvent.Type.Hide,
         ):
             self._hide_search_history_popup()
-        elif obj is self and etype == QEvent.Type.MouseButtonPress and self.search_history_popup.isVisible():
-            gpos = event.globalPosition().toPoint()
-            anchor = self.search_history_popup.anchor_widget
-            in_anchor = anchor is not None and anchor.rect().contains(anchor.mapFromGlobal(gpos))
-            in_popup = self.search_history_popup.rect().contains(self.search_history_popup.mapFromGlobal(gpos))
-            if not in_anchor and not in_popup:
-                self._hide_search_history_popup()
 
         history_box = self._history_box_for_edit(obj)
         if history_box is not None:
@@ -597,32 +653,6 @@ class _ChromeMixin:
         if target is not None:
             target.setFocus()
             target.selectAll()
-
-    def open_command_palette(self) -> None:
-        """Open `Ctrl+K` quick command launcher."""
-        self._hide_search_history_popup()
-        commands = [
-            PaletteCommand("切換至：線上搜尋下載", "搜尋雙音源並下載最高無損音質", "Ctrl+1", lambda: self.set_mode("gd")),
-            PaletteCommand("切換至：本地音檔補全", "為現有音檔補齊封面、標籤與歌詞", "Ctrl+2", lambda: self.set_mode("local")),
-            PaletteCommand("切換至：資料夾批次補全", "批次掃描整個資料夾並輸出", "Ctrl+3", lambda: self.set_mode("batch")),
-            PaletteCommand("切換至：下載佇列與紀錄", "檢視任務進度、速率與重試失敗項目", "Ctrl+4", lambda: self.set_mode("queue")),
-            PaletteCommand("展開 / 收合導覽側欄", "切換左側導覽列展開或精簡圖示條", "Ctrl+B", self.toggle_sidebar),
-            PaletteCommand("切換明暗外觀模式", "在系統 / 淺色 / 深色模式間切換", "", self._cycle_theme_mode),
-            PaletteCommand("切換 24-bit 無損嚴格模式", "開啟或關閉僅限下載 24-bit FLAC 保護", "", self._toggle_24bit_guard),
-            PaletteCommand("開啟輸出資料夾", self.settings.output_dir, "", self._open_output_dir),
-            PaletteCommand("變更輸出資料夾...", "選擇新的預設儲存位置", "", self._choose_output_dir),
-            PaletteCommand("開啟設定", "分類調整輸出、歌詞、封面與外觀主題", "Ctrl+,", self._open_settings),
-            PaletteCommand("檢查軟體更新", "檢查 GitHub Release 最新版本並自動安裝", "", lambda: self.check_for_updates_async(silent=False)),
-        ]
-        if self._candidates and self._mode == "gd":
-            commands.append(
-                PaletteCommand("將選取結果加入下載佇列", "把目前選取的搜尋曲目送入佇列", "", lambda: self._add_selected_to_gd_queue())
-            )
-        if self._gd_queue:
-            commands.append(
-                PaletteCommand("開始執行佇列下載", f"共 {len(self._gd_queue)} 筆任務紀錄", "", self._trigger_gd_queue_download)
-            )
-        CommandPaletteDialog(commands, palette=self._palette, parent=self).exec()
 
     # --- Theme, Icons, Adaptive Accent ---
 
@@ -809,105 +839,113 @@ class _ChromeMixin:
         static_key = (self._is_dark, self.settings.theme_preset, font_px)
         accent_key = (self._is_dark, self.settings.theme_preset, self._current_accent)
         theme_key = (self._is_dark, self.settings.theme_preset, self._current_accent, font_px)
-        if qapp is not None and theme_key != self._last_theme_key:
-            self._last_theme_key = theme_key
-            qapp.setPalette(build_qt_palette(pal))
-            if static_key != getattr(self, "_last_static_theme_key", None):
-                self._last_static_theme_key = static_key
-                qapp.setStyleSheet(
-                    get_static_base_qss(
+        was_visible = self.isVisible()
+        if was_visible:
+            self.setUpdatesEnabled(False)
+        try:
+            if theme_key != self._last_theme_key:
+                self._last_theme_key = theme_key
+                static_changed = static_key != getattr(self, "_last_static_theme_key", None)
+                if static_changed:
+                    self._last_static_theme_key = static_key
+                    qt_pal = build_qt_palette(pal)
+                    self.setPalette(qt_pal)
+                    QToolTip.setPalette(qt_pal)
+                    if was_visible:
+                        apply_windows_titlebar_theme(
+                            self,
+                            is_dark=self._is_dark,
+                            caption_hex=pal.chrome,
+                            text_hex=pal.text,
+                            border_hex=pal.hairline,
+                        )
+                self._last_accent_theme_key = accent_key
+                # Apply cached combined QSS strictly on MainWindow (avoiding QApplication.setStyleSheet's ~500ms global repolish)
+                self.setStyleSheet(
+                    compose_fast_theme_qss(
                         is_dark=self._is_dark,
+                        accent_hex=self._current_accent,
                         preset=self.settings.theme_preset,
                         base_font_px=font_px,
                     )
                 )
-                apply_windows_titlebar_theme(
-                    self,
-                    is_dark=self._is_dark,
-                    caption_hex=pal.chrome,
-                    text_hex=pal.text,
-                    border_hex=pal.hairline,
-                )
-            if accent_key != getattr(self, "_last_accent_theme_key", None):
-                self._last_accent_theme_key = accent_key
-                self.setStyleSheet(
-                    build_accent_overlay_qss(
-                        is_dark=self._is_dark,
-                        accent_hex=self._current_accent,
-                        preset=self.settings.theme_preset,
-                    )
-                )
 
-        self._two_line_delegate.set_palette_colors(
-            is_dark=self._is_dark,
-            muted_hex=pal.muted,
-            font_px=font_px,
-            accent_hex=pal.accent,
-            success_hex=pal.success,
-            warning_hex=pal.warning,
-            error_hex=pal.error,
-        )
-        self._progress_delegate.set_theme_colors(
-            accent_hex=pal.accent,
-            is_dark=self._is_dark,
-            success_hex=pal.success,
-            warning_hex=pal.warning,
-            error_hex=pal.error,
-        )
-        cap = getattr(self, "api_quota_capsule", None)
-        if cap is not None:
-            cap.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
-        qbar = getattr(self, "queue_stage_bar", None)
-        if qbar is not None:
-            qbar.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
-        for pbar in (getattr(self, "progress_bar", None), getattr(self, "status_progress_bar", None)):
-            if pbar is not None and hasattr(pbar, "set_theme_colors"):
-                pbar.set_theme_colors(fill_hex=pal.accent, is_dark=self._is_dark)
-        slider_track = pal.border if pal.is_dark else "#D1D5DB"
-        for sld in (getattr(self, "preview_slider", None), getattr(self, "preview_volume_slider", None)):
-            if sld is not None and hasattr(sld, "set_theme_colors"):
-                sld.set_theme_colors(
-                    fill_hex=pal.accent,
-                    track_hex=slider_track,
-                    ring_hex=pal.surface2,
-                    disabled_hex=pal.text_tertiary,
-                )
-        lview = getattr(self, "lyrics_view", None)
-        if lview is not None:
-            lview.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
-            lview.set_font_pixel_size(font_px)
-        lyr_font = self.lyrics_edit.font()
-        if lyr_font.pixelSize() != font_px:
-            lyr_font.setPixelSize(font_px)
-            self.lyrics_edit.setFont(lyr_font)
-
-        row_h = 56 if font_px >= 14 else 50
-        for tbl in (self.candidate_table, self.batch_table, self.queue_table):
-            if tbl.verticalHeader().defaultSectionSize() != row_h:
-                tbl.verticalHeader().setDefaultSectionSize(row_h)
-
-        skel_base = pal.surface2 if pal.is_dark else pal.hover
-        skel_hi = QColor(pal.border).lighter(135).name() if pal.is_dark else pal.bg
-        for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
-            wrap.set_skeleton_theme(
-                bg_hex=pal.bg,
-                base_hex=skel_base,
-                highlight_hex=skel_hi,
-                hairline_hex=pal.hairline,
+            self._two_line_delegate.set_palette_colors(
+                is_dark=self._is_dark,
+                muted_hex=pal.muted,
+                font_px=font_px,
+                accent_hex=pal.accent,
+                success_hex=pal.success,
+                warning_hex=pal.warning,
+                error_hex=pal.error,
             )
-            wrap.set_skeleton_row_height(row_h)
+            self._progress_delegate.set_theme_colors(
+                accent_hex=pal.accent,
+                is_dark=self._is_dark,
+                success_hex=pal.success,
+                warning_hex=pal.warning,
+                error_hex=pal.error,
+            )
+            cap = getattr(self, "api_quota_capsule", None)
+            if cap is not None:
+                cap.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
+            qbar = getattr(self, "queue_stage_bar", None)
+            if qbar is not None:
+                qbar.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
+            for pbar in (getattr(self, "progress_bar", None), getattr(self, "status_progress_bar", None)):
+                if pbar is not None and hasattr(pbar, "set_theme_colors"):
+                    pbar.set_theme_colors(fill_hex=pal.accent, is_dark=self._is_dark)
+            slider_track = pal.border if pal.is_dark else "#D1D5DB"
+            for sld in (getattr(self, "preview_slider", None), getattr(self, "preview_volume_slider", None)):
+                if sld is not None and hasattr(sld, "set_theme_colors"):
+                    sld.set_theme_colors(
+                        fill_hex=pal.accent,
+                        track_hex=slider_track,
+                        ring_hex=pal.surface2,
+                        disabled_hex=pal.text_tertiary,
+                    )
+            lview = getattr(self, "lyrics_view", None)
+            if lview is not None:
+                lview.set_theme_colors(is_dark=self._is_dark, accent_hex=pal.accent)
+                lview.set_font_pixel_size(font_px)
+            lyr_font = self.lyrics_edit.font()
+            if lyr_font.pixelSize() != font_px:
+                lyr_font.setPixelSize(font_px)
+                self.lyrics_edit.setFont(lyr_font)
 
-        for col_lay in self._table_col_layouts:
-            col_lay.refit(font_px=font_px)
+            row_h = 56 if font_px >= 14 else 50
+            for tbl in (self.candidate_table, self.batch_table, self.queue_table):
+                if tbl.verticalHeader().defaultSectionSize() != row_h:
+                    tbl.verticalHeader().setDefaultSectionSize(row_h)
 
-        self._refresh_icons(pal)
-        self._refresh_status_pills()
-        self._retheme_table_foregrounds(pal)
-        self.viewport_repaint_tables()
-        if self._last_highlighted_line is not None:
-            line = self._last_highlighted_line
-            self._last_highlighted_line = None
-            self._highlight_lyric_line(line)
+            skel_base = pal.surface2 if pal.is_dark else pal.hover
+            skel_hi = QColor(pal.border).lighter(135).name() if pal.is_dark else pal.bg
+            for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
+                wrap.set_skeleton_theme(
+                    bg_hex=pal.bg,
+                    base_hex=skel_base,
+                    highlight_hex=skel_hi,
+                    hairline_hex=pal.hairline,
+                )
+                wrap.set_skeleton_row_height(row_h)
+
+            prev_font_px = getattr(self, "_last_applied_font_px", None)
+            if font_px != prev_font_px:
+                self._last_applied_font_px = font_px
+                for col_lay in self._table_col_layouts:
+                    col_lay.refit(font_px=font_px)
+
+            self._refresh_icons(pal)
+            self._refresh_status_pills()
+            self._retheme_table_foregrounds(pal)
+            self.viewport_repaint_tables()
+            if self._last_highlighted_line is not None:
+                line = self._last_highlighted_line
+                self._last_highlighted_line = None
+                self._highlight_lyric_line(line)
+        finally:
+            if was_visible:
+                self.setUpdatesEnabled(True)
 
     def _retheme_table_foregrounds(self, pal: ThemePalette) -> None:
         muted = QColor(pal.muted)
@@ -926,7 +964,7 @@ class _ChromeMixin:
         for tbl in (self.candidate_table, self.batch_table, self.queue_table):
             tbl.viewport().update()
 
-    def _refresh_icons(self, pal: ThemePalette) -> None:
+    def _refresh_nav_icons(self, pal: ThemePalette) -> None:
         def _nav_color(active: bool) -> str:
             return pal.accent if active else pal.muted
 
@@ -934,12 +972,14 @@ class _ChromeMixin:
         self.local_mode_btn.set_icon("music", _nav_color(self._mode == "local"), size=20)
         self.batch_mode_btn.set_icon("folder", _nav_color(self._mode == "batch"), size=20)
         self.queue_mode_btn.set_icon("queue", _nav_color(self._mode == "queue"), size=20)
+
+    def _refresh_icons(self, pal: ThemePalette) -> None:
+        self._refresh_nav_icons(pal)
         self.settings_btn.set_icon("settings", pal.muted, size=20)
 
         primary_fg = accent_fg_hex(pal.accent)
-        insp_active = (self._mode != "queue") and (not self._inspector_hidden_by_user)
+        insp_active = not self._inspector_hidden_by_user
         self.sidebar_toggle_btn.setIcon(make_icon("sidebar", pal.text if self._sidebar_expanded else pal.muted, size=20))
-        self.cmd_palette_btn.setIcon(make_icon("terminal", pal.muted, size=18))
         self.view_toggle_btn.setIcon(make_icon("panel_right", pal.text if insp_active else pal.muted, size=18))
         self.pick_local_btn.setIcon(make_icon("file_audio", primary_fg, size=16))
         if hasattr(self, "gd_retry_btn"):
@@ -954,8 +994,7 @@ class _ChromeMixin:
         if hasattr(self, "_sync_queue_start_button"):
             self._sync_queue_start_button()
         else:
-            self.queue_view_start_btn.setIcon(make_icon("download", pal.muted, size=16))
-        self.queue_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
+            self.queue_view_start_btn.setIcon(make_icon("download", primary_fg, size=15))
         self.queue_clear_done_btn.setIcon(make_icon("broom", pal.muted, size=16))
         self.queue_clear_all_btn.setIcon(make_icon("trash", pal.muted, size=16))
         if hasattr(self, "footer_cancel_btn"):
@@ -968,6 +1007,10 @@ class _ChromeMixin:
             wrap.set_icon_color(pal.muted)
 
         self._refresh_preview_transport_icons()
+        if hasattr(self, "_refresh_cover_controls"):
+            self._refresh_cover_controls()
+        if hasattr(self, "_refresh_now_playing_bar"):
+            self._refresh_now_playing_bar()
         self._update_volume_icon()
         self._update_more_tags_icon()
         self.copy_url_btn.setIcon(make_icon("copy", pal.muted, size=14))

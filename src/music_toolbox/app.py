@@ -8,12 +8,10 @@ import sys
 import threading
 from pathlib import Path
 
-import certifi
 from PySide6.QtGui import QFont, QIcon, QPixmap
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QToolTip
 
 from .config import get_app_root, load_settings, resolve_app_icon_path
-from .image_ops import make_solid_image_bytes, validate_and_probe_image
 from .logging_setup import setup_logging
 from .single_instance import SingleInstanceGuard
 from .ui.main_window import MainWindow
@@ -27,8 +25,18 @@ from .ui.theme import (
 )
 from .ui.win_chrome import bring_window_to_front
 
-APP_QSS = build_app_qss(is_dark=False)
 _LAST_EXIT_HAD_LINGERING_WORKERS = False
+_CACHED_DEFAULT_APP_QSS: str | None = None
+
+
+def __getattr__(name: str) -> object:
+    """Provide legacy `APP_QSS` lazily without paying QSS build cost on app startup."""
+    global _CACHED_DEFAULT_APP_QSS
+    if name == "APP_QSS":
+        if _CACHED_DEFAULT_APP_QSS is None:
+            _CACHED_DEFAULT_APP_QSS = build_app_qss(is_dark=False)
+        return _CACHED_DEFAULT_APP_QSS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def exit_process_cleanly(code: int) -> None:
@@ -63,6 +71,8 @@ def _parse_smoke_args(args: list[str]) -> tuple[bool, Path | None]:
 def _verify_image_pipeline() -> bool:
     """Verify bundled pure-Qt JPEG/PNG image codecs and QPixmap loading inside frozen builds."""
     try:
+        from .image_ops import make_solid_image_bytes, validate_and_probe_image
+
         jpg_bytes = make_solid_image_bytes(64, 64, (220, 68, 55), fmt="JPEG", quality=90)
         png_bytes = make_solid_image_bytes(64, 64, (220, 68, 55), fmt="PNG")
         jpg_fmt, _, jw, jh = validate_and_probe_image(jpg_bytes)
@@ -109,8 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             app.setWindowIcon(QIcon(str(icon_path)))
 
         font = QFont("Microsoft JhengHei UI", 9)
-        if not font.exactMatch():
-            font = QFont("Segoe UI", 9)
+        font.setFamilies(["Microsoft JhengHei UI", "Segoe UI"])
         app.setFont(font)
 
         settings = load_settings()
@@ -125,18 +134,14 @@ def main(argv: list[str] | None = None) -> int:
             preset=settings.theme_preset,
             accent_hex=initial_accent,
         )
-        app.setPalette(build_qt_palette(initial_pal))
-        app.setStyleSheet(
-            build_app_qss(
-                is_dark=is_dark,
-                accent_hex=initial_accent,
-                preset=settings.theme_preset,
-                base_font_px=settings.ui_font_size,
-            )
-        )
+        qt_pal = build_qt_palette(initial_pal)
+        app.setPalette(qt_pal)
+        QToolTip.setPalette(qt_pal)
 
         win = MainWindow(settings=settings)
         if smoke:
+            import certifi
+
             cert_ok = Path(certifi.where()).is_file()
             root_dir = get_app_root()
             img_ok = _verify_image_pipeline()

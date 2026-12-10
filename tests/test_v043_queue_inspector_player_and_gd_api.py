@@ -1,0 +1,817 @@
+"""Tests for queue-preserved inspector, decoupled workers, hardened AudioPreviewPlayer + 5-track LRU cache, and GD 2026-12-12 API."""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import httpx
+from PySide6.QtWidgets import QApplication
+
+from music_toolbox.audio_player import AudioPreviewPlayer
+from music_toolbox.config import load_settings, save_settings
+from music_toolbox.gd_client import GDClient, RateLimiter, format_gd_error_message
+from music_toolbox.models import (
+    AppSettings,
+    AudioQualityInfo,
+    CloseBehavior,
+    GDQueueItem,
+    GDTrack,
+    LyricResult,
+    TrackBundle,
+)
+from music_toolbox.pipeline import MusicPipeline
+from music_toolbox.preview_cache import PreviewAudioCache
+from music_toolbox.ui.main_window import MainWindow
+from music_toolbox.ui.settings_dialog import SettingsDialog
+
+
+def _app() -> QApplication:
+    app = QApplication.instance()
+    return app if isinstance(app, QApplication) else QApplication([])
+
+
+def _fake_flac_header(bits: int = 24, sr: int = 96000) -> bytes:
+    """Build a minimal 42-byte FLAC STREAMINFO header for mock HTTP probing."""
+    # STREAMINFO block: 4B header + 10B min/max block+frame + 8B SR(20)|CH(3)|BPS(5)|SAMPLES(36) + 16B MD5
+    b18 = (sr >> 12) & 0xFF
+    b19 = (sr >> 4) & 0xFF
+    b20 = ((sr & 0x0F) << 4) | ((2 - 1) << 1) | (((bits - 1) >> 4) & 0x01)
+    total_samples = sr * 180
+    b21 = (((bits - 1) & 0x0F) << 4) | ((total_samples >> 32) & 0x0F)
+    rest = total_samples.to_bytes(5, "big")[1:]
+    streaminfo = bytes([0x00, 0x00, 0x00, 0x22]) + bytes(10) + bytes([b18, b19, b20, b21]) + rest + bytes(16)
+    return b"fLaC" + streaminfo
+
+
+def test_gd_2026_dual_window_rate_limiter_15m_ttl_playlist_and_error_messages(tmp_path: Path) -> None:
+    # 1. Dual-window limiter enforces both 10s burst (4) and 60s window (9)
+    rl = RateLimiter(min_interval_sec=0.0, max_per_window=9, window_sec=60.0, burst_max=4, burst_window_sec=10.0)
+    for _ in range(4):
+        rl.acquire(bucket="gd")
+    used, lim, cd = rl.get_status(bucket="gd")
+    assert used == 4 and lim == 9
+    assert 0.0 < cd <= 10.1
+    assert 0.0 < rl.next_release_sec(bucket="gd") <= 10.1
+
+    # 2. GDClient defaults to 15-minute (900s) URL TTL and parses live NetEase types=playlist JSON
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json={
+                "code": 200,
+                "playlist": {
+                    "id": 3778678,
+                    "name": "熱歌榜",
+                    "tracks": [
+                        {
+                            "id": 287398,
+                            "name": "我不難過",
+                            "ar": [{"id": 9272, "name": "孫燕姿"}],
+                            "al": {"id": 28539, "name": "未完成", "pic_str": "109951169724216323"},
+                        },
+                        {
+                            "id": 1472480890,
+                            "name": "群青",
+                            "ar": [{"id": 1, "name": "YOASOBI"}],
+                            "al": {"id": 2, "name": "THE BOOK", "pic": 109951165251958014},
+                        },
+                    ],
+                },
+            },
+            request=request,
+        )
+
+    api = httpx.Client(transport=httpx.MockTransport(handler))
+    client = GDClient(min_interval_sec=0.0, api_client=api, cdn_client=api, rate_limit_state_path=tmp_path / "rl.json")
+    try:
+        assert client.url_cache_ttl_sec == 900.0
+        tracks = client.fetch_playlist("https://music.163.com/#/playlist?id=3778678")
+        assert len(tracks) == 2
+        assert seen[0]["types"] == "playlist"
+        assert seen[0]["source"] == "netease"
+        assert seen[0]["id"] == "3778678"
+        assert tracks[0].id == "287398"
+        assert tracks[0].artists == ["孫燕姿"]
+        assert tracks[0].album == "未完成"
+        assert tracks[0].pic_id == "109951169724216323"
+        assert tracks[1].pic_id == "109951165251958014"
+    finally:
+        client.close()
+
+    # 3. Error messages match 2026-12-12 status code semantics (429 / 503 / 400 detail)
+    req = httpx.Request("GET", "https://music-api.gdstudio.xyz/api.php")
+    msg503, rsn503, code503, _ = format_gd_error_message(
+        httpx.HTTPStatusError("503", request=req, response=httpx.Response(503, request=req))
+    )
+    assert code503 == 503 and "繁忙" in msg503 and "繁忙" in rsn503
+
+    msg400, rsn400, code400, host400 = format_gd_error_message(
+        httpx.HTTPStatusError(
+            "400",
+            request=req,
+            response=httpx.Response(400, json={"detail": "Value of `source` is not supported."}, request=req),
+        )
+    )
+    assert code400 == 400 and not host400 and "未開放" in msg400 and rsn400 == "音源未開放"
+
+
+def test_smart_probe_mode_15m_bundle_cache_and_settings_persistence(tmp_path: Path, monkeypatch) -> None:
+    _app()
+    # Persist gd_probe_mode cleanly
+    cfg_path = tmp_path / "settings.json"
+    save_settings(AppSettings(output_dir=str(tmp_path / "out"), gd_probe_mode="selected_only"), path=cfg_path)
+    reloaded = load_settings(path=cfg_path)
+    assert reloaded.gd_probe_mode == "selected_only"
+
+    dlg = SettingsDialog(reloaded)
+    try:
+        assert dlg.gd_probe_mode_combo.currentData() == "selected_only"
+        idx_all = dlg.gd_probe_mode_combo.findData("all")
+        dlg.gd_probe_mode_combo.setCurrentIndex(idx_all)
+        assert dlg.result_settings().gd_probe_mode == "all"
+    finally:
+        dlg.close()
+
+    # Smart probing hits on first valid source (1 url call) vs all mode (2 url calls), and bundle cache avoids repeat hits
+    hdr16 = _fake_flac_header(bits=16, sr=44100)
+    hdr24 = _fake_flac_header(bits=24, sr=96000)
+    url_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "music-api.gdstudio.xyz" in str(request.url):
+            t = request.url.params.get("types")
+            src = request.url.params.get("source")
+            if t == "url":
+                url_calls.append(str(src))
+                return httpx.Response(
+                    200,
+                    json={"url": f"https://cdn.example/{src}.flac", "br": 999, "size": 30_000_000},
+                    request=request,
+                )
+            if t == "pic":
+                return httpx.Response(200, json={"url": ""}, request=request)
+            return httpx.Response(200, json={}, request=request)
+        if "joox.flac" in str(request.url):
+            return httpx.Response(
+                206,
+                content=hdr16,
+                headers={"Content-Type": "audio/flac", "Content-Range": f"bytes 0-{len(hdr16) - 1}/30000000"},
+                request=request,
+            )
+        return httpx.Response(
+            206,
+            content=hdr24,
+            headers={"Content-Type": "audio/flac", "Content-Range": f"bytes 0-{len(hdr24) - 1}/50000000"},
+            request=request,
+        )
+
+    api = httpx.Client(transport=httpx.MockTransport(handler))
+    client = GDClient(min_interval_sec=0.0, api_client=api, cdn_client=api, rate_limit_state_path=tmp_path / "rl2.json")
+    t_joox = GDTrack(id="j1", name="群青", artists=["YOASOBI"], album="THE BOOK", pic_id="", lyric_id="j1", source="joox")
+    t_ne = GDTrack(id="n1", name="群青", artists=["YOASOBI"], album="THE BOOK", pic_id="", lyric_id="n1", source="netease")
+    try:
+        pipe = MusicPipeline(settings=AppSettings(output_dir=str(tmp_path / "out"), gd_probe_mode="smart"), gd_client=client)
+        # smart + non-strict: joox hits non-downgraded 16-bit FLAC -> skips probing netease!
+        best, probed, _ = pipe.resolve_best_version(t_joox, [t_joox, t_ne], strict_24bit=False)
+        assert best.source == "joox"
+        assert len(probed) == 1
+        assert url_calls == ["joox"]
+
+        # smart + strict_24bit=True: joox is only 16-bit -> automatically probes netease and upgrades to 24-bit!
+        best_strict, probed_strict, _ = pipe.resolve_best_version(t_joox, [t_joox, t_ne], strict_24bit=True)
+        assert best_strict.source == "netease"
+        assert len(probed_strict) == 2
+        assert url_calls == ["joox", "netease"]
+
+        # Bundle cache hits on second prepare_gd_bundle call with zero extra lyric/GD calls
+        lyr_calls: list[int] = []
+        fake_lyr = LyricResult(text="[00:01.000]test\n", source_label="test", raw_source="lddc", is_verbatim=False)
+
+        def _fake_lyrics(*_a, **_kw):
+            lyr_calls.append(1)
+            return fake_lyr, [fake_lyr]
+
+        monkeypatch.setattr("music_toolbox.pipeline.fetch_best_lyrics", _fake_lyrics)
+        b1 = pipe.prepare_gd_bundle(t_joox, [t_joox, t_ne])
+        b2 = pipe.prepare_gd_bundle(t_joox, [t_joox, t_ne])
+        assert b1.selected_track.id == b2.selected_track.id
+        assert len(lyr_calls) == 1
+    finally:
+        client.close()
+
+
+def test_preview_audio_cache_lru_5_eviction_and_export_reuse(tmp_path: Path, monkeypatch) -> None:
+    cache = PreviewAudioCache(cache_dir=tmp_path / "prev_cache", max_entries=5)
+    try:
+        paths: dict[str, Path] = {}
+        for i in range(6):
+            p = cache.cache_dir / f"track_{i}.flac"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"fLaC" + bytes([i]) * 64)
+            key = PreviewAudioCache.make_key("netease", str(i), 999)
+            if i == 0:
+                # Protect track 0 temporarily; track 1 should be evicted instead when 6th arrives
+                cache.set_protected_path(p)
+            cache.put_existing(key, p)
+            paths[key] = p
+
+        assert len(cache) == 5
+        assert cache.get(PreviewAudioCache.make_key("netease", "0", 999)) is not None
+        assert cache.get(PreviewAudioCache.make_key("netease", "1", 999)) is None
+
+        # Clear removes remaining files cleanly
+        cache.set_protected_path(None)
+        cache.clear()
+        assert len(cache) == 0
+    finally:
+        cache.clear(close=True)
+
+    # export_bundle reuses pre_downloaded_path without hitting gd_client.download_audio
+    cached_wav = tmp_path / "cached.wav"
+    import struct
+    import wave
+
+    with wave.open(str(cached_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(struct.pack("<hh", 0, 0) * 1000)
+
+    client = GDClient(min_interval_sec=0.0, rate_limit_state_path=tmp_path / "rl3.json")
+    dl_called: list[str] = []
+    monkeypatch.setattr(client, "download_audio", lambda *a, **kw: dl_called.append("dl"))
+    pipe = MusicPipeline(settings=AppSettings(output_dir=str(tmp_path / "out")), gd_client=client)
+    try:
+        tr = GDTrack(
+            id="99",
+            name="CachedSong",
+            artists=["Artist"],
+            album="Album",
+            pic_id="",
+            lyric_id="99",
+            source="netease",
+            audio_url="https://cdn.example/99.wav",
+            quality=AudioQualityInfo(is_flac=False, extension=".wav", mime_type="audio/wav", duration_sec=1.0),
+        )
+        out = pipe.export_bundle(
+            TrackBundle(selected_track=tr),
+            title="CachedSong",
+            artist="Artist",
+            album="Album",
+            lyrics="",
+            cover=None,
+            pre_downloaded_path=cached_wav,
+        )
+        assert out.is_file()
+        assert dl_called == []
+    finally:
+        client.close()
+
+
+def test_audio_player_seek_coalesce_getpos_failure_and_midstream_drop(monkeypatch) -> None:
+    if sys.platform != "win32":
+        return
+    from music_toolbox import audio_player as ap_mod
+
+    app = _app()
+    setpos_targets: list[float] = []
+    poll_phase = {"step": 0}
+
+    class _FakeMfplay:
+        def MFPCreateMediaPlayer(self, _src, _auto, _opts, _cb, _hwnd, out_ptr):
+            out_ptr._obj.value = 0xBEEF
+            return 0
+
+    def _fake_vcall(_ptr, slot, _restype, _argtypes, *args):
+        if slot == ap_mod._SLOT_GET_STATE and args:
+            # Phase 0-3: PLAYING, Phase >=4: unexpected mid-track STOPPED
+            args[0]._obj.value = ap_mod._MFP_STATE_STOPPED if poll_phase["step"] >= 4 else ap_mod._MFP_STATE_PLAYING
+            return 0
+        if slot == ap_mod._SLOT_GET_DURATION and args:
+            pv = args[1]._obj
+            pv.vt = ap_mod._VT_I8
+            pv.hVal = int(180.0 * 1e7)
+            return 0
+        if slot == ap_mod._SLOT_GET_POSITION and args:
+            poll_phase["step"] += 1
+            if poll_phase["step"] == 2:
+                return -2147467259  # E_FAIL transient GetPosition error -> must NOT emit 0.0!
+            pv = args[1]._obj
+            pv.vt = ap_mod._VT_I8
+            pv.hVal = int(40.0 * 1e7)
+            return 0
+        if slot == ap_mod._SLOT_SET_POSITION and args:
+            setpos_targets.append(round(args[1]._obj.hVal / 1e7, 2))
+            return 0
+        return 0
+
+    monkeypatch.setattr(AudioPreviewPlayer, "is_available", classmethod(lambda cls: True))
+    monkeypatch.setattr(AudioPreviewPlayer, "has_audio_output_device", classmethod(lambda cls: True))
+    monkeypatch.setattr(AudioPreviewPlayer, "_mfplay_lib", _FakeMfplay())
+    monkeypatch.setattr(ap_mod, "_vcall", _fake_vcall)
+
+    player = AudioPreviewPlayer(loading_timeout_sec=2.0, stall_timeout_sec=5.0)
+    positions: list[float] = []
+    ended: list[bool] = []
+    stalled: list[float] = []
+    player.position_changed.connect(lambda p, _d: positions.append(p))
+    player.playback_ended.connect(lambda: ended.append(True))
+    player.stream_stalled.connect(stalled.append)
+    try:
+        player.play("https://cdn.example/stream.flac", mute=True)
+        deadline = time.monotonic() + 3.0
+        while not stalled and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        # Transient GetPosition E_FAIL never emitted 0.0, and mid-track drop at 40s/180s emitted stream_stalled (not playback_ended)
+        assert 0.0 not in positions
+        assert ended == []
+        assert stalled and stalled[0] >= 39.0
+    finally:
+        player.close()
+
+
+def test_queue_preserves_right_inspector_global_single_play_and_parallel_workers(tmp_path: Path, monkeypatch) -> None:
+    app = _app()
+    settings = AppSettings(
+        output_dir=str(tmp_path / "out"),
+        close_behavior=CloseBehavior.EXIT,
+        check_update_on_startup=False,
+    )
+    pipe = MusicPipeline(
+        settings=settings,
+        gd_client=GDClient(min_interval_sec=0.0, rate_limit_state_path=tmp_path / "rl_win.json"),
+    )
+    win = MainWindow(
+        settings=settings,
+        pipeline=pipe,
+        settings_path=tmp_path / "settings.json",
+        tasks_path=tmp_path / "tasks.json",
+    )
+    try:
+        win.resize(1280, 820)
+        win.show()
+        app.processEvents()
+
+        # 1. Start playing a track in GD mode; switching to Queue preserves right inspector & NEVER calls stop()
+        stop_calls: list[int] = []
+        played_targets: list[str] = []
+        monkeypatch.setattr(win.audio_player, "stop", lambda: stop_calls.append(1))
+        monkeypatch.setattr(win.audio_player, "stop_sync", lambda *a, **kw: stop_calls.append(2))
+
+        def _fake_play(src: str, **_kw):
+            played_targets.append(src)
+            win.audio_player._state = "playing"
+            win.audio_player._current_source = src
+
+        monkeypatch.setattr(win.audio_player, "play", _fake_play)
+        monkeypatch.setattr(win.preview_cache, "prefetch_async", lambda *a, **kw: None)
+
+        win.set_mode("gd")
+        win.title_edit.setText("群青")
+        win._update_preview_source("https://cdn.example/gunjou.flac", 240.0, cache_key="netease:1:999")
+        win._toggle_preview_play()
+        assert played_targets == ["https://cdn.example/gunjou.flac"]
+        win._on_preview_position_changed(45.5, 240.0)
+        assert win.preview_elapsed_label.text() == "00:45.50"
+
+        # Switch to queue: inspector stays visible with 群青, playback NOT stopped, elapsed preserved!
+        win.set_mode("queue")
+        app.processEvents()
+        assert win.inspector_pane.isVisible() is True
+        assert win.title_edit.text() == "群青"
+        assert stop_calls == []
+        assert win.preview_elapsed_label.text() == "00:45.50"
+
+        # Switch back to GD: still playing smoothly with zero stop calls
+        win.set_mode("gd")
+        app.processEvents()
+        assert stop_calls == []
+        assert win.preview_elapsed_label.text() == "00:45.50"
+
+        # 2. Global single-track playback: repeat-one uses 5-track local cache when present (zero remote re-request)
+        cached_file = tmp_path / "cached_gunjou.flac"
+        cached_file.write_bytes(b"fLaC" + b"\x00" * 64)
+        win.preview_cache.put_existing("netease:1:999", cached_file)
+        win._preview_repeat = "one"
+        win._on_preview_playback_ended()
+        assert played_targets[-1] == str(cached_file)
+
+        # Switching to Local tab does NOT stop playing track; clicking play on Local switches the single global player
+        win.set_mode("local")
+        app.processEvents()
+        assert stop_calls == []
+        win._update_preview_source(str(tmp_path / "local.wav"), 120.0)
+        assert win.preview_play_btn.toolTip() == "播放"  # displayed track != currently playing GD track
+        win._toggle_preview_play()
+        assert played_targets[-1] == str(tmp_path / "local.wav")
+        assert win._playing_source == str(tmp_path / "local.wav")
+
+        # 3. Decoupled workers: running a queue download AND a GD search concurrently does NOT cancel either one!
+        q_started = threading.Event()
+        q_release = threading.Event()
+        fg_started = threading.Event()
+        fg_release = threading.Event()
+        done_tags: list[str] = []
+
+        def _q_job(cancel_event=None):
+            q_started.set()
+            q_release.wait(timeout=2.0)
+            assert cancel_event is None or not cancel_event.is_set()
+            return (1, 0)
+
+        def _fg_job(cancel_event=None):
+            fg_started.set()
+            fg_release.wait(timeout=2.0)
+            assert cancel_event is None or not cancel_event.is_set()
+            return "search_ok"
+
+        win._gd_queue.append(
+            GDQueueItem(track=GDTrack(id="q1", name="Q", artists=["A"], album="", pic_id="", lyric_id="", source="netease"))
+        )
+        win._launch_worker(
+            _q_job,
+            on_success=lambda _r: done_tags.append("queue"),
+            status_text="佇列中",
+            use_cancel_callback=True,
+            is_queue_job=True,
+            job_kind="queue",
+        )
+        assert q_started.wait(timeout=2.0)
+        assert stop_calls == []  # Starting remote queue download never stops preview playback
+
+        win._launch_worker(
+            _fg_job,
+            on_success=lambda _r: done_tags.append("fg"),
+            status_text="搜尋中",
+            use_cancel_callback=True,
+        )
+        assert fg_started.wait(timeout=2.0)
+        assert win._workers.is_active_queue_job is True
+        assert win._workers.is_foreground_busy() is True
+
+        q_release.set()
+        fg_release.set()
+        deadline = time.monotonic() + 3.0
+        while len(done_tags) < 2 and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert set(done_tags) == {"queue", "fg"}
+    finally:
+        win._quit_completely()
+
+
+def test_preview_cache_close_joins_prefetch_removes_part_and_dir_and_queue_reuses_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import struct
+    import wave
+
+    # 1. Closing cache while prefetch is actively writing a .part file joins cleanly and removes both .part and folder
+    cdir = tmp_path / "clean_prev_cache"
+    cache = PreviewAudioCache(cache_dir=cdir, max_entries=5)
+    started = threading.Event()
+
+    def _slow_dl(_url: str, dest: Path, cancel_event: threading.Event | None = None) -> Path:
+        part = dest.with_name(dest.name + ".part")
+        with part.open("wb") as fh:
+            fh.write(b"partial-audio-data")
+            fh.flush()
+            started.set()
+            while cancel_event is not None and not cancel_event.is_set():
+                time.sleep(0.01)
+        part.unlink(missing_ok=True)
+        raise RuntimeError("cancelled")
+
+    cache.prefetch_async("netease:77:999", "https://cdn.example/77.flac", ".flac", _slow_dl)
+    assert started.wait(timeout=2.0)
+    cache.clear(close=True, join_timeout=2.0)
+    assert not cdir.exists()
+
+    # 2. run_gd_queue_export reuses cached preview audio without calling gd_client.download_audio
+    q_cache = PreviewAudioCache(cache_dir=tmp_path / "q_prev_cache", max_entries=5)
+    try:
+        cached_wav = q_cache.cache_dir / "q99.wav"
+        cached_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(cached_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(44100)
+            wf.writeframes(struct.pack("<hh", 0, 0) * 1000)
+        q_cache.put_existing(PreviewAudioCache.make_key("netease", "99", 999), cached_wav)
+
+        client = GDClient(min_interval_sec=0.0, rate_limit_state_path=tmp_path / "rl_q.json")
+        dl_calls: list[str] = []
+        monkeypatch.setattr(client, "download_audio", lambda *a, **kw: dl_calls.append("dl"))
+        pipe = MusicPipeline(settings=AppSettings(output_dir=str(tmp_path / "out")), gd_client=client)
+        try:
+            tr = GDTrack(
+                id="99",
+                name="QueueCached",
+                artists=["Artist"],
+                album="Alb",
+                pic_id="",
+                lyric_id="99",
+                source="netease",
+                audio_url="https://cdn.example/99.wav",
+                quality=AudioQualityInfo(is_flac=False, extension=".wav", duration_sec=1.0),
+            )
+            fake_bundle = TrackBundle(selected_track=tr, probed_counterparts=[tr])
+            monkeypatch.setattr(pipe, "prepare_gd_bundle", lambda *a, **kw: fake_bundle)
+
+            q_item = GDQueueItem(track=tr, candidates=[tr])
+            ok, failed = pipe.run_gd_queue_export(
+                [q_item],
+                preview_cache_lookup=lambda t, br: q_cache.get(PreviewAudioCache.make_key(t.source, t.id, br)),
+            )
+            assert (ok, failed) == (1, 0)
+            assert dl_calls == []
+            assert q_item.output_path is not None and q_item.output_path.is_file()
+        finally:
+            client.close()
+    finally:
+        q_cache.clear(close=True)
+
+
+def test_public_cover_priority_netease_then_itunes_then_gd_fallback_and_ui_switcher(tmp_path: Path) -> None:
+    from music_toolbox.image_ops import make_solid_image_bytes
+    from music_toolbox.models import CoverArt
+
+    ne_jpg = make_solid_image_bytes(400, 400, (20, 60, 200), fmt="JPEG")
+    it_jpg = make_solid_image_bytes(400, 400, (200, 60, 40), fmt="JPEG")
+    gd_jpg = make_solid_image_bytes(400, 400, (40, 180, 90), fmt="JPEG")
+    custom_jpg = make_solid_image_bytes(400, 400, (180, 140, 20), fmt="JPEG")
+
+    # 1. Both NetEase public & iTunes public succeed -> NetEase prioritized first, iTunes second, ZERO GD pic calls!
+    gd_pic_calls: list[str] = []
+
+    def handler_public_ok(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "music-api.gdstudio.xyz" in url:
+            if request.url.params.get("types") == "pic":
+                gd_pic_calls.append(url)
+            return httpx.Response(200, json={"url": "https://cdn.example/gd.jpg"}, request=request)
+        if "music.163.com/api/song/detail" in url:
+            return httpx.Response(
+                200,
+                json={"songs": [{"id": 1472480890, "album": {"picUrl": "https://p1.music.126.net/ne_orig.jpg"}}]},
+                request=request,
+            )
+        if "itunes.apple.com/search" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackName": "群青",
+                            "artistName": "YOASOBI",
+                            "collectionName": "THE BOOK",
+                            "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        if "p1.music.126.net" in url:
+            return httpx.Response(200, content=ne_jpg, headers={"Content-Type": "image/jpeg"}, request=request)
+        if "mzstatic.com" in url:
+            return httpx.Response(200, content=it_jpg, headers={"Content-Type": "image/jpeg"}, request=request)
+        return httpx.Response(404, request=request)
+
+    api = httpx.Client(transport=httpx.MockTransport(handler_public_ok))
+    client = GDClient(min_interval_sec=0.0, api_client=api, cdn_client=api, rate_limit_state_path=tmp_path / "rl_c1.json")
+    t_ne = GDTrack(id="1472480890", name="群青", artists=["YOASOBI"], album="THE BOOK", pic_id="p1", lyric_id="1", source="netease")
+    try:
+        covers = client.fetch_cover_candidates(t_ne)
+        assert [c.source_label for c in covers] == ["網易雲", "iTunes"]
+        assert gd_pic_calls == []
+    finally:
+        client.close()
+
+    # 2. Both public hosts fail -> falls back to GD API types=pic
+    def handler_public_fail(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "music-api.gdstudio.xyz" in url:
+            if request.url.params.get("types") == "pic":
+                gd_pic_calls.append(url)
+            return httpx.Response(200, json={"url": "https://cdn.example/gd.jpg"}, request=request)
+        if "cdn.example/gd.jpg" in url:
+            return httpx.Response(200, content=gd_jpg, headers={"Content-Type": "image/jpeg"}, request=request)
+        return httpx.Response(503, request=request)
+
+    api2 = httpx.Client(transport=httpx.MockTransport(handler_public_fail))
+    client2 = GDClient(min_interval_sec=0.0, api_client=api2, cdn_client=api2, rate_limit_state_path=tmp_path / "rl_c2.json")
+    try:
+        fb_covers = client2.fetch_cover_candidates(t_ne)
+        assert len(fb_covers) == 1
+        assert fb_covers[0].source_label == "GD · 網易雲"
+        assert len(gd_pic_calls) == 1
+    finally:
+        client2.close()
+
+    # 3. UI switcher: top source badge, left/right arrows, custom dropped cover ("自訂"), and queue selected_cover sync
+    app = _app()
+    settings = AppSettings(output_dir=str(tmp_path / "out"), close_behavior=CloseBehavior.EXIT, check_update_on_startup=False)
+    win = MainWindow(settings=settings, settings_path=tmp_path / "s.json", tasks_path=tmp_path / "t.json")
+    win.show()
+    app.processEvents()
+    try:
+        c_ne = CoverArt(data=ne_jpg, mime="image/jpeg", width=400, height=400, source_label="網易雲")
+        c_it = CoverArt(data=it_jpg, mime="image/jpeg", width=400, height=400, source_label="iTunes")
+        bundle = TrackBundle(selected_track=t_ne, cover=c_ne, cover_candidates=[c_ne, c_it])
+        win.set_mode("gd")
+        win.populate_candidates([t_ne])
+        win.apply_bundle_to_ui(bundle)
+        app.processEvents()
+
+        assert win.cover_source_badge.isVisibleTo(win)
+        assert win.cover_source_badge.text() == "網易雲 1/2"
+        assert win.cover_prev_btn.isEnabled() and win.cover_next_btn.isEnabled()
+
+        # Switch right -> selects iTunes and updates bundle.cover for export/queue
+        win.cover_next_btn.click()
+        assert win.cover_source_badge.text() == "iTunes 2/2"
+        assert win._current_cover is c_it
+        assert win._current_bundle is not None and win._current_bundle.cover is c_it
+
+        # Adding currently inspected track to queue carries chosen cover
+        win._add_tracks_to_gd_queue([t_ne])
+        assert win._gd_queue[0].selected_cover is c_it
+
+        # Dropping a local custom image tags it as 自訂 while keeping NetEase & iTunes switchable
+        custom_file = tmp_path / "my_cover.jpg"
+        custom_file.write_bytes(custom_jpg)
+        win._apply_dropped_cover_file(custom_file)
+        assert win._current_cover is not None and win._current_cover.source_label == "自訂"
+        assert win.cover_source_badge.text() == "自訂 1/3"
+        win.cover_next_btn.click()
+        assert win.cover_source_badge.text() == "網易雲 2/3"
+    finally:
+        win._quit_completely()
+
+
+def test_status_bar_now_playing_quick_controls_and_per_page_footer_decluttering(tmp_path: Path, monkeypatch) -> None:
+    app = _app()
+    settings = AppSettings(output_dir=str(tmp_path / "out"), close_behavior=CloseBehavior.EXIT, check_update_on_startup=False)
+    win = MainWindow(settings=settings, settings_path=tmp_path / "s.json", tasks_path=tmp_path / "t.json")
+    win.show()
+    app.processEvents()
+    try:
+        # 1. Queue download execution controls live in bottom-right queue_footer; list management stays in top toolbar
+        assert win.queue_footer.isAncestorOf(win.queue_view_start_btn)
+        assert win.queue_footer.isAncestorOf(win.queue_retry_failed_btn)
+        assert win.mode_stack.isAncestorOf(win.queue_clear_done_btn)
+        assert win.mode_stack.isAncestorOf(win.queue_clear_all_btn)
+        assert not win.queue_clear_btn.isVisibleTo(win)
+
+        win.set_mode("queue")
+        app.processEvents()
+        # No duplicate start/status inside right inspector footer while on Queue page
+        assert not win.queue_start_btn.isVisibleTo(win)
+        assert not win.queue_status_label.isVisibleTo(win)
+
+        # 2. Status bar Now Playing quick controls appear on play, toggle pause/resume, and stop cleanly
+        assert not win.now_playing_wrap.isVisibleTo(win)
+
+        def _fake_play(src: str, **_kw) -> None:
+            win.audio_player._state = "playing"
+            win.audio_player._current_source = src
+            win._on_preview_state_changed("playing")
+
+        def _fake_pause() -> None:
+            win.audio_player._state = "paused"
+            win._on_preview_state_changed("paused")
+
+        def _fake_resume() -> None:
+            win.audio_player._state = "playing"
+            win._on_preview_state_changed("playing")
+
+        def _fake_stop() -> None:
+            win.audio_player._state = "stopped"
+            win._on_preview_state_changed("stopped")
+
+        monkeypatch.setattr(win.audio_player, "play", _fake_play)
+        monkeypatch.setattr(win.audio_player, "pause", _fake_pause)
+        monkeypatch.setattr(win.audio_player, "resume", _fake_resume)
+        monkeypatch.setattr(win.audio_player, "stop", _fake_stop)
+
+        win.set_mode("gd")
+        t1 = GDTrack(
+            id="1",
+            name="群青",
+            artists=["YOASOBI"],
+            album="THE BOOK",
+            pic_id="",
+            lyric_id="1",
+            source="netease",
+            audio_url="https://cdn.example/gunjou.flac",
+            quality=AudioQualityInfo(is_flac=True, bits_per_sample=24, sample_rate_hz=96000, duration_sec=240.0),
+        )
+        win.populate_candidates([t1])
+        win.apply_bundle_to_ui(TrackBundle(selected_track=t1))
+        win._toggle_preview_play()
+        app.processEvents()
+
+        assert win.now_playing_wrap.isVisibleTo(win)
+        assert win.now_playing_label_btn.text() == "群青 - YOASOBI"
+        assert "♪" not in win.now_playing_label_btn.text()
+        assert "⏸" not in win.now_playing_label_btn.text()
+        assert win.now_playing_toggle_btn.objectName() == "MiniPreviewPlayBtn"
+        assert not hasattr(win, "now_playing_stop_btn")
+        assert win.now_playing_label_btn.x() < win.now_playing_toggle_btn.x() < win.now_playing_repeat_btn.x()
+
+        # Pause and resume directly from status bar without horizontal jumping (fixed width)
+        w_before = win.now_playing_label_btn.width()
+        x_toggle_before = win.now_playing_toggle_btn.x()
+        win.now_playing_toggle_btn.click()
+        app.processEvents()
+        assert win.audio_player.state == "paused"
+        assert win.now_playing_label_btn.text() == "群青 - YOASOBI"
+        assert win.now_playing_label_btn.width() == w_before
+        assert win.now_playing_toggle_btn.x() == x_toggle_before
+        win.now_playing_toggle_btn.click()
+        assert win.audio_player.state == "playing"
+
+        # Bottom repeat button cycles repeat modes in sync with inspector repeat button
+        assert win._preview_repeat == "off"
+        win.now_playing_repeat_btn.click()
+        assert win._preview_repeat == "all" and win.now_playing_repeat_btn.isChecked()
+        win.now_playing_repeat_btn.click()
+        assert win._preview_repeat == "one" and win.preview_repeat_btn.isChecked()
+        win.now_playing_repeat_btn.click()
+        assert win._preview_repeat == "off" and not win.now_playing_repeat_btn.isChecked()
+
+        # Long title triggers looping marquee overflow without resizing or jumping buttons
+        win.now_playing_label_btn.setText("Very Long Song Title That Smoothly Loops Across The Status Bar - Artist Name")
+        assert win.now_playing_label_btn.is_overflowing is True
+        assert win.now_playing_label_btn.width() == w_before
+
+        # Stopping playback hides the status bar quick controls cleanly
+        win.audio_player.stop()
+        assert win.audio_player.state == "stopped"
+        assert not win.now_playing_wrap.isVisibleTo(win)
+
+        # 3. Search history popup matches search box width exactly, and clicking outside clears search focus
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        win._save_persisted_settings(search_history=["YOASOBI 群青", "米津玄師 Lemon"])
+        win.search_input.setFocus()
+        win._refresh_search_history_popup(win.gd_search_box, filter_text=False)
+        app.processEvents()
+        assert win.search_history_popup.isVisible()
+        assert win.search_history_popup.width() == win.gd_search_box.width()
+
+        # Simulate mouse press on empty/non-focusable status_label outside the search box
+        outside_ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(4.0, 4.0),
+            QPointF(win.status_label.mapToGlobal(win.status_label.rect().topLeft())),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win.status_label, outside_ev)
+        app.processEvents()
+        assert not win.search_input.hasFocus()
+        assert not win.search_history_popup.isVisible()
+
+        # 4. Command palette removed cleanly (no button, no Ctrl+K shortcut) and SearchHistoryList stays borderless
+        from PySide6.QtGui import QKeySequence, QShortcut
+        from music_toolbox.ui.theme import build_app_qss
+
+        assert not hasattr(win, "cmd_palette_btn")
+        assert not hasattr(win, "open_command_palette")
+        assert [sc for sc in win.findChildren(QShortcut) if sc.key() == QKeySequence("Ctrl+K")] == []
+        qss_dark = build_app_qss(is_dark=True, accent_hex="#0A84FF")
+        assert "QListWidget#LyricsPreviewList, QListWidget#SearchHistoryList { border: none;" in qss_dark
+
+        # 5. GDClient defers HTTP/2 client instantiation until first network access, and tray sleep trims bundle cache
+        lazy_client = GDClient(min_interval_sec=0.0, rate_limit_state_path=tmp_path / "rl_lazy.json")
+        try:
+            assert lazy_client._api_client is None
+            assert lazy_client._cdn_client is None
+            assert lazy_client.api_client is not None
+        finally:
+            lazy_client.close()
+
+        from music_toolbox.models import CoverArt
+
+        stale_bundle = TrackBundle(selected_track=t1, cover=CoverArt(data=b"abc", mime="image/jpeg", width=10, height=10))
+        win.pipeline._bundle_cache_set(("k1",), stale_bundle)
+        win.hide()
+        app.processEvents()
+        sleep_stats = win._enter_tray_deep_sleep()
+        assert sleep_stats["dropped_bundles"] >= 1
+        assert len(win.pipeline._bundle_cache) == 0
+    finally:
+        win._quit_completely()

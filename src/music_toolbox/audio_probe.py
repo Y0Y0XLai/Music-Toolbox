@@ -7,13 +7,10 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import httpx
-from mutagen import File as MutagenFile
-
 from .models import AudioQualityInfo
 
 if TYPE_CHECKING:
-    pass
+    import httpx
 
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+\d+-\d+/(\d+|\*)")
 _TRACK_NUM_PREFIX_RE = re.compile(r"^\s*\d{1,3}\s*[._-]\s+(?=\S)")
@@ -238,6 +235,8 @@ def read_local_audio_info(path: Path) -> tuple[AudioQualityInfo, dict[str, str]]
         raw_head = fh.read(128)
 
     flac_info = parse_flac_streaminfo(raw_head)
+    from mutagen import File as MutagenFile
+
     audio = MutagenFile(path)
 
     if audio is None:

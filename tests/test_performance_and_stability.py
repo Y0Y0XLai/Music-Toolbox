@@ -273,14 +273,14 @@ def test_worker_retirement_queue_guard_soft_wrap_highlight_and_batch_non_clobber
             def wait(self, _ms: int = 0) -> bool:
                 return True
 
-        win._workers.active_worker = _RunningStub()
+        win._workers.queue_worker = _RunningStub()
         win._workers._queue_job_seq = 1
         win._remove_queue_row(0)
         win._move_queue_row(0, 1)
         win._clear_gd_queue()
         assert len(win._gd_queue) == 2
         assert win._gd_queue[0] is q1
-        win._workers.active_worker = None
+        win._workers.queue_worker = None
         win._workers._queue_job_seq = None
 
         # 4. Delegate respects 14px comfortable UI font size
@@ -954,7 +954,6 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
     from music_toolbox.ui.settings_dialog import SettingsDialog
     from music_toolbox.ui.widgets import (
         ROLE_ICON_COLOR,
-        CommandPaletteDialog,
         ThemedDialog,
     )
 
@@ -1004,14 +1003,13 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
     assert seen_brs == [320]
     pipe.close()
 
-    # 3. All 6 modal dialogs share a single ThemedDialog base class
+    # 3. All 5 modal dialogs share a single ThemedDialog base class
     for dlg_cls in (
         CoverLightboxDialog,
         UpdateDialog,
         CloseConfirmDialog,
         GDCustomSourceDialog,
         SettingsDialog,
-        CommandPaletteDialog,
     ):
         assert issubclass(dlg_cls, ThemedDialog)
 

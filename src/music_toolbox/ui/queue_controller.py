@@ -7,11 +7,12 @@ from typing import Any
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 
-from ..formatting import format_bytes, format_speed
+from ..formatting import format_bytes, format_eta, format_speed
 from ..models import GDQueueItem, GDTrack
+from ..preview_cache import PreviewAudioCache
 from ..task_store import save_task_queue
 from .icons import make_icon
-from .quota_widgets import format_eta
+from .theme import accent_fg_hex
 from .widgets import (
     ROLE_ICON_COLOR,
     ROLE_ICON_NAME,
@@ -69,24 +70,23 @@ class _QueueMixin:
     def _sync_queue_start_button(self, *, busy: bool | None = None) -> None:
         if not hasattr(self, "queue_view_start_btn"):
             return
-        eff_busy = self._workers.is_busy() if busy is None else bool(busy)
-        q_active = self._is_active_queue_download(eff_busy)
+        q_active = self._is_active_queue_download(busy)
         pal = getattr(self, "_palette", None)
-        muted = pal.muted if pal is not None else "#64748B"
+        primary_fg = accent_fg_hex(pal.accent) if pal is not None else "#FFFFFF"
         if q_active:
             self.queue_view_start_btn.setText("停止下載")
-            self.queue_view_start_btn.setIcon(make_icon("stop", "#EF4444", size=16))
+            self.queue_view_start_btn.setIcon(make_icon("stop", primary_fg, size=15))
             self.queue_view_start_btn.setToolTip("停止佇列下載")
             self.queue_view_start_btn.setEnabled(True)
         else:
             self.queue_view_start_btn.setText("開始下載")
-            self.queue_view_start_btn.setIcon(make_icon("download", muted, size=16))
+            self.queue_view_start_btn.setIcon(make_icon("download", primary_fg, size=15))
             self.queue_view_start_btn.setToolTip("開始佇列下載")
-            self.queue_view_start_btn.setEnabled(not eff_busy and self._has_pending_queue_items())
+            self.queue_view_start_btn.setEnabled(self._has_pending_queue_items())
 
     def _on_queue_start_or_stop_clicked(self) -> None:
         if self._is_active_queue_download():
-            self._cancel_active_task()
+            self._cancel_queue_task()
         else:
             self._trigger_gd_queue_download()
 
@@ -97,19 +97,26 @@ class _QueueMixin:
             pass
 
     def _refresh_gd_queue_bar(self) -> None:
-        busy = self._workers.is_busy()
+        q_busy = self._is_active_queue_download()
         count = len(self._gd_queue)
         pending = sum(1 for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped"))
         self.queue_mode_btn.set_badge_count(count)
         self.queue_status_label.setText(f"佇列：{count} 首" if pending == count else f"佇列：{pending} 待載 / {count} 筆")
         self.queue_add_btn.setEnabled(bool(self._candidates))
-        self.queue_start_btn.setEnabled(not busy and pending > 0)
-        self.queue_clear_btn.setEnabled(not busy and count > 0)
-        self._sync_queue_start_button(busy=busy)
-        self.queue_retry_failed_btn.setEnabled(not busy and self._has_failed_queue_items())
-        self.queue_clear_done_btn.setEnabled(not busy and self._has_done_queue_items())
-        self.queue_clear_all_btn.setEnabled(not busy and count > 0)
-        self.queue_view_summary_label.setText(f"{pending} 待載 / {count}")
+        self.queue_start_btn.setEnabled(not q_busy and pending > 0)
+        self.queue_clear_btn.setEnabled(not q_busy and count > 0)
+        self.queue_clear_btn.setVisible(False)
+        # Avoid duplicating queue start/status inside right inspector footer while already on the Queue page
+        in_queue_page = self._mode == "queue"
+        self.queue_status_label.setVisible(not in_queue_page)
+        self.queue_start_btn.setVisible(not in_queue_page)
+        self._sync_queue_start_button(busy=q_busy)
+        self.queue_retry_failed_btn.setEnabled(not q_busy and self._has_failed_queue_items())
+        self.queue_clear_done_btn.setEnabled(not q_busy and self._has_done_queue_items())
+        self.queue_clear_all_btn.setEnabled(not q_busy and count > 0)
+        self.queue_view_summary_label.setText(
+            f"共 {count} 首 · {pending} 待載" if count > 0 else "尚無佇列項目"
+        )
 
     def _refresh_queue_table(self) -> None:
         self.queue_table.setRowCount(len(self._gd_queue))
@@ -200,13 +207,19 @@ class _QueueMixin:
         """Append tracks to queue tail without blocking active queue downloads, deduplicating by (source, id)."""
         existing_keys = {(it.track.source, it.track.id) for it in self._gd_queue}
         added = 0
+        cur_bundle_key = (
+            (self._current_bundle.selected_track.source, self._current_bundle.selected_track.id)
+            if (self._current_bundle is not None and self._current_bundle.local_audio_path is None)
+            else None
+        )
         for t in tracks:
             key = (t.source, t.id)
             if key in existing_keys:
                 continue
             existing_keys.add(key)
             cands = list(candidate_pool) if candidate_pool is not None else [t]
-            self._gd_queue.append(GDQueueItem(track=t, candidates=cands))
+            chosen_cover = self._current_cover if (cur_bundle_key is not None and key == cur_bundle_key) else None
+            self._gd_queue.append(GDQueueItem(track=t, candidates=cands, selected_cover=chosen_cover))
             added += 1
         if added == 0:
             self.toast.show_toast("所選曲目已在下載佇列中", level="info")
@@ -277,8 +290,11 @@ class _QueueMixin:
             qbar.setVisible(False)
 
     def _start_queue_worker(self, status_text: str, *, only_indices: set[int] | None = None) -> None:
-        self.audio_player.stop_sync()
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = {
+            "preview_cache_lookup": lambda tr, br: self.preview_cache.get(
+                PreviewAudioCache.make_key(tr.source, tr.id, br)
+            ),
+        }
         if only_indices is not None:
             kwargs["only_indices"] = only_indices
         self._launch_worker(

@@ -12,10 +12,11 @@ from PySide6.QtCore import QTimer, QVariantAnimation, Qt, Signal
 from PySide6.QtGui import QPixmapCache
 from PySide6.QtWidgets import QApplication, QDialog, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 
+from .. import __version__ as APP_VERSION
 from ..audio_player import AudioPreviewPlayer
 from ..config import get_app_root
 from ..duplicate_guard import OutputDirIndex
-from ..formatting import format_speed
+from ..formatting import format_eta, format_speed
 from ..models import (
     AppSettings,
     AudioQualityInfo,
@@ -27,11 +28,10 @@ from ..models import (
     TrackBundle,
 )
 from ..pipeline import MusicPipeline, OutputSkippedError
+from ..preview_cache import PreviewAudioCache
 from ..task_store import load_task_queue
-from ..updater import APP_VERSION, ReleaseInfo, check_for_updates, resolve_update_repo
 from .batch_controller import _BatchMixin, _batch_item_state
 from .chrome_controller import _ChromeMixin
-from .dialogs import CloseConfirmDialog, UpdateDialog
 from .icons import make_icon
 from .inspector_controller import _InspectorMixin
 from .main_window_builders import (
@@ -41,7 +41,6 @@ from .main_window_builders import (
     _WindowBuilderMixin,
 )
 from .queue_controller import _QueueMixin, _queue_item_state
-from .quota_widgets import format_eta
 from .taskbar_progress import WindowsTaskbarProgress
 from .theme import resolve_effective_accent, resolve_is_dark, resolve_theme_palette
 from .widgets import DropOverlay, ToastManager
@@ -113,6 +112,8 @@ class MainWindow(
         self._candidates: list[GDTrack] = []
         self._current_bundle: TrackBundle | None = None
         self._current_cover: CoverArt | None = None
+        self._cover_candidates: list[CoverArt] = []
+        self._active_cover_idx: int = -1
         self._local_audio_path: Path | None = None
 
         self._batch_folder: Path | None = None
@@ -125,13 +126,16 @@ class MainWindow(
         self._source_filter = "all"
         self._batch_filter = "all"
         self._queue_filter = "all"
+        self._inspector_owner_mode = "gd"
         self._sidebar_expanded = bool(settings.sidebar_visible)
         self._inspector_hidden_by_user = False
         self._saved_inspector_width = max(440, min(900, int(settings.inspector_width or 520)))
 
         self._workers = WorkerManager(self)
         self._active_job_kind: str | None = None
-        self._latest_release: ReleaseInfo | None = None
+        self._queue_job_active: bool = False
+        self._foreground_busy: bool = False
+        self._latest_release: Any = None
         self._suppress_table_select = False
         self._suppress_batch_events = False
         self._suppress_editor_sync = False
@@ -176,9 +180,22 @@ class MainWindow(
         self._output_dir_index = OutputDirIndex()
         self._last_speed_bps = 0.0
 
+        self.preview_cache = PreviewAudioCache(max_entries=5)
         self._preview_source = ""
+        self._preview_cache_key = ""
+        self._preview_ext = ".flac"
         self._preview_duration = 0.0
         self._preview_position = 0.0
+        self._playing_source = ""
+        self._playing_cache_key = ""
+        self._playing_ext = ".flac"
+        self._playing_mode = ""
+        self._playing_duration = 0.0
+        self._playing_track: GDTrack | None = None
+        self._playing_title = ""
+        self._playing_artist = ""
+        self._playing_batch_idx: int | None = None
+        self._preview_stall_retries = 0
         self._last_nonzero_volume = 80
         self._slider_dragging = False
         self._preview_shuffle = False
@@ -211,6 +228,7 @@ class MainWindow(
         self.audio_player.state_changed.connect(self._on_preview_state_changed)
         self.audio_player.position_changed.connect(self._on_preview_position_changed)
         self.audio_player.playback_ended.connect(self._on_preview_playback_ended)
+        self.audio_player.stream_stalled.connect(self._on_preview_stream_stalled)
         self.audio_player.error_occurred.connect(self._on_preview_error)
         self._update_output_label()
         self._refresh_queue_table()
@@ -246,9 +264,7 @@ class MainWindow(
             settings.check_update_on_startup
             and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
         ):
-            repo_guess = resolve_update_repo(settings.github_repo, get_app_root())
-            if repo_guess:
-                self._startup_update_timer.start(2500)
+            self._startup_update_timer.start(2500)
 
     # --- Worker Delegation Properties ---
 
@@ -278,8 +294,14 @@ class MainWindow(
 
     # --- Background Job Orchestration ---
 
-    def _sync_progress_widgets(self, cur: int, tot: int) -> None:
-        """Keep footer progress bar + percentage and hidden-inspector status fallback in sync."""
+    def _effective_inspector_mode(self) -> str:
+        """Return the active workspace owning the right-hand inspector (`queue` preserves previous page's inspector)."""
+        if self._mode == "queue":
+            return self._inspector_owner_mode if self._inspector_owner_mode in ("gd", "local", "batch") else "gd"
+        return self._mode
+
+    def _sync_progress_widgets(self, cur: int, tot: int, *, target: str = "both") -> None:
+        """Keep footer progress bar + percentage and status-bar progress fallback in sync."""
         is_indet = tot <= 0
         if is_indet:
             pct_text = ""
@@ -287,10 +309,12 @@ class MainWindow(
             pct = max(0, min(100, int(round((cur / tot) * 100))))
             pct_text = f"{pct}%"
 
-        for bar, lbl in (
-            (self.progress_bar, self.progress_pct_label),
-            (self.status_progress_bar, self.status_progress_pct_label),
-        ):
+        pairs: list[tuple[Any, Any]] = []
+        if target in ("both", "footer"):
+            pairs.append((self.progress_bar, self.progress_pct_label))
+        if target in ("both", "status"):
+            pairs.append((self.status_progress_bar, self.status_progress_pct_label))
+        for bar, lbl in pairs:
             if is_indet:
                 bar.setRange(0, 0)
                 bar.setValue(0)
@@ -304,15 +328,19 @@ class MainWindow(
         if busy is False:
             return False
         if busy is True:
-            return bool(self._active_job_kind == "queue" or self._workers.is_active_queue_job)
-        return bool(self._workers.is_active_queue_job or (self._workers.is_busy() and self._active_job_kind == "queue"))
+            return bool(self._queue_job_active or self._active_job_kind == "queue" or self._workers.is_active_queue_job)
+        return bool(self._queue_job_active or self._workers.is_active_queue_job)
 
-    def _sync_progress_visibility(self, busy: bool) -> None:
-        inspector_visible = (self._mode != "queue") and (not self._inspector_hidden_by_user)
-        show_in_footer = bool(busy and inspector_visible)
-        show_in_status = bool(busy and not inspector_visible)
-        is_queue_active = self._is_active_queue_download(busy)
-        show_status_cancel = bool(busy and not show_in_footer and not (self._mode == "queue" and is_queue_active))
+    def _sync_progress_visibility(self, busy: bool | None = None) -> None:
+        fg_busy = self._foreground_busy if busy is None else bool(busy and not (self._active_job_kind == "queue" and not self._workers.is_foreground_busy()))
+        q_busy = self._is_active_queue_download()
+        inspector_visible = not self._inspector_hidden_by_user
+        show_in_footer = bool(fg_busy and inspector_visible)
+        show_in_status = bool((fg_busy and not inspector_visible) or (q_busy and not fg_busy))
+        show_status_cancel = bool(
+            (fg_busy and not show_in_footer)
+            or (q_busy and not fg_busy and self._mode != "queue")
+        )
         self.footer_progress_wrap.setVisible(show_in_footer)
         self.progress_bar.setVisible(show_in_footer)
         if hasattr(self, "footer_cancel_btn"):
@@ -326,9 +354,27 @@ class MainWindow(
         if hasattr(self, "_status_cancel_sep"):
             self._status_cancel_sep.setVisible(show_status_cancel)
         if hasattr(self, "gd_queue_bar"):
-            self.gd_queue_bar.setVisible(self._mode == "gd" and not show_in_footer)
+            self.gd_queue_bar.setVisible(self._effective_inspector_mode() == "gd" and not show_in_footer)
+
+    def _sync_queue_controls_enabled(self, q_busy: bool) -> None:
+        self.queue_start_btn.setEnabled(not q_busy and self._has_pending_queue_items())
+        self.queue_clear_btn.setEnabled(not q_busy and bool(self._gd_queue))
+        self._sync_queue_start_button(busy=q_busy)
+        self.queue_retry_failed_btn.setEnabled(not q_busy and self._has_failed_queue_items())
+        self.queue_clear_done_btn.setEnabled(not q_busy and self._has_done_queue_items())
+        self.queue_clear_all_btn.setEnabled(not q_busy and bool(self._gd_queue))
+
+    def _set_queue_busy(self, q_busy: bool, status_text: str | None = None) -> None:
+        self._queue_job_active = bool(q_busy)
+        self._sync_queue_controls_enabled(self._queue_job_active)
+        self._sync_progress_visibility()
+        if not q_busy and not self._foreground_busy:
+            self._on_speed_changed(0.0)
+        if status_text is not None:
+            self.status_label.setText(status_text)
 
     def _set_busy(self, busy: bool, status_text: str | None = None) -> None:
+        self._foreground_busy = bool(busy)
         self.search_btn.setEnabled(not busy)
         self.gd_search_box.icon_btn.setEnabled(not busy)
         self.local_search_btn.setEnabled(not busy)
@@ -344,19 +390,16 @@ class MainWindow(
         self.batch_recursive_cb.setEnabled(not busy)
         self.pick_folder_btn.setEnabled(not busy)
         self.refetch_lyrics_btn.setEnabled(not busy and bool(self.title_edit.text().strip()))
-        self.queue_add_btn.setEnabled(not busy and bool(self._candidates))
-        self.queue_start_btn.setEnabled(not busy and self._has_pending_queue_items())
-        self.queue_clear_btn.setEnabled(not busy and bool(self._gd_queue))
-        self._sync_queue_start_button(busy=busy)
-        self.queue_retry_failed_btn.setEnabled(not busy and self._has_failed_queue_items())
-        self.queue_clear_done_btn.setEnabled(not busy and self._has_done_queue_items())
-        self.queue_clear_all_btn.setEnabled(not busy and bool(self._gd_queue))
+        self.queue_add_btn.setEnabled(bool(self._candidates))
+        q_busy = self._is_active_queue_download()
+        self._sync_queue_controls_enabled(q_busy)
         self._sync_progress_visibility(busy)
         if busy:
             self.export_btn.setEnabled(False)
         else:
             self._update_export_enabled()
-            self._on_speed_changed(0.0)
+            if not q_busy:
+                self._on_speed_changed(0.0)
         if status_text is not None:
             self.status_label.setText(status_text)
 
@@ -369,17 +412,28 @@ class MainWindow(
             self.speed_label.setText(f"↓ {format_speed(bps)}")
             self._set_widget_prop(self.speed_label, "idle", "false")
 
+    def _cancel_queue_task(self) -> None:
+        if self._workers.cancel_queue() or self._queue_job_active:
+            self._sync_progress_widgets(0, 100, target="status")
+            self._set_queue_busy(False, "已停止佇列下載")
+            self._handle_queue_cancelled()
+
     def _cancel_active_task(self) -> None:
         if self._workers.cancel_active():
             job_kind = self._active_job_kind
             self._active_job_kind = None
             self._on_search_aborted(self._searching_mode)
-            self._sync_progress_widgets(0, 100)
+            self._sync_progress_widgets(0, 100, target="footer" if self._queue_job_active else "both")
             self._set_busy(False, "已取消")
             if job_kind in ("batch_match", "batch_retry", "batch_export", "batch_rematch"):
                 self._handle_batch_cancelled(job_kind)
-            elif job_kind == "queue":
-                self._handle_queue_cancelled()
+            return
+        if self._is_active_queue_download():
+            self._cancel_queue_task()
+
+    def _schedule_tray_sleep_if_idle(self) -> None:
+        if not self.isVisible() and not self._is_closing and not self._workers.is_busy():
+            self._tray_sleep_timer.start(2500)
 
     def _launch_worker(
         self,
@@ -398,32 +452,54 @@ class MainWindow(
         suppress_error_dialog: bool = False,
         **extra_kwargs: Any,
     ) -> None:
-        self._active_job_kind = job_kind or ("queue" if is_queue_job else None)
-        self._sync_progress_widgets(0, 100 if use_worker_callbacks else 0)
-        self._set_busy(True, status_text)
+        def _target() -> str:
+            if is_queue_job:
+                return "status"
+            return "footer" if self._queue_job_active else "both"
+
+        if not is_queue_job:
+            self._active_job_kind = job_kind
+        self._sync_progress_widgets(0, 100 if use_worker_callbacks else 0, target=_target())
+        if is_queue_job:
+            self._set_queue_busy(True, status_text)
+        else:
+            self._set_busy(True, status_text)
 
         def _done(res: Any) -> None:
-            self._active_job_kind = None
-            self._sync_progress_widgets(100, 100)
-            self._set_busy(False)
+            if not is_queue_job:
+                self._active_job_kind = None
+            self._sync_progress_widgets(100, 100, target=_target())
+            if is_queue_job:
+                self._set_queue_busy(False)
+            else:
+                self._set_busy(False)
             on_success(res)
-            if not self.isVisible() and not self._is_closing and not self._workers.is_busy():
-                self._tray_sleep_timer.start(2500)
+            self._schedule_tray_sleep_if_idle()
 
         def _err(msg: str) -> None:
-            self._active_job_kind = None
-            self._sync_progress_widgets(0, 100)
-            self._set_busy(False, f"失敗：{msg}")
+            if not is_queue_job:
+                self._active_job_kind = None
+            self._sync_progress_widgets(0, 100, target=_target())
+            if is_queue_job:
+                self._set_queue_busy(False, f"失敗：{msg}")
+            else:
+                self._set_busy(False, f"失敗：{msg}")
             if on_error is not None:
                 on_error(msg)
             if "已取消" not in msg and not suppress_error_dialog:
                 QMessageBox.warning(self, "操作失敗", msg)
-            if not self.isVisible() and not self._is_closing and not self._workers.is_busy():
-                self._tray_sleep_timer.start(2500)
+            self._schedule_tray_sleep_if_idle()
 
         def _on_prog(cur: int, tot: int) -> None:
-            self._sync_progress_widgets(cur, tot)
-            if use_speed_callback and tot > 0 and cur > 0 and cur < tot and self._last_speed_bps > 1.0:
+            self._sync_progress_widgets(cur, tot, target=_target())
+            if (
+                not is_queue_job
+                and use_speed_callback
+                and tot > 0
+                and cur > 0
+                and cur < tot
+                and self._last_speed_bps > 1.0
+            ):
                 eta = format_eta(tot - cur, self._last_speed_bps)
                 if eta:
                     pct = int(round((cur / tot) * 100))
@@ -450,7 +526,8 @@ class MainWindow(
     # --- Export ---
 
     def _trigger_export(self) -> None:
-        if self._mode == "batch":
+        eff_mode = self._effective_inspector_mode()
+        if eff_mode == "batch":
             checked_count = sum(1 for it in self._batch_items if it.checked)
             if checked_count == 0:
                 return
@@ -464,8 +541,8 @@ class MainWindow(
                 )
                 if ans != QMessageBox.StandardButton.Yes:
                     return
+                self.audio_player.stop_sync()
             folder_name = self._batch_folder.name if self._batch_folder else ""
-            self.audio_player.stop_sync()
             self._launch_worker(
                 self.pipeline.run_batch_export,
                 self._batch_items,
@@ -501,6 +578,11 @@ class MainWindow(
         year = self.year_edit.text().strip()
         album_artist = self.album_artist_edit.text().strip()
         lyrics = self.lyrics_edit.toPlainText()
+        cached_preview_file: Path | None = None
+        if bundle.local_audio_path is None:
+            tr = bundle.selected_track
+            key = PreviewAudioCache.make_key(tr.source, tr.id, self.settings.gd_audio_br)
+            cached_preview_file = self.preview_cache.get(key)
 
         def _run_export(
             status_cb: Any = None,
@@ -523,11 +605,14 @@ class MainWindow(
                     status_cb=status_cb,
                     speed_cb=speed_cb,
                     cancel_event=cancel_event,
+                    pre_downloaded_path=cached_preview_file,
                 )
             except OutputSkippedError:
                 return None
 
-        self.audio_player.stop_sync()
+        # Only stop preview when overwriting a local audio file that Windows may currently hold open
+        if bundle.local_audio_path is not None and self.settings.local_overwrite_in_place:
+            self.audio_player.stop_sync()
         self._launch_worker(
             _run_export,
             on_success=self._on_export_finished,
@@ -577,6 +662,8 @@ class MainWindow(
         """Check GitHub Releases in a dedicated background thread without cancelling audio jobs."""
         if self._is_closing:
             return
+        from ..updater import ReleaseInfo, check_for_updates, resolve_update_repo
+
         raw_repo = repo_override if repo_override is not None else self.settings.github_repo
         repo = resolve_update_repo(raw_repo, get_app_root())
         if not repo:
@@ -635,6 +722,8 @@ class MainWindow(
     def _open_latest_update_dialog(self) -> None:
         if self._latest_release is None:
             return
+        from .dialogs import UpdateDialog
+
         dlg = UpdateDialog(
             self._latest_release,
             self._palette,
@@ -657,6 +746,8 @@ class MainWindow(
             app = QApplication.instance()
             if app is not None:
                 app.processEvents()
+        from .dialogs import CloseConfirmDialog
+
         dlg = CloseConfirmDialog(
             self._palette,
             has_active_task=has_active_task,
@@ -710,6 +801,12 @@ class MainWindow(
             super().closeEvent(event)
             return
         self._is_closing = True
+        app_inst = QApplication.instance()
+        click_filter = getattr(self, "_click_outside_filter", None)
+        if app_inst is not None and click_filter is not None:
+            app_inst.removeEventFilter(click_filter)
+        if hasattr(self, "now_playing_label_btn"):
+            self.now_playing_label_btn.set_running(False)
 
         self._startup_update_timer.stop()
         self._tray_sleep_timer.stop()
@@ -736,6 +833,7 @@ class MainWindow(
                 anim.stop()
                 setattr(self, anim_attr, None)
         self.audio_player.close()
+        self.preview_cache.cancel_inflight()
         self._had_lingering_workers = not self._workers.shutdown()
         if self._tray_icon is not None:
             self._tray_icon.hide()
@@ -757,6 +855,7 @@ class MainWindow(
         self._taskbar_progress.clear(self)
         self._taskbar_progress.release()
         self.pipeline.close()
+        self.preview_cache.clear(close=True)
         super().closeEvent(event)
         app = QApplication.instance()
         if app is not None:
@@ -903,6 +1002,8 @@ class MainWindow(
         self._quota_decay_timer.stop()
         self._adaptive_theme_timer.stop()
         self._hide_search_history_popup()
+        if hasattr(self, "now_playing_label_btn"):
+            self.now_playing_label_btn.set_running(False)
         for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
             if hasattr(wrap, "_skeleton") and hasattr(wrap._skeleton, "_timer"):
                 wrap._skeleton._timer.stop()
@@ -914,6 +1015,9 @@ class MainWindow(
         if self.audio_player.state in ("paused", "stopped", "error"):
             self.audio_player.close()
             audio_released = True
+            self.preview_cache.set_protected_path(None)
+        keep_preview = {self._playing_cache_key} if (self._playing_cache_key and not audio_released) else set()
+        self.preview_cache.trim(keep_keys=keep_preview)
 
         gd_client = getattr(self.pipeline, "gd_client", None)
         dropped_covers = 0
@@ -925,6 +1029,12 @@ class MainWindow(
                 if tr.pic_id:
                     keep_keys.add(("cover", tr.source, tr.pic_id))
             dropped_covers, dropped_json = gd_client.trim_memory_caches(keep_cover_keys=keep_keys)
+
+        dropped_bundles = (
+            self.pipeline.trim_memory_caches(keep_bundle=self._current_bundle)
+            if hasattr(self.pipeline, "trim_memory_caches")
+            else 0
+        )
 
         self._output_dir_index.clear()
         QPixmapCache.clear()
@@ -939,5 +1049,6 @@ class MainWindow(
             "audio_released": audio_released,
             "dropped_covers": dropped_covers,
             "dropped_json": dropped_json,
+            "dropped_bundles": dropped_bundles,
             "trimmed_working_set": trimmed_ws,
         }

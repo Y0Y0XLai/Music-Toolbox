@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Sequence
 
-import httpx
-
 from .audio_probe import parse_filename_query, read_local_audio_info
-from .formatting import SpeedTracker
 from .duplicate_guard import build_local_search_query
+from .formatting import SpeedTracker
 from .gd_client import DownloadCancelledError, GDClient, GDServiceUnavailableError
+from .io_utils import atomic_write_text
 from .lyrics_service import fetch_best_lyrics
 from .matcher import is_same_song, score_gd_candidate, select_best_audio_candidate
 from .models import (
@@ -101,22 +102,13 @@ def write_sidecar_lrc(audio_path: Path, lyrics: str) -> Path | None:
     if not content:
         return None
     lrc_path = audio_path.with_suffix(".lrc")
-    lrc_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
+    return atomic_write_text(
+        lrc_path,
+        content + "\n",
         prefix=".mtb_lrc_",
         suffix=".lrc",
-        dir=lrc_path.parent,
+        fsync=False,
     )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_text(content + "\n", encoding="utf-8")
-        os.replace(tmp_path, lrc_path)
-        return lrc_path
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 class OutputSkippedError(Exception):
@@ -187,6 +179,53 @@ class MusicPipeline:
             min_interval_sec=self.settings.gd_min_interval_sec,
             rate_limit_state_path=Path(tempfile.gettempdir()) / "music_toolbox_rate_limit.json",
         )
+        self._bundle_cache_lock = threading.Lock()
+        self._bundle_cache: OrderedDict[tuple[object, ...], tuple[float, TrackBundle]] = OrderedDict()
+        self._bundle_cache_ttl_sec = 900.0
+        self._bundle_cache_max = 16
+
+    def trim_memory_caches(self, *, keep_bundle: TrackBundle | None = None) -> int:
+        """Drop cached TrackBundles (which retain multi-MB cover bytes) during tray deep sleep."""
+        dropped = 0
+        with self._bundle_cache_lock:
+            for key in list(self._bundle_cache.keys()):
+                _, bundle = self._bundle_cache[key]
+                if keep_bundle is not None and bundle is keep_bundle:
+                    continue
+                self._bundle_cache.pop(key, None)
+                dropped += 1
+        return dropped
+
+    def invalidate_bundle_cache(self, *, source: str | None = None, track_id: str | None = None) -> None:
+        """Clear cached resolved TrackBundles (all entries, or one track when source & track_id are given)."""
+        with self._bundle_cache_lock:
+            if source is None or track_id is None:
+                self._bundle_cache.clear()
+                return
+            for key in list(self._bundle_cache.keys()):
+                if len(key) >= 5 and key[3] == source and key[4] == track_id:
+                    self._bundle_cache.pop(key, None)
+
+    def _bundle_cache_get(self, key: tuple[object, ...]) -> TrackBundle | None:
+        now = time.monotonic()
+        with self._bundle_cache_lock:
+            entry = self._bundle_cache.get(key)
+            if entry is None:
+                return None
+            exp, bundle = entry
+            if now > exp:
+                self._bundle_cache.pop(key, None)
+                return None
+            self._bundle_cache.move_to_end(key)
+            return bundle
+
+    def _bundle_cache_set(self, key: tuple[object, ...], bundle: TrackBundle) -> None:
+        now = time.monotonic()
+        with self._bundle_cache_lock:
+            self._bundle_cache[key] = (now + self._bundle_cache_ttl_sec, bundle)
+            self._bundle_cache.move_to_end(key)
+            while len(self._bundle_cache) > self._bundle_cache_max:
+                self._bundle_cache.popitem(last=False)
 
     def update_settings(self, settings: AppSettings) -> None:
         self.settings = settings
@@ -277,16 +316,21 @@ class MusicPipeline:
         strict_24bit: bool,
         *,
         target_br: int | None = None,
+        probe_mode: str | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> tuple[GDTrack, list[GDTrack], str]:
-        """Probe selected track and one counterpart from each other GD source at the configured GD quality."""
+        """Probe selected track and optionally counterparts according to `probe_mode` (`smart` / `all` / `selected_only`)."""
         br = target_br if target_br in GD_VALID_BRS else (
             self.settings.gd_audio_br if self.settings.gd_audio_br in GD_VALID_BRS else 999
         )
         effective_strict = bool(strict_24bit and br == 999)
+        raw_mode = str(probe_mode if probe_mode is not None else self.settings.gd_probe_mode).strip().lower()
+        mode = raw_mode if raw_mode in ("smart", "all", "selected_only") else "smart"
 
         def _safe_probe(target: GDTrack) -> GDTrack:
+            import httpx
+
             try:
                 return self.gd_client.probe_track_audio(
                     target,
@@ -302,18 +346,27 @@ class MusicPipeline:
         probed_selected = _safe_probe(selected)
         probed_list: list[GDTrack] = [probed_selected]
 
-        seen_sources = {selected.source}
-        for cand in all_candidates:
-            if cancel_event is not None and cancel_event.is_set():
-                raise DownloadCancelledError("已取消")
-            if cand.source in seen_sources:
-                continue
-            if not is_same_song(selected, cand):
-                continue
-            probed_cand = _safe_probe(cand)
-            if probed_cand.audio_url and is_same_song(probed_selected, probed_cand):
-                probed_list.append(probed_cand)
-                seen_sources.add(cand.source)
+        selected_hit = bool(
+            probed_selected.audio_url
+            and probed_selected.quality is not None
+            and probed_selected.quality.downgraded_from_br is None
+            and (not effective_strict or probed_selected.quality.is_24bit_lossless)
+        )
+        should_probe_counterparts = (mode == "all") or (mode == "smart" and not selected_hit)
+
+        if should_probe_counterparts:
+            seen_sources = {selected.source}
+            for cand in all_candidates:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelledError("已取消")
+                if cand.source in seen_sources:
+                    continue
+                if not is_same_song(selected, cand):
+                    continue
+                probed_cand = _safe_probe(cand)
+                if probed_cand.audio_url and is_same_song(probed_selected, probed_cand):
+                    probed_list.append(probed_cand)
+                    seen_sources.add(cand.source)
 
         best = select_best_audio_candidate(probed_list, strict_24bit=effective_strict)
         if best is None:
@@ -376,43 +429,51 @@ class MusicPipeline:
         status_cb: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
+        *,
+        force_refresh: bool = False,
+        probe_mode: str | None = None,
     ) -> TrackBundle:
-        """Resolve best GD audio version, high-res cover, and LDDC verbatim original lyrics."""
+        """Resolve best GD audio version, high-res cover, and LDDC verbatim original lyrics with 15m caching."""
         cfg = replace(self.settings)
+        eff_probe = str(probe_mode if probe_mode is not None else cfg.gd_probe_mode).strip().lower()
+        if eff_probe not in ("smart", "all", "selected_only"):
+            eff_probe = "smart"
+        bundle_key = (
+            cfg.gd_audio_br,
+            cfg.effective_strict_24bit,
+            eff_probe,
+            selected.source,
+            selected.id,
+            cfg.lyrics_style.value,
+            cfg.lrc_ms_digits,
+            cfg.include_translation_lyrics,
+        )
+        if not force_refresh:
+            cached_bundle = self._bundle_cache_get(bundle_key)
+            if cached_bundle is not None:
+                return replace(cached_bundle)
+
         if status_cb:
-            status_cb("正在探測各音源真實音質與檔案大小...")
+            status_cb("正在探測音質與串流...")
         best_track, counterparts, note = self.resolve_best_version(
             selected,
             all_candidates,
             strict_24bit=cfg.effective_strict_24bit,
             target_br=cfg.gd_audio_br,
+            probe_mode=eff_probe,
             cancel_event=cancel_event,
             wait_cb=wait_cb,
         )
 
         if status_cb:
             status_cb("正在取得高解析封面...")
-        best_alb_key = f"{best_track.artist_str}|{best_track.album}" if best_track.album.strip() else None
-        cover = self.gd_client.get_best_cover(
-            best_track.source,
-            best_track.pic_id,
+        cover_candidates = self.gd_client.fetch_cover_candidates(
+            best_track,
+            counterparts,
             cancel_event=cancel_event,
             wait_cb=wait_cb,
-            album_key=best_alb_key,
         )
-        if cover is None:
-            for alt in counterparts:
-                if alt.pic_id and (alt.source != best_track.source or alt.pic_id != best_track.pic_id):
-                    alt_alb_key = f"{alt.artist_str}|{alt.album}" if alt.album.strip() else None
-                    cover = self.gd_client.get_best_cover(
-                        alt.source,
-                        alt.pic_id,
-                        cancel_event=cancel_event,
-                        wait_cb=wait_cb,
-                        album_key=alt_alb_key,
-                    )
-                    if cover is not None:
-                        break
+        cover = cover_candidates[0] if cover_candidates else None
 
         if status_cb:
             status_cb("正在抓取逐字原文歌詞...")
@@ -434,14 +495,18 @@ class MusicPipeline:
             include_translation=cfg.include_translation_lyrics,
         )
 
-        return TrackBundle(
+        result = TrackBundle(
             selected_track=best_track,
             probed_counterparts=counterparts,
             cover=cover,
+            cover_candidates=cover_candidates,
             lyrics=best_lyric,
             lyric_candidates=lyric_candidates,
             selection_note=note,
         )
+        if best_track.audio_url and best_track.quality is not None:
+            self._bundle_cache_set(bundle_key, result)
+        return result
 
     def prepare_local_bundle(
         self,
@@ -461,16 +526,16 @@ class MusicPipeline:
 
         if status_cb:
             status_cb("正在取得高解析封面...")
-        sel_alb_key = f"{selected.artist_str}|{selected.album}" if selected.album.strip() else None
-        cover = self.gd_client.get_best_cover(
-            selected.source,
-            selected.pic_id,
+        cover_candidates = self.gd_client.fetch_cover_candidates(
+            selected,
+            (),
             cancel_event=cancel_event,
             wait_cb=wait_cb,
-            album_key=sel_alb_key,
         )
-        if cover is None:
-            cover = extract_embedded_cover(local_path)
+        embedded_cover = extract_embedded_cover(local_path)
+        if embedded_cover is not None and all(c.data != embedded_cover.data for c in cover_candidates):
+            cover_candidates.append(embedded_cover)
+        cover = cover_candidates[0] if cover_candidates else None
 
         if status_cb:
             status_cb("正在抓取逐字原文歌詞...")
@@ -498,6 +563,7 @@ class MusicPipeline:
             local_audio_path=local_path,
             local_quality=local_quality,
             cover=cover,
+            cover_candidates=cover_candidates,
             lyrics=best_lyric,
             lyric_candidates=lyric_candidates,
             selection_note=f"本地音檔：{local_path.name}（{local_quality.quality_label()}）",
@@ -532,7 +598,25 @@ class MusicPipeline:
             eff_artists = [a.strip() for a in raw_art.split("/") if a.strip()] if raw_art else []
         eff_album = (album or "").strip() or existing_meta.get("album", "").strip()
 
-        cover = extract_embedded_cover(local_path)
+        synthetic_track = GDTrack(
+            id="",
+            name=eff_title,
+            artists=eff_artists,
+            album=eff_album,
+            pic_id="",
+            lyric_id="",
+            source="local",
+        )
+        cover_candidates = self.gd_client.fetch_cover_candidates(
+            synthetic_track,
+            (),
+            cancel_event=cancel_event,
+            allow_gd_fallback=False,
+        )
+        embedded_cover = extract_embedded_cover(local_path)
+        if embedded_cover is not None and all(c.data != embedded_cover.data for c in cover_candidates):
+            cover_candidates.append(embedded_cover)
+        cover = cover_candidates[0] if cover_candidates else None
 
         if status_cb:
             status_cb("正在透過其他歌詞來源抓取逐字原文歌詞...")
@@ -548,21 +632,13 @@ class MusicPipeline:
             include_translation=cfg.include_translation_lyrics,
         )
 
-        synthetic_track = GDTrack(
-            id="",
-            name=eff_title,
-            artists=eff_artists,
-            album=eff_album,
-            pic_id="",
-            lyric_id="",
-            source="local",
-        )
         suffix = f"（{reason}，已自動從其他來源載入歌詞）" if reason else "（已從其他來源載入歌詞）"
         return TrackBundle(
             selected_track=synthetic_track,
             local_audio_path=local_path,
             local_quality=local_quality,
             cover=cover,
+            cover_candidates=cover_candidates,
             lyrics=best_lyric,
             lyric_candidates=lyric_candidates,
             selection_note=f"本地音檔：{local_path.name}（{local_quality.quality_label()}）{suffix}",
@@ -744,6 +820,7 @@ class MusicPipeline:
         speed_cb: Callable[[float], None] | None = None,
         cancel_event: threading.Event | None = None,
         only_indices: set[int] | None = None,
+        preview_cache_lookup: Callable[[GDTrack, int], Path | None] | None = None,
     ) -> tuple[int, int]:
         """Sequentially resolve hi-res streams, fetch lyrics, download, and embed each queued GD track."""
         allowed_ids: set[str] | None = (
@@ -855,16 +932,22 @@ class MusicPipeline:
                     artist = bundle.selected_track.artist_str
                     album = bundle.selected_track.album
                     lyrics_txt = bundle.lyrics.text if bundle.lyrics else ""
+                    cached_preview = (
+                        preview_cache_lookup(bundle.selected_track, self.settings.gd_audio_br)
+                        if preview_cache_lookup is not None
+                        else None
+                    )
                     out_path = self.export_bundle(
                         bundle,
                         title=title,
                         artist=artist,
                         album=album,
                         lyrics=lyrics_txt,
-                        cover=bundle.cover,
+                        cover=(item.selected_cover or bundle.cover),
                         progress_cb=_dl_prog,
                         status_cb=_queue_status,
                         cancel_event=cancel_event,
+                        pre_downloaded_path=cached_preview,
                     )
                     item.output_path = out_path
                     item.progress = 100
@@ -1180,6 +1263,7 @@ class MusicPipeline:
         status_cb: Callable[[str], None] | None = None,
         speed_cb: Callable[[float], None] | None = None,
         cancel_event: threading.Event | None = None,
+        pre_downloaded_path: Path | None = None,
     ) -> Path:
         """Download (if GD mode) and atomically embed metadata, cover, and lyrics into one output file."""
         cfg = replace(self.settings)
@@ -1269,60 +1353,25 @@ class MusicPipeline:
                     progress_cb(done_bytes, total_bytes)
 
         try:
-            if status_cb:
-                status_cb(f"正在從 {track.source_label} 下載音訊 ({track.quality.quality_label()})...")
-            try:
-                self.gd_client.download_audio(
-                    track.audio_url,
-                    raw_tmp_path,
-                    progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
-                    cancel_event=cancel_event,
-                )
-            except httpx.HTTPStatusError as exc:
-                status_code = exc.response.status_code
-                if status_code not in (403, 404, 410):
-                    raise
-                # Signed CDN link may have expired between probing and download; refresh once and retry
-                self.gd_client.invalidate_track_audio_cache(track.source, track.id)
-                refreshed = self.gd_client.probe_track_audio(
-                    track,
-                    br=cfg.gd_audio_br,
-                    cancel_event=cancel_event,
-                )
-                if (
-                    not refreshed.audio_url
-                    or refreshed.quality is None
-                    or refreshed.audio_url == track.audio_url
-                ):
-                    raise RuntimeError(
-                        f"{track.source_label} 音訊串流連結已失效或找不到檔案（HTTP {status_code}），請重新選取曲目或切換其他音源"
-                    ) from exc
-                if cfg.effective_strict_24bit and not refreshed.quality.is_24bit_lossless:
-                    raise ValueError(
-                        f"已啟用「僅限 24-bit 無損」，重新取得連結後僅提供 {refreshed.quality.quality_label()}。"
-                    ) from exc
-                bundle.selected_track = refreshed
-                track = refreshed
-                new_ext = refreshed.quality.extension or ext
-                if new_ext != ext:
-                    alt_raw = self._build_output_path(
-                        title,
-                        artist,
-                        new_ext,
-                        track.name,
-                        album=album,
-                        track_number=track_number,
-                        year=year,
-                        settings=cfg,
-                    )
-                    alt_resolved, alt_skipped = resolve_output_conflict(alt_raw, cfg.file_conflict_policy)
-                    if alt_skipped or alt_resolved is None:
-                        raise OutputSkippedError(alt_raw)
-                    dest_path = alt_resolved
+            used_cached_file = False
+            if pre_downloaded_path is not None and pre_downloaded_path.is_file():
+                try:
+                    cached_sz = pre_downloaded_path.stat().st_size
+                except OSError:
+                    cached_sz = 0
+                if cached_sz > 0:
+                    if status_cb:
+                        status_cb(f"正在使用本機試聽快取 ({track.quality.quality_label()})...")
+                    shutil.copy2(pre_downloaded_path, raw_tmp_path)
+                    if progress_cb:
+                        progress_cb(cached_sz, cached_sz)
+                    used_cached_file = True
+
+            if not used_cached_file:
+                import httpx
+
                 if status_cb:
-                    status_cb(
-                        f"串流連結已重新取得，正從 {track.source_label} 下載音訊 ({track.quality.quality_label()})..."
-                    )
+                    status_cb(f"正在從 {track.source_label} 下載音訊 ({track.quality.quality_label()})...")
                 try:
                     self.gd_client.download_audio(
                         track.audio_url,
@@ -1330,10 +1379,63 @@ class MusicPipeline:
                         progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
                         cancel_event=cancel_event,
                     )
-                except httpx.HTTPStatusError as exc2:
-                    raise RuntimeError(
-                        f"{track.source_label} 音訊下載失敗（HTTP {exc2.response.status_code}），請重新選取曲目或切換其他音源"
-                    ) from exc2
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    if status_code not in (403, 404, 410):
+                        raise
+                    # Signed CDN link may have expired between probing and download; refresh once and retry
+                    self.gd_client.invalidate_track_audio_cache(track.source, track.id)
+                    self.invalidate_bundle_cache(source=track.source, track_id=track.id)
+                    refreshed = self.gd_client.probe_track_audio(
+                        track,
+                        br=cfg.gd_audio_br,
+                        cancel_event=cancel_event,
+                    )
+                    if (
+                        not refreshed.audio_url
+                        or refreshed.quality is None
+                        or refreshed.audio_url == track.audio_url
+                    ):
+                        raise RuntimeError(
+                            f"{track.source_label} 音訊串流連結已失效或找不到檔案（HTTP {status_code}），請重新選取曲目或切換其他音源"
+                        ) from exc
+                    if cfg.effective_strict_24bit and not refreshed.quality.is_24bit_lossless:
+                        raise ValueError(
+                            f"已啟用「僅限 24-bit 無損」，重新取得連結後僅提供 {refreshed.quality.quality_label()}。"
+                        ) from exc
+                    bundle.selected_track = refreshed
+                    track = refreshed
+                    new_ext = refreshed.quality.extension or ext
+                    if new_ext != ext:
+                        alt_raw = self._build_output_path(
+                            title,
+                            artist,
+                            new_ext,
+                            track.name,
+                            album=album,
+                            track_number=track_number,
+                            year=year,
+                            settings=cfg,
+                        )
+                        alt_resolved, alt_skipped = resolve_output_conflict(alt_raw, cfg.file_conflict_policy)
+                        if alt_skipped or alt_resolved is None:
+                            raise OutputSkippedError(alt_raw)
+                        dest_path = alt_resolved
+                    if status_cb:
+                        status_cb(
+                            f"串流連結已重新取得，正從 {track.source_label} 下載音訊 ({track.quality.quality_label()})..."
+                        )
+                    try:
+                        self.gd_client.download_audio(
+                            track.audio_url,
+                            raw_tmp_path,
+                            progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
+                            cancel_event=cancel_event,
+                        )
+                    except httpx.HTTPStatusError as exc2:
+                        raise RuntimeError(
+                            f"{track.source_label} 音訊下載失敗（HTTP {exc2.response.status_code}），請重新選取曲目或切換其他音源"
+                        ) from exc2
             if speed_cb:
                 speed_cb(0.0)
             if status_cb:

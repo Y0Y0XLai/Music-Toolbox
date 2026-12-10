@@ -27,6 +27,7 @@ from ..config import clear_app_caches, resolve_app_icon_path
 from ..formatting import format_bytes
 from ..logging_setup import get_log_dir
 from ..models import (
+    GD_PROBE_MODES,
     GD_QUALITY_OPTIONS,
     AppSettings,
     CloseBehavior,
@@ -289,6 +290,14 @@ class SettingsDialog(ThemedDialog):
         self.strict_24bit_cb.setChecked(settings.effective_strict_24bit)
         self.strict_24bit_cb.toggled.connect(self._on_strict_24bit_toggled)
         self._switches.append(self.strict_24bit_cb)
+
+        self.gd_probe_mode_combo = SafeComboBox()
+        self.gd_probe_mode_combo.setFixedWidth(240)
+        self.gd_probe_mode_combo.setAccessibleName("GD 音質探測策略")
+        for mode_id, mode_lbl in GD_PROBE_MODES:
+            self.gd_probe_mode_combo.addItem(mode_lbl, mode_id)
+        pm_idx = self.gd_probe_mode_combo.findData(settings.gd_probe_mode)
+        self.gd_probe_mode_combo.setCurrentIndex(pm_idx if pm_idx >= 0 else 0)
         self._sync_gd_custom_summary()
 
         self.interval_spin = SafeDoubleSpinBox()
@@ -423,6 +432,7 @@ class SettingsDialog(ThemedDialog):
 
         p1_r0 = _build_setting_row("預設搜尋音源", gd_src_wrap)
         p1_r_q = _build_setting_row("目標音質", self.gd_quality_combo)
+        p1_r_probe = _build_setting_row("音質探測策略", self.gd_probe_mode_combo)
         p1_r1 = _build_setting_row("僅限下載 24-bit 無損 FLAC", self.strict_24bit_cb, is_last=True)
         p1_r2 = _build_setting_row("GD API 最小請求間隔", self.interval_spin, is_last=True)
         self._add_category(
@@ -436,6 +446,7 @@ class SettingsDialog(ThemedDialog):
                     [
                         (p1_r0, "GD 音源 來源 自訂 joox netease bilibili tencent kuwo tidal qobuz apple ytmusic spotify 網易雲 B站 QQ 酷我"),
                         (p1_r_q, "GD 音質 位元率 128 192 320 740 999 16-bit 24-bit 高品 無損"),
+                        (p1_r_probe, "探測 策略 省額度 按需 全音源 自動 比對"),
                         (p1_r1, "24-bit 無損 FLAC 音質 限制 鎖定"),
                     ],
                 ),
@@ -499,11 +510,11 @@ class SettingsDialog(ThemedDialog):
         )
 
         shortcut_specs = [
-            ("指令面板", "Ctrl + K"),
             ("搜尋", "Ctrl + F"),
             ("收合側邊欄", "Ctrl + B"),
             ("輸出 / 執行", "Ctrl + Enter"),
             ("試聽 / 暫停", "Space"),
+            ("倒轉 / 快轉 10 秒", "← / →"),
             ("切換分頁", "Ctrl + 1 / 2 / 3 / 4"),
             ("設定", "Ctrl + ,"),
         ]
@@ -894,6 +905,7 @@ class SettingsDialog(ThemedDialog):
         tmpl = self.filename_template_combo.currentText().strip() or "{artist} - {title}"
         gd_source_mode = str(self.gd_source_mode_combo.currentData() or "auto")
         gd_audio_br = int(self.gd_quality_combo.currentData() or 999)
+        gd_probe_mode = str(self.gd_probe_mode_combo.currentData() or "smart")
         strict_24bit = self.strict_24bit_cb.isChecked() and gd_audio_br == 999
         return replace(
             self._base_settings,
@@ -902,6 +914,7 @@ class SettingsDialog(ThemedDialog):
             gd_source_mode=gd_source_mode,
             gd_custom_sources=list(self._gd_custom_sources),
             gd_audio_br=gd_audio_br,
+            gd_probe_mode=gd_probe_mode,
             lyrics_style=style,
             lrc_ms_digits=ms_digits,
             include_translation_lyrics=self.include_translation_cb.isChecked(),

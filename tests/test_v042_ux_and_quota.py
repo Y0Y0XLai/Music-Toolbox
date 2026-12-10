@@ -76,7 +76,7 @@ def test_quota_capsule_live_tooltip_and_icons() -> None:
 
         cap.update_quota(0, 45, 0.0, next_release_sec=0.0)
         assert cap.label.text() == "API 0/45"
-        assert cap.toolTip() == "5 分鐘滑動額度"
+        assert cap.toolTip() == "1 分鐘滑動額度"
 
         assert not make_icon("broom", "#94A3B8", size=16).isNull()
         assert not make_icon("forward_10", "#94A3B8", size=16).isNull()

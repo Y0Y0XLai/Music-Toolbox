@@ -11,18 +11,130 @@ import threading
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Callable
-
-from LDDC.common.models import Lyrics, LyricsData, LyricsFormat, LyricsLine, LyricsType, LyricsWord, SearchType, SongInfo, Source
-from LDDC.common.time import ms2formattime, ms2roundedtime
-from LDDC.core.algorithm import calculate_artist_score, calculate_title_score, text_difference
-from LDDC.core.api.lyrics import get_lyrics, search
-from LDDC.core.converter.lrc import lyrics_line2str
+from typing import TYPE_CHECKING, Any, Callable
 
 from .matcher import detect_variant_tokens, strip_benign_edition
 from .models import DownloadCancelledError, LyricResult, LyricsStyle
 
-_DEFAULT_LDDC_SEARCH = search
+if TYPE_CHECKING:
+    from LDDC.common.models import (
+        Lyrics,
+        LyricsData,
+        LyricsFormat,
+        LyricsLine,
+        LyricsType,
+        LyricsWord,
+        SearchType,
+        SongInfo,
+        Source,
+    )
+    from LDDC.common.time import ms2formattime, ms2roundedtime
+    from LDDC.core.algorithm import calculate_artist_score, calculate_title_score, text_difference
+    from LDDC.core.api.lyrics import get_lyrics, search
+    from LDDC.core.converter.lrc import lyrics_line2str
+
+    _DEFAULT_LDDC_SEARCH = search
+
+_LDDC_LOAD_LOCK = threading.Lock()
+_LDDC_LOADED = False
+_LDDC_EXPORT_NAMES = frozenset(
+    {
+        "Lyrics",
+        "LyricsData",
+        "LyricsFormat",
+        "LyricsLine",
+        "LyricsType",
+        "LyricsWord",
+        "SearchType",
+        "SongInfo",
+        "Source",
+        "ms2formattime",
+        "ms2roundedtime",
+        "calculate_artist_score",
+        "calculate_title_score",
+        "text_difference",
+        "get_lyrics",
+        "search",
+        "lyrics_line2str",
+        "_DEFAULT_LDDC_SEARCH",
+    }
+)
+_SOURCE_NAMES: dict[Any, str] = {}
+_SOURCE_PRIORITY: dict[Any, int] = {}
+
+
+def _ensure_lddc_loaded() -> None:
+    """Import LDDC lazily on first lyric fetch/format so app startup never blocks on LDDC initialization."""
+    global _LDDC_LOADED
+    if _LDDC_LOADED:
+        return
+    with _LDDC_LOAD_LOCK:
+        if _LDDC_LOADED:
+            return
+        from LDDC.common.models import (
+            Lyrics,
+            LyricsData,
+            LyricsFormat,
+            LyricsLine,
+            LyricsType,
+            LyricsWord,
+            SearchType,
+            SongInfo,
+            Source,
+        )
+        from LDDC.common.time import ms2formattime, ms2roundedtime
+        from LDDC.core.algorithm import calculate_artist_score, calculate_title_score, text_difference
+        from LDDC.core.api.lyrics import get_lyrics, search
+        from LDDC.core.converter.lrc import lyrics_line2str
+
+        g = globals()
+        for k, v in {
+            "Lyrics": Lyrics,
+            "LyricsData": LyricsData,
+            "LyricsFormat": LyricsFormat,
+            "LyricsLine": LyricsLine,
+            "LyricsType": LyricsType,
+            "LyricsWord": LyricsWord,
+            "SearchType": SearchType,
+            "SongInfo": SongInfo,
+            "Source": Source,
+            "ms2formattime": ms2formattime,
+            "ms2roundedtime": ms2roundedtime,
+            "calculate_artist_score": calculate_artist_score,
+            "calculate_title_score": calculate_title_score,
+            "text_difference": text_difference,
+            "get_lyrics": get_lyrics,
+            "search": search,
+            "lyrics_line2str": lyrics_line2str,
+            "_DEFAULT_LDDC_SEARCH": search,
+        }.items():
+            g.setdefault(k, v)
+        _SOURCE_NAMES.update(
+            {
+                Source.QM: "QQ音樂",
+                Source.KG: "酷狗",
+                Source.NE: "網易雲",
+                Source.LRCLIB: "LRCLIB",
+            }
+        )
+        _SOURCE_PRIORITY.update(
+            {
+                Source.QM: 0,
+                Source.KG: 1,
+                Source.NE: 2,
+                Source.LRCLIB: 3,
+            }
+        )
+        _LDDC_LOADED = True
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LDDC_EXPORT_NAMES:
+        _ensure_lddc_loaded()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 _LDDC_TUNE_LOCK = threading.Lock()
 _LDDC_TUNED = False
 _LDDC_CACHE_RECOVER_LOCK = threading.Lock()
@@ -30,7 +142,7 @@ _LAST_CACHE_RECOVER_AT = 0.0
 _LOGGER = logging.getLogger("music_toolbox.lyrics_service")
 
 _LYRIC_SOURCE_HEALTH_LOCK = threading.Lock()
-_LYRIC_SOURCE_FAILURES: dict[Source, tuple[int, float]] = {}
+_LYRIC_SOURCE_FAILURES: dict[Any, tuple[int, float]] = {}
 _LYRIC_SOURCE_COOLDOWN_SEC = 45.0
 
 
@@ -171,20 +283,6 @@ def _maybe_tune_lddc_clients() -> None:
         except Exception:
             _LDDC_TUNED = True
 
-_SOURCE_NAMES = {
-    Source.QM: "QQ音樂",
-    Source.KG: "酷狗",
-    Source.NE: "網易雲",
-    Source.LRCLIB: "LRCLIB",
-}
-
-_SOURCE_PRIORITY = {
-    Source.QM: 0,
-    Source.KG: 1,
-    Source.NE: 2,
-    Source.LRCLIB: 3,
-}
-
 _CENSOR_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9'*])(?:[A-Za-z]+\*{2,}[A-Za-z']*|[A-Za-z']*\*{2,}[A-Za-z]+|[A-Za-z]+\*+[A-Za-z']+|\*{4,})(?![A-Za-z0-9'*])"
 )
@@ -269,8 +367,9 @@ def _shift_track_lines(track_lines: LyricsData, offset_ms: int) -> LyricsData:
     return LyricsData(new_lines)
 
 
-def shift_lddc_lyrics(lyrics: Lyrics, offset_ms: int) -> Lyrics:
+def shift_lddc_lyrics(lyrics: Any, offset_ms: int) -> Any:
     """Return a copy of LDDC `Lyrics` with original (and translation if present) timestamps shifted."""
+    _ensure_lddc_loaded()
     orig_lines = lyrics.get("orig")
     if offset_ms == 0 or not orig_lines:
         return lyrics
@@ -472,10 +571,11 @@ def _best_reference_line(
 
 
 def uncensor_lddc_lyrics(
-    verbatim_lyrics: Lyrics,
-    reference_lyrics: Lyrics,
-) -> tuple[Lyrics, int]:
+    verbatim_lyrics: Any,
+    reference_lyrics: Any,
+) -> tuple[Any, int]:
     """Restore *-masked profanity inside LDDC verbatim lyrics using an uncensored reference, preserving timestamps."""
+    _ensure_lddc_loaded()
     orig_lines = verbatim_lyrics.get("orig")
     ref_lines = reference_lyrics.get("orig")
     if not orig_lines or not ref_lines:
@@ -588,12 +688,6 @@ def uncensor_lddc_lyrics(
     return patched_lyrics, restored_total
 
 
-def _line_start_ms(line: LyricsLine) -> int | None:
-    if line.words and line.words[0].start is not None:
-        return line.words[0].start
-    return line.start
-
-
 def _match_translation_lines(
     orig_lines: LyricsData,
     ts_lines: LyricsData | None,
@@ -630,7 +724,7 @@ def _match_translation_lines(
 
 
 def format_lddc_lyrics_orig_only(
-    lyrics: Lyrics,
+    lyrics: Any,
     style: LyricsStyle,
     ms_digits: int = 3,
     title: str = "",
@@ -640,6 +734,7 @@ def format_lddc_lyrics_orig_only(
     include_translation: bool = False,
 ) -> str:
     """Format LDDC Lyrics using original lines (`orig`), optionally interleaving aligned translations (`ts`)."""
+    _ensure_lddc_loaded()
     orig_lines = lyrics.get("orig")
     if not orig_lines:
         return ""
@@ -792,7 +887,7 @@ def _score_lddc_song(
 
 
 def _search_and_fetch_source(
-    source: Source,
+    source: Any,
     clean_title: str,
     artists: list[str],
     album: str,
@@ -805,7 +900,8 @@ def _search_and_fetch_source(
     min_score: float = 50.0,
     cancel_event: threading.Event | None = None,
     include_translation: bool = False,
-) -> list[tuple[Source, LyricResult]]:
+) -> list[tuple[Any, LyricResult]]:
+    _ensure_lddc_loaded()
     if cancel_event is not None and cancel_event.is_set():
         return []
     primary_artist = artists[0] if artists else ""
@@ -1017,6 +1113,7 @@ def fetch_best_lyrics(
     force_refresh: bool = False,
 ) -> tuple[LyricResult | None, list[LyricResult]]:
     """Fetch verbatim original lyrics (with optional bilingual translation, LRCLIB uncensoring & GD fallback)."""
+    _ensure_lddc_loaded()
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCancelledError("已取消")
     if force_refresh:

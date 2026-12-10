@@ -18,9 +18,10 @@ from ..lyrics_service import (
     shift_lddc_lyrics,
     shift_lrc_timestamps,
 )
+from ..matcher import is_same_song
 from ..models import CoverArt, GDTrack, LyricResult, LyricsStyle, TrackBundle, gd_quality_label
+from ..preview_cache import PreviewAudioCache
 from ..tagger import load_cover_from_file, sanitize_filename
-from .dialogs import CoverLightboxDialog
 from .dpi_utils import render_hidpi_cover_pixmap
 from .icons import make_icon
 from .theme import lyric_highlight_colors
@@ -43,7 +44,8 @@ class _InspectorMixin:
         self.album_artist_edit.setText(self._original_meta.get("album_artist", ""))
 
         if apply_cover:
-            self._set_cover(bundle.cover)
+            cands = list(bundle.cover_candidates) if bundle.cover_candidates else ([bundle.cover] if bundle.cover is not None else [])
+            self._set_cover_candidates(cands, bundle.cover)
         self._record_bundle_probed_qualities(bundle)
         self._populate_audio_source_switcher(bundle)
         self._refresh_quality_badge(bundle)
@@ -69,8 +71,10 @@ class _InspectorMixin:
             self._update_preview_source(str(bundle.local_audio_path), dur)
         else:
             dur = bundle.selected_track.quality.duration_sec if bundle.selected_track.quality else None
-            self._update_preview_source(bundle.selected_track.audio_url or "", dur)
-            if self._mode == "gd":
+            ckey = PreviewAudioCache.make_key(t.source, t.id, self.settings.gd_audio_br)
+            ext = (t.quality.extension if t.quality and t.quality.extension else ".flac")
+            self._update_preview_source(t.audio_url or "", dur, cache_key=ckey, ext=ext)
+            if self._effective_inspector_mode() == "gd":
                 self._sync_candidate_table_selection(bundle.selected_track)
         self._suppress_editor_sync = False
         self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
@@ -79,8 +83,12 @@ class _InspectorMixin:
         self.status_label.setText("已備妥")
         if getattr(self, "_autoplay_after_bundle_load", False):
             self._autoplay_after_bundle_load = False
-            if self._preview_source and self.audio_player.state == "stopped":
-                self._toggle_preview_play()
+            if self._preview_source:
+                self._start_preview_playback(
+                    self._preview_source,
+                    cache_key=self._preview_cache_key,
+                    ext=self._preview_ext,
+                )
 
     def _format_gd_quality_text(self, track: GDTrack, *, include_strict_hint: bool = True) -> str:
         q = track.quality
@@ -95,18 +103,41 @@ class _InspectorMixin:
         return f"{q.quality_label()}{downgrade_suffix}{src_suffix}{strict_suffix}"
 
     def _populate_audio_source_switcher(self, bundle: TrackBundle) -> None:
+        if bundle.local_audio_path is not None:
+            self.quality_badge.set_options([])
+            return
         playable = [
             c for c in bundle.probed_counterparts
             if c.audio_url and c.quality is not None
         ]
-        if bundle.local_audio_path is None and len(playable) >= 2:
+        probed_sources = {c.source for c in bundle.probed_counterparts}
+        probed_sources.add(bundle.selected_track.source)
+        unprobed_alts: list[GDTrack] = []
+        seen_alt_sources: set[str] = set()
+        cand_pool = (
+            self._workspace_states["gd"].candidates
+            if (self._mode != "gd" and self._workspace_states["gd"].candidates)
+            else self._candidates
+        )
+        for cand in cand_pool:
+            if cand.source in probed_sources or cand.source in seen_alt_sources:
+                continue
+            if cand.quality is not None or (self.settings.gd_audio_br, cand.source, cand.id) in self._probed_qualities:
+                continue
+            if is_same_song(bundle.selected_track, cand):
+                unprobed_alts.append(cand)
+                seen_alt_sources.add(cand.source)
+
+        if len(playable) >= 2 or (playable and unprobed_alts):
             selected_idx = 0
             cur_key = (bundle.selected_track.source, bundle.selected_track.id)
-            items: list[tuple[str, GDTrack]] = []
+            items: list[tuple[str, object]] = []
             for idx, cand in enumerate(playable):
                 items.append((self._format_gd_quality_text(cand, include_strict_hint=False), cand))
                 if (cand.source, cand.id) == cur_key:
                     selected_idx = idx
+            for alt in unprobed_alts:
+                items.append((f"按需探測 {alt.source_label} 同曲音質...", ("probe_counterpart", alt)))
             self.quality_badge.set_options(items, current_index=selected_idx)
         else:
             self.quality_badge.set_options([])
@@ -126,6 +157,46 @@ class _InspectorMixin:
         if self._current_bundle is None or self._current_bundle.local_audio_path is not None:
             return
         chosen = self.quality_badge.option_data(index)
+        if isinstance(chosen, tuple) and len(chosen) == 2 and chosen[0] == "probe_counterpart":
+            alt_track = chosen[1]
+            if not isinstance(alt_track, GDTrack) or self._workers.is_foreground_busy():
+                return
+            bundle_ref = self._current_bundle
+            target_br = self.settings.gd_audio_br
+
+            def _on_probed(probed: GDTrack) -> None:
+                if self._current_bundle is not bundle_ref:
+                    return
+                if not probed.audio_url or probed.quality is None:
+                    self.toast.show_toast(f"{alt_track.source_label} 無可用串流", level="warning")
+                    self._populate_audio_source_switcher(bundle_ref)
+                    return
+                bundle_ref.probed_counterparts = [
+                    c for c in bundle_ref.probed_counterparts if (c.source, c.id) != (probed.source, probed.id)
+                ] + [probed]
+                bundle_ref.selected_track = probed
+                self._record_bundle_probed_qualities(bundle_ref)
+                self._populate_audio_source_switcher(bundle_ref)
+                self._refresh_quality_badge(bundle_ref)
+                dur = probed.quality.duration_sec if probed.quality else None
+                ckey = PreviewAudioCache.make_key(probed.source, probed.id, target_br)
+                ext = probed.quality.extension if probed.quality and probed.quality.extension else ".flac"
+                self._update_preview_source(probed.audio_url, dur, cache_key=ckey, ext=ext)
+                if self._effective_inspector_mode() == "gd":
+                    self._sync_candidate_table_selection(probed)
+                q_lbl = probed.quality.quality_label()
+                self.status_label.setText(f"已切換音源：{probed.source_label}（{q_lbl}）")
+
+            self._launch_worker(
+                self.pipeline.gd_client.probe_track_audio,
+                alt_track,
+                br=target_br,
+                on_success=_on_probed,
+                status_text=f"正在探測 {alt_track.source_label} 同曲音質...",
+                use_cancel_callback=True,
+            )
+            return
+
         if not isinstance(chosen, GDTrack):
             return
         self._current_bundle.selected_track = chosen
@@ -136,8 +207,10 @@ class _InspectorMixin:
             )
         self._refresh_quality_badge(self._current_bundle)
         dur = chosen.quality.duration_sec if chosen.quality else None
-        self._update_preview_source(chosen.audio_url or "", dur)
-        if self._mode == "gd":
+        ckey = PreviewAudioCache.make_key(chosen.source, chosen.id, self.settings.gd_audio_br)
+        ext = chosen.quality.extension if chosen.quality and chosen.quality.extension else ".flac"
+        self._update_preview_source(chosen.audio_url or "", dur, cache_key=ckey, ext=ext)
+        if self._effective_inspector_mode() == "gd":
             self._sync_candidate_table_selection(chosen)
         q_lbl = chosen.quality.quality_label() if chosen.quality else ""
         self.status_label.setText(
@@ -145,7 +218,7 @@ class _InspectorMixin:
         )
 
     def _refresh_tag_diff(self) -> None:
-        if self._mode in ("gd", "queue") or not self._original_meta:
+        if self._effective_inspector_mode() == "gd" or not self._original_meta:
             for ed in (
                 self.title_edit,
                 self.artist_edit,
@@ -204,9 +277,8 @@ class _InspectorMixin:
         self._update_export_enabled()
 
     def _update_export_enabled(self) -> None:
-        if self._mode == "queue":
-            enabled = False
-        elif self._mode == "batch":
+        eff_mode = self._effective_inspector_mode()
+        if eff_mode == "batch":
             enabled = any(it.checked for it in self._batch_items)
         elif self._current_bundle is None:
             enabled = False
@@ -219,7 +291,7 @@ class _InspectorMixin:
                 and q is not None
                 and (not self.settings.effective_strict_24bit or q.is_24bit_lossless)
             )
-        self.export_btn.setEnabled(enabled)
+        self.export_btn.setEnabled(enabled and not self._foreground_busy)
 
     # --- Audio Preview Bar & Live Sync Highlight ---
 
@@ -234,18 +306,19 @@ class _InspectorMixin:
         self._on_editor_field_changed()
 
     def _sync_copy_url_visibility(self) -> None:
-        is_http = self._mode == "gd" and self._preview_source.startswith(("http://", "https://"))
+        is_http = self._effective_inspector_mode() == "gd" and self._preview_source.startswith(("http://", "https://"))
         self.copy_url_btn.setVisible(is_http)
         self.copy_url_btn.setEnabled(is_http)
 
-    def _visible_playable_rows(self) -> list[int]:
-        if self._mode in ("gd", "local"):
+    def _visible_playable_rows(self, mode: str | None = None) -> list[int]:
+        eff_mode = mode if mode in ("gd", "local", "batch") else self._effective_inspector_mode()
+        if eff_mode in ("gd", "local"):
             return [
                 r
                 for r in range(self.candidate_table.rowCount())
                 if not self.candidate_table.isRowHidden(r) and r < len(self._candidates)
             ]
-        if self._mode == "batch":
+        if eff_mode == "batch":
             return [
                 r
                 for r in range(self.batch_table.rowCount())
@@ -253,9 +326,15 @@ class _InspectorMixin:
             ]
         return []
 
+    def _is_preview_showing_playing(self) -> bool:
+        if not self._playing_source:
+            return True
+        return bool(self._preview_source) and self._preview_source == self._playing_source
+
     def _refresh_preview_transport_state(self) -> None:
         has_src = bool(self._preview_source)
-        state = self.audio_player.state
+        showing_playing = self._is_preview_showing_playing()
+        state = self.audio_player.state if showing_playing else "stopped"
         is_active = state in ("playing", "paused")
         visible_rows = self._visible_playable_rows()
         can_step = len(visible_rows) >= 2
@@ -270,7 +349,8 @@ class _InspectorMixin:
 
     def _refresh_preview_transport_icons(self) -> None:
         pal = self._palette
-        state = self.audio_player.state
+        showing_playing = self._is_preview_showing_playing()
+        state = self.audio_player.state if showing_playing else "stopped"
         play_icon = "pause" if state == "playing" else "play"
         play_col = (
             pal.accent
@@ -302,6 +382,7 @@ class _InspectorMixin:
         seek_col = pal.text if self.preview_back10_btn.isEnabled() else pal.text_tertiary
         self.preview_back10_btn.setIcon(make_icon("rewind_10", seek_col, size=16))
         self.preview_fwd10_btn.setIcon(make_icon("forward_10", seek_col, size=16))
+        self._refresh_now_playing_bar()
 
     def _toggle_preview_shuffle(self) -> None:
         self._preview_shuffle = not bool(getattr(self, "_preview_shuffle", False))
@@ -314,11 +395,12 @@ class _InspectorMixin:
         self._preview_repeat = nxt
         self._refresh_preview_transport_icons()
 
-    def _step_preview_track(self, delta: int, *, autoplay: bool = True) -> None:
-        rows = self._visible_playable_rows()
+    def _step_preview_track(self, delta: int, *, autoplay: bool = True, mode_override: str | None = None) -> None:
+        eff_mode = mode_override if mode_override in ("gd", "local", "batch") else self._effective_inspector_mode()
+        rows = self._visible_playable_rows(eff_mode)
         if not rows:
             return
-        if self._mode in ("gd", "local"):
+        if eff_mode in ("gd", "local"):
             cur = self.candidate_table.currentRow()
             if getattr(self, "_preview_shuffle", False) and delta > 0 and len(rows) > 1:
                 pool = [r for r in rows if r != cur]
@@ -333,15 +415,23 @@ class _InspectorMixin:
             self._suppress_table_select = True
             self.candidate_table.selectRow(target_row)
             self._suppress_table_select = False
+            if eff_mode in self._workspace_states:
+                self._workspace_states[eff_mode].selected_row = target_row
             clicked = self._candidates[target_row]
-            if self._mode == "gd" and self._select_probed_counterpart(clicked):
+            if eff_mode == "gd" and self._select_probed_counterpart(clicked):
                 self._autoplay_after_bundle_load = False
                 if autoplay and self._preview_source:
-                    self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
-                    self.audio_player.play(self._preview_source)
+                    self._start_preview_playback(
+                        self._preview_source,
+                        cache_key=self._preview_cache_key,
+                        ext=self._preview_ext,
+                    )
                 return
-            self._load_candidate_bundle(clicked)
-        elif self._mode == "batch":
+            if eff_mode == self._effective_inspector_mode():
+                self._load_candidate_bundle(clicked)
+            else:
+                self._load_candidate_bundle(clicked, target_mode_override=eff_mode)
+        elif eff_mode == "batch":
             cur = self.batch_table.currentRow()
             if getattr(self, "_preview_shuffle", False) and delta > 0 and len(rows) > 1:
                 pool = [r for r in rows if r != cur]
@@ -351,10 +441,142 @@ class _InspectorMixin:
                 target_row = rows[idx]
             else:
                 target_row = rows[0] if delta >= 0 else rows[-1]
+            self._active_batch_idx = target_row
             self.batch_table.selectRow(target_row)
+            if self._mode != "batch" and 0 <= target_row < len(self._batch_items):
+                self._apply_batch_item_to_right_pane(self._batch_items[target_row])
             if autoplay and self._preview_source:
-                self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
-                self.audio_player.play(self._preview_source)
+                self._start_preview_playback(self._preview_source)
+
+    def _start_preview_playback(
+        self,
+        source: str,
+        *,
+        cache_key: str = "",
+        ext: str = ".flac",
+        start_pos_sec: float = 0.0,
+        reset_retries: bool = True,
+    ) -> None:
+        """Start the single global AudioPreviewPlayer, using 5-track LRU local cache when available."""
+        clean_src = str(source or "").strip()
+        if not clean_src:
+            return
+        self._playing_source = clean_src
+        self._playing_cache_key = cache_key
+        self._playing_ext = ext or ".flac"
+        self._playing_mode = self._effective_inspector_mode()
+        self._playing_duration = self._preview_duration
+        self._playing_track = (
+            self._current_bundle.selected_track
+            if (self._current_bundle is not None and self._current_bundle.local_audio_path is None)
+            else None
+        )
+        title_txt = self.title_edit.text().strip()
+        artist_txt = self.artist_edit.text().strip()
+        if not title_txt and self._playing_track is not None:
+            title_txt = self._playing_track.name
+        if not artist_txt and self._playing_track is not None:
+            artist_txt = self._playing_track.artist_str
+        if not title_txt:
+            title_txt = Path(clean_src).stem if not clean_src.startswith(("http://", "https://")) else "試聽曲目"
+        self._playing_title = title_txt
+        self._playing_artist = artist_txt
+        self._playing_batch_idx = self._active_batch_idx if self._playing_mode == "batch" else None
+        if reset_retries:
+            self._preview_stall_retries = 0
+
+        self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
+        cached_path = self.preview_cache.get(cache_key) if cache_key else None
+        if cached_path is not None:
+            self.preview_cache.set_protected_path(cached_path)
+            target = str(cached_path)
+        else:
+            self.preview_cache.set_protected_path(None)
+            target = clean_src
+            if cache_key and clean_src.startswith(("http://", "https://")):
+                self.preview_cache.prefetch_async(
+                    cache_key,
+                    clean_src,
+                    self._playing_ext,
+                    self.pipeline.gd_client.download_audio,
+                )
+
+        if start_pos_sec > 0.0:
+            self.audio_player.play(target, start_pos_sec=start_pos_sec)
+        else:
+            self.audio_player.play(target)
+        self._refresh_preview_transport_state()
+        self._refresh_now_playing_bar()
+
+    def _refresh_now_playing_bar(self) -> None:
+        wrap = getattr(self, "now_playing_wrap", None)
+        if wrap is None:
+            return
+        state = self.audio_player.state
+        active = bool(self._playing_source) and state in ("playing", "paused", "loading")
+        wrap.setVisible(active)
+        sep = getattr(self, "_status_now_playing_sep", None)
+        if sep is not None:
+            sep.setVisible(active)
+        if not active:
+            self.now_playing_label_btn.set_running(False)
+            return
+        pal = self._palette
+        is_playing = state == "playing"
+        self.now_playing_toggle_btn.setIcon(
+            make_icon("pause" if is_playing else "play", pal.accent if is_playing else pal.text, size=12)
+        )
+        self.now_playing_toggle_btn.setToolTip("暫停" if is_playing else "播放")
+        rep_mode = str(getattr(self, "_preview_repeat", "off"))
+        rep_icon = {"all": "repeat", "one": "repeat_one"}.get(rep_mode, "repeat_off")
+        rep_col = pal.accent if rep_mode != "off" else pal.muted
+        rep_tip = {"all": "循環模式：列表循環", "one": "循環模式：單曲循環"}.get(rep_mode, "循環模式：關閉")
+        self.now_playing_repeat_btn.setChecked(rep_mode != "off")
+        self.now_playing_repeat_btn.setIcon(make_icon(rep_icon, rep_col, size=13))
+        self.now_playing_repeat_btn.setToolTip(rep_tip)
+        title = (self._playing_title or "").strip()
+        artist = (self._playing_artist or "").strip()
+        full = f"{title} - {artist}" if (title and artist) else (title or artist)
+        self.now_playing_label_btn.set_text_colors(normal_hex=pal.muted, hover_hex=pal.text)
+        self.now_playing_label_btn.setText(full)
+        self.now_playing_label_btn.set_running(is_playing)
+        self.now_playing_label_btn.setToolTip(f"{full}\n點擊定位至此曲目" if full else "點擊定位至此曲目")
+
+    def _toggle_global_now_playing(self) -> None:
+        if not self._playing_source:
+            return
+        state = self.audio_player.state
+        if state == "playing":
+            self.audio_player.pause()
+        elif state == "paused":
+            self.audio_player.resume()
+        else:
+            self._start_preview_playback(
+                self._playing_source,
+                cache_key=self._playing_cache_key,
+                ext=self._playing_ext,
+            )
+
+    def _focus_now_playing_track(self) -> None:
+        if not self._playing_source:
+            return
+        if self._inspector_hidden_by_user:
+            self._inspector_hidden_by_user = False
+            self.view_toggle_btn.setChecked(True)
+            self._animate_inspector_visibility(True)
+        target_mode = self._playing_mode if self._playing_mode in ("gd", "local", "batch") else ""
+        if target_mode and self._mode != target_mode:
+            self.set_mode(target_mode)
+        if target_mode == "gd" and self._playing_track is not None:
+            self._sync_candidate_table_selection(self._playing_track)
+            if self._preview_source != self._playing_source:
+                if not self._select_probed_counterpart(self._playing_track):
+                    self._load_candidate_bundle(self._playing_track)
+        elif target_mode == "batch" and self._playing_batch_idx is not None:
+            if 0 <= self._playing_batch_idx < len(self._batch_items):
+                self._active_batch_idx = self._playing_batch_idx
+                self.batch_table.selectRow(self._playing_batch_idx)
+                self._apply_batch_item_to_right_pane(self._batch_items[self._playing_batch_idx])
 
     def _seek_preview_relative(self, delta_sec: float) -> None:
         if not self._preview_source or self._preview_duration <= 0.0:
@@ -381,54 +603,123 @@ class _InspectorMixin:
             self.preview_slider.setValue(ratio)
             self.preview_slider.blockSignals(False)
         self.preview_elapsed_label.setText(format_mmss_hundredths(clamped))
-        if self.audio_player.state in ("playing", "paused"):
+        if self._is_preview_showing_playing() and self.audio_player.state in ("playing", "paused"):
+            # Upgrade active remote stream seamlessly to completed local cache on seek to avoid HTTP Range stalls
+            if (
+                self._playing_cache_key
+                and self.audio_player.current_source.lower().startswith(("http://", "https://"))
+            ):
+                cached_path = self.preview_cache.get(self._playing_cache_key)
+                if cached_path is not None:
+                    self.preview_cache.set_protected_path(cached_path)
+                    self.audio_player.play(str(cached_path), start_pos_sec=clamped)
+                    return
             self.audio_player.seek(clamped)
+
+    def _on_preview_stream_stalled(self, pos_sec: float) -> None:
+        if self._is_closing:
+            return
+        src = self._playing_source or self._preview_source
+        if not src:
+            return
+        cached_path = self.preview_cache.get(self._playing_cache_key) if self._playing_cache_key else None
+        if cached_path is not None and self.audio_player.current_source != str(cached_path):
+            self._start_preview_playback(
+                src,
+                cache_key=self._playing_cache_key,
+                ext=self._playing_ext,
+                start_pos_sec=max(0.0, float(pos_sec)),
+                reset_retries=False,
+            )
+            return
+        if self._preview_stall_retries < 1:
+            self._preview_stall_retries += 1
+            self._start_preview_playback(
+                src,
+                cache_key=self._playing_cache_key,
+                ext=self._playing_ext,
+                start_pos_sec=max(0.0, float(pos_sec)),
+                reset_retries=False,
+            )
+            return
+        self.status_label.setText("試聽串流中斷，請重新點擊播放")
+        self.toast.show_toast("試聽串流中斷，請再點播放或切換音源", level="warning")
 
     def _on_preview_playback_ended(self) -> None:
         if self._is_closing:
             return
         rep = str(getattr(self, "_preview_repeat", "off"))
-        if rep == "one" and self._preview_source:
-            self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
-            self.audio_player.play(self._preview_source)
+        active_src = self._playing_source or self._preview_source
+        if rep == "one" and active_src:
+            self._start_preview_playback(
+                active_src,
+                cache_key=self._playing_cache_key or self._preview_cache_key,
+                ext=self._playing_ext or self._preview_ext,
+            )
             return
-        rows = self._visible_playable_rows()
+        eff_mode = self._playing_mode or self._effective_inspector_mode()
+        rows = self._visible_playable_rows(eff_mode)
         if len(rows) < 2:
             return
         is_playlist_or_album = (
-            self._mode == "gd"
+            eff_mode == "gd"
             and hasattr(self, "search_mode_bar")
             and self.search_mode_bar.current_mode in ("album", "playlist")
         )
         if rep == "all" or getattr(self, "_preview_shuffle", False) or is_playlist_or_album:
             if rep != "all" and not getattr(self, "_preview_shuffle", False):
-                cur = self.candidate_table.currentRow() if self._mode in ("gd", "local") else self.batch_table.currentRow()
+                cur = self.candidate_table.currentRow() if eff_mode in ("gd", "local") else self.batch_table.currentRow()
                 if cur in rows and rows.index(cur) == len(rows) - 1:
                     return
-            self._step_preview_track(1, autoplay=True)
+            self._step_preview_track(1, autoplay=True, mode_override=eff_mode)
 
-    def _update_preview_source(self, source: str, duration_sec: float | None = None) -> None:
+    def _update_preview_source(
+        self,
+        source: str,
+        duration_sec: float | None = None,
+        *,
+        cache_key: str = "",
+        ext: str = ".flac",
+        stop_playback: bool = False,
+    ) -> None:
         clean_src = source.strip()
-        if clean_src == self._preview_source and self.audio_player.state != "stopped":
+        if stop_playback and self.audio_player.state != "stopped":
+            self._playing_source = ""
+            self._playing_cache_key = ""
+            self.preview_cache.set_protected_path(None)
+            self.audio_player.stop()
+
+        self._preview_source = clean_src
+        self._preview_cache_key = cache_key
+        self._preview_ext = ext or ".flac"
+
+        if (
+            clean_src
+            and self._playing_source == clean_src
+            and self.audio_player.state != "stopped"
+        ):
             if duration_sec and duration_sec > 0:
                 self._preview_duration = float(duration_sec)
-                self.preview_total_label.setText(format_mmss_hundredths(self._preview_duration))
+            elif self._playing_duration > 0:
+                self._preview_duration = self._playing_duration
+            self.preview_total_label.setText(format_mmss_hundredths(self._preview_duration))
+            if self._preview_duration > 0 and self._preview_position > 0:
+                ratio = max(0, min(1000, int(round((self._preview_position / self._preview_duration) * 1000))))
+                self.preview_slider.blockSignals(True)
+                self.preview_slider.setValue(ratio)
+                self.preview_slider.blockSignals(False)
+                self.preview_elapsed_label.setText(format_mmss_hundredths(self._preview_position))
             self._sync_copy_url_visibility()
             self._refresh_preview_transport_state()
             return
-        if clean_src != self._preview_source and self.audio_player.state != "stopped":
-            self.audio_player.stop()
-        self._preview_source = clean_src
+
         self._preview_duration = float(duration_sec) if duration_sec and duration_sec > 0 else 0.0
-        self._preview_position = 0.0
-        self._pending_seek_origin = 0.0
-        self._pending_seek_target = None
-        self._pending_seek_until = 0.0
         self._reset_preview_controls(has_src=bool(self._preview_source))
         self._sync_copy_url_visibility()
 
     def _reset_preview_controls(self, *, has_src: bool) -> None:
-        self._preview_position = 0.0
+        if self._is_preview_showing_playing():
+            self._preview_position = 0.0
         self._pending_seek_origin = 0.0
         self._pending_seek_target = None
         self._pending_seek_until = 0.0
@@ -444,19 +735,30 @@ class _InspectorMixin:
     def _toggle_preview_play(self) -> None:
         if not self._preview_source:
             rows = self._visible_playable_rows()
-            if rows and self._mode in ("gd", "local"):
+            if rows and self._effective_inspector_mode() in ("gd", "local"):
                 self._step_preview_track(0, autoplay=True)
             return
-        state = self.audio_player.state
-        if state == "playing":
-            self.audio_player.pause()
-        elif state == "paused":
-            self.audio_player.resume()
-        else:
-            self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
-            self.audio_player.play(self._preview_source)
+        if self._is_preview_showing_playing():
+            state = self.audio_player.state
+            if state == "playing":
+                self.audio_player.pause()
+                return
+            if state == "paused":
+                self.audio_player.resume()
+                return
+        self._start_preview_playback(
+            self._preview_source,
+            cache_key=self._preview_cache_key,
+            ext=self._preview_ext,
+        )
 
     def _on_preview_state_changed(self, state: str) -> None:
+        if state == "stopped":
+            self.preview_cache.set_protected_path(None)
+        self._refresh_now_playing_bar()
+        if not self._is_preview_showing_playing():
+            self._refresh_preview_transport_state()
+            return
         if state in ("playing", "paused"):
             self._refresh_preview_transport_state()
         else:
@@ -464,6 +766,10 @@ class _InspectorMixin:
             self._highlight_lyric_line(None)
 
     def _on_preview_position_changed(self, pos_sec: float, dur_sec: float) -> None:
+        if dur_sec > 0:
+            self._playing_duration = dur_sec
+        if not self._is_preview_showing_playing():
+            return
         if dur_sec > 0:
             self._preview_duration = dur_sec
         dur = self._preview_duration
@@ -498,7 +804,7 @@ class _InspectorMixin:
                 lview.set_playback_position(pos_sec)
 
     def _on_lyrics_preview_seek(self, pos_sec: float) -> None:
-        if self._preview_source and self.audio_player.state in ("playing", "paused"):
+        if self._preview_source and self._is_preview_showing_playing() and self.audio_player.state in ("playing", "paused"):
             self._commit_preview_seek(pos_sec)
 
     def _highlight_lyric_line(self, line_idx: int | None) -> None:
@@ -666,7 +972,90 @@ class _InspectorMixin:
         self._more_tags_anim = anim
         anim.start()
 
-    def _set_cover(self, cover: CoverArt | None) -> None:
+    def _set_cover_candidates(self, candidates: list[CoverArt], active_cover: CoverArt | None = None) -> None:
+        """Register ordered cover candidates (NetEase first) and display `active_cover` (or index 0)."""
+        clean: list[CoverArt] = []
+        seen_data: set[bytes] = set()
+        for c in candidates:
+            if c is None or not c.data:
+                continue
+            if c.data not in seen_data:
+                seen_data.add(c.data)
+                clean.append(c)
+        if active_cover is not None and active_cover.data and active_cover.data not in seen_data:
+            clean.insert(0, active_cover)
+        self._cover_candidates = clean
+        idx = -1
+        if clean:
+            idx = 0
+            if active_cover is not None:
+                for i, c in enumerate(clean):
+                    if c is active_cover or c.data == active_cover.data:
+                        idx = i
+                        break
+        self._active_cover_idx = idx
+        chosen = clean[idx] if 0 <= idx < len(clean) else None
+        self._set_cover(chosen, preserve_candidates=True)
+
+    def _apply_custom_cover(self, cover: CoverArt) -> None:
+        """Apply a user-picked or dropped cover tagged as '自訂' while preserving other candidates for switching."""
+        if not cover.source_label:
+            cover.source_label = "自訂"
+        else:
+            cover.source_label = "自訂"
+        rest = [c for c in self._cover_candidates if c.source_label != "自訂" and c.data != cover.data]
+        self._cover_candidates = [cover] + rest
+        self._active_cover_idx = 0
+        if self._current_bundle is not None:
+            self._current_bundle.cover = cover
+            self._current_bundle.cover_candidates = list(self._cover_candidates)
+        self._set_cover(cover, preserve_candidates=True)
+
+    def _step_cover_candidate(self, delta: int) -> None:
+        """Cycle through available cover sources (NetEase, iTunes, GD fallback, Custom) and sync to export."""
+        total = len(self._cover_candidates)
+        if total < 2:
+            return
+        cur = self._active_cover_idx if 0 <= self._active_cover_idx < total else 0
+        nxt = (cur + delta) % total
+        self._active_cover_idx = nxt
+        chosen = self._cover_candidates[nxt]
+        if self._current_bundle is not None:
+            self._current_bundle.cover = chosen
+        self._set_cover(chosen, preserve_candidates=True)
+        self._on_editor_field_changed()
+
+    def _refresh_cover_controls(self) -> None:
+        badge = getattr(self, "cover_source_badge", None)
+        prev_btn = getattr(self, "cover_prev_btn", None)
+        next_btn = getattr(self, "cover_next_btn", None)
+        total = len(self._cover_candidates)
+        has_cover = self._current_cover is not None
+        if badge is not None:
+            if has_cover:
+                src_lbl = (self._current_cover.source_label or "").strip() or "封面"
+                if total >= 2 and 0 <= self._active_cover_idx < total:
+                    badge.setText(f"{src_lbl} {self._active_cover_idx + 1}/{total}")
+                else:
+                    badge.setText(src_lbl)
+                badge.setVisible(True)
+            else:
+                badge.setText("")
+                badge.setVisible(False)
+        can_switch = total >= 2
+        pal = self._palette
+        col = pal.text if can_switch else pal.text_tertiary
+        if prev_btn is not None:
+            prev_btn.setEnabled(can_switch)
+            prev_btn.setIcon(make_icon("chevron_left", col, size=14))
+        if next_btn is not None:
+            next_btn.setEnabled(can_switch)
+            next_btn.setIcon(make_icon("chevron_right", col, size=14))
+
+    def _set_cover(self, cover: CoverArt | None, *, preserve_candidates: bool = False) -> None:
+        if not preserve_candidates:
+            self._cover_candidates = [cover] if cover is not None else []
+            self._active_cover_idx = 0 if cover is not None else -1
         self._current_cover = cover
         has_valid = False
         if cover is None:
@@ -701,6 +1090,7 @@ class _InspectorMixin:
 
         self.save_cover_btn.setEnabled(has_valid)
         self._set_widget_prop(self.cover_label, "hasCover", "true" if has_valid else "false")
+        self._refresh_cover_controls()
         if self.settings.adaptive_accent:
             self._schedule_adaptive_theme()
         self._refresh_tag_diff()
@@ -708,6 +1098,8 @@ class _InspectorMixin:
     def _open_cover_lightbox(self) -> None:
         if self._current_cover is None:
             return
+        from .dialogs import CoverLightboxDialog
+
         CoverLightboxDialog(
             self._current_cover,
             self._palette,
@@ -773,7 +1165,7 @@ class _InspectorMixin:
             return
         try:
             cover = load_cover_from_file(Path(chosen))
-            self._set_cover(cover)
+            self._apply_custom_cover(cover)
             self._on_editor_field_changed()
             self.status_label.setText(f"已更換本地封面 ({cover.width}×{cover.height})")
             self.toast.show_toast("已套用新封面", level="success")

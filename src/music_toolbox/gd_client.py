@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
+import ssl
 import threading
 import time
 import unicodedata
@@ -12,29 +14,46 @@ from collections import OrderedDict, deque
 from dataclasses import replace
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 from urllib.parse import urlparse
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from .audio_probe import probe_remote_audio
 from .gd_import import extract_netease_playlist_id
 from .image_ops import validate_and_probe_image
 from .io_utils import atomic_write_json
-from .matcher import score_gd_candidate
+from .matcher import normalize_compact, score_gd_candidate
 from .models import (
     GD_SOURCE_CATALOG,
     GD_VALID_BRS,
     CoverArt,
     DownloadCancelledError,
     GDTrack,
+    gd_source_label,
     normalize_gd_source_id,
 )
+
+_HTTPX_LOCK = threading.Lock()
+httpx: Any = None
+
+
+def _ensure_httpx() -> Any:
+    """Import httpx lazily so GUI startup stays fast; warmed post-show on a background thread."""
+    global httpx
+    if httpx is None:
+        with _HTTPX_LOCK:
+            if httpx is None:
+                import httpx as _httpx
+
+                httpx = _httpx
+    return httpx
+
 
 GD_API_URL = "https://music-api.gdstudio.xyz/api.php"
 _DEAD_URL_STATUS_CODES = (403, 404, 410)
 _RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
-_SERVER_OUTAGE_STATUS_CODES = (500, 502, 503, 504)
 _HOST_COOLDOWN_SEC = 20.0
 _SOURCE_COOLDOWN_SEC = 45.0
 
@@ -64,18 +83,33 @@ def format_gd_error_message(
     status_code: int | None = None,
 ) -> tuple[str, str, int | None, bool]:
     """Translate raw httpx/JSON failures into ``(user_message, short_reason, status_code, is_host_wide)``."""
+    _ensure_httpx()
     if isinstance(exc, GDServiceUnavailableError):
         return str(exc), exc.reason, exc.status_code, exc.host_wide
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         if code == 429:
-            return "GD API 請求次數達上限，請稍後再試", "HTTP 429 請求受限", code, True
-        if code in (502, 503, 504):
+            return "GD API 請求次數達上限（1 分鐘最多 10 次），請稍後再試", "HTTP 429 請求受限", code, True
+        if code == 503:
+            return "GD API 伺服器繁忙（HTTP 503），請稍後再試", "HTTP 503 伺服器繁忙", code, True
+        if code in (502, 504):
             return f"GD API 暫時無法連線（HTTP {code}），伺服器可能正在維護或過載", f"HTTP {code} 暫時維護", code, True
         if code >= 500:
             return f"GD API 伺服器錯誤（HTTP {code}），請稍後再試", f"HTTP {code} 伺服器錯誤", code, True
         if code in (401, 403):
             return f"GD API 拒絕存取（HTTP {code}）", f"HTTP {code} 拒絕存取", code, True
+        if code == 400:
+            detail = ""
+            try:
+                payload = exc.response.json()
+                if isinstance(payload, dict):
+                    detail = str(payload.get("detail") or "").strip()
+            except Exception:
+                detail = ""
+            if "source" in detail.lower() and "not supported" in detail.lower():
+                return "此音源或模式目前未開放（GD API HTTP 400）", "音源未開放", code, False
+            if detail:
+                return f"GD API 請求參數不支援：{detail}", "HTTP 400", code, False
         return f"GD API 回應異常（HTTP {code}）", f"HTTP {code}", code, False
     if isinstance(exc, httpx.TimeoutException):
         return "GD API 連線逾時，請稍後再試", "連線逾時", status_code, False
@@ -96,19 +130,26 @@ DEFAULT_UA = (
 
 
 class RateLimiter:
-    """Observable, host-bucketed sliding 5-minute window limiter with optional cross-restart persistence."""
+    """Observable, host-bucketed dual-window limiter (default 10s burst + 60s main window) with persistence."""
 
     def __init__(
         self,
         min_interval_sec: float = 1.2,
-        max_per_window: int = 45,
-        window_sec: float = 300.0,
+        max_per_window: int = 9,
+        window_sec: float = 60.0,
         *,
+        burst_max: int | None = None,
+        burst_window_sec: float = 10.0,
         state_path: Path | None = None,
     ) -> None:
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.max_per_window = max(1, int(max_per_window))
         self.window_sec = max(1.0, float(window_sec))
+        if burst_max is None and self.max_per_window == 9 and self.window_sec == 60.0:
+            self.burst_max: int | None = 4
+        else:
+            self.burst_max = max(1, int(burst_max)) if burst_max is not None else None
+        self.burst_window_sec = max(0.5, float(burst_window_sec))
         self._state_path = state_path
         self._lock = threading.Lock()
         self._buckets: dict[str, deque[float]] = {"default": deque()}
@@ -140,12 +181,24 @@ class RateLimiter:
             q.popleft()
         return q
 
+    def _burst_wait_locked(self, q: deque[float], now_epoch: float) -> float:
+        if self.burst_max is None or not q:
+            return 0.0
+        cutoff = now_epoch - self.burst_window_sec
+        recent = [ts for ts in q if ts > cutoff]
+        if len(recent) >= self.burst_max:
+            return max(0.0, recent[0] + self.burst_window_sec - now_epoch)
+        return 0.0
+
     def _status_locked(self, bucket: str, now_epoch: float) -> tuple[int, int, float]:
         q = self._prune_locked(bucket, now_epoch)
         cooldown = max(0.0, self._cooldown_until_by_bucket.get(bucket, 0.0) - now_epoch)
         if len(q) >= self.max_per_window:
             window_cd = max(0.0, q[0] + self.window_sec - now_epoch)
             cooldown = max(cooldown, window_cd)
+        burst_cd = self._burst_wait_locked(q, now_epoch)
+        if burst_cd > 0.0:
+            cooldown = max(cooldown, burst_cd)
         return len(q), self.max_per_window, round(cooldown, 2)
 
     def _notify_listeners(self, status: tuple[int, int, float]) -> None:
@@ -198,13 +251,16 @@ class RateLimiter:
             return self._status_locked(bucket, time.time())
 
     def next_release_sec(self, bucket: str = "default") -> float:
-        """Return seconds until the oldest in-window request or server cooldown expires (0.0 if idle)."""
+        """Return seconds until the oldest in-window request, burst limit, or server cooldown expires (0.0 if idle)."""
         with self._lock:
             now_epoch = time.time()
             q = self._prune_locked(bucket, now_epoch)
             waits: list[float] = []
             if q:
                 waits.append(max(0.0, q[0] + self.window_sec - now_epoch))
+            burst_cd = self._burst_wait_locked(q, now_epoch)
+            if burst_cd > 0.0:
+                waits.append(burst_cd)
             cd = max(0.0, self._cooldown_until_by_bucket.get(bucket, 0.0) - now_epoch)
             if cd > 0.0:
                 waits.append(cd)
@@ -273,6 +329,12 @@ class RateLimiter:
                     window_wait = max(window_wait, win_cd)
                     wait_for = max(wait_for, win_cd)
 
+                burst_cd = self._burst_wait_locked(q, now_epoch)
+                if burst_cd > 0.0:
+                    b_wait = burst_cd + 0.05
+                    window_wait = max(window_wait, b_wait)
+                    wait_for = max(wait_for, b_wait)
+
                 last_req = self._last_request_by_bucket.get(bucket, 0.0)
                 since_last = now_mono - last_req
                 if last_req > 0 and since_last < self.min_interval_sec:
@@ -300,6 +362,20 @@ class RateLimiter:
             self._sleep_cancellable(min(wait_for, 1.0), cancel_event)
 
 
+_SSL_CTX_LOCK = threading.Lock()
+_SHARED_SSL_CTX: ssl.SSLContext | None = None
+
+
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    """Create and cache one shared default SSLContext so multiple httpx clients never rescan Windows CA certs."""
+    global _SHARED_SSL_CTX
+    if _SHARED_SSL_CTX is None:
+        with _SSL_CTX_LOCK:
+            if _SHARED_SSL_CTX is None:
+                _SHARED_SSL_CTX = ssl.create_default_context()
+    return _SHARED_SSL_CTX
+
+
 class GDClient:
     """Client for GD Studio's official public music API (default joox & netease, plus custom sources)."""
 
@@ -311,14 +387,21 @@ class GDClient:
         self,
         min_interval_sec: float = 1.2,
         cache_ttl_sec: float = 900.0,
-        url_cache_ttl_sec: float = 180.0,
+        url_cache_ttl_sec: float = 900.0,
         api_client: httpx.Client | None = None,
         cdn_client: httpx.Client | None = None,
         max_cache_entries: int = 256,
-        max_cover_entries: int = 32,
+        max_cover_entries: int = 24,
         rate_limit_state_path: Path | None = None,
     ) -> None:
-        self.rate_limiter = RateLimiter(min_interval_sec=min_interval_sec, state_path=rate_limit_state_path)
+        self.rate_limiter = RateLimiter(
+            min_interval_sec=min_interval_sec,
+            max_per_window=9,
+            window_sec=60.0,
+            burst_max=4,
+            burst_window_sec=10.0,
+            state_path=rate_limit_state_path,
+        )
         self.cache_ttl_sec = cache_ttl_sec
         self.url_cache_ttl_sec = min(float(cache_ttl_sec), max(1.0, float(url_cache_ttl_sec)))
         self._max_cache_entries = max(16, int(max_cache_entries))
@@ -336,34 +419,69 @@ class GDClient:
         self.last_partial_failures: list[tuple[str, str]] = []
         self._owns_api = api_client is None
         self._owns_cdn = cdn_client is None
-        pool_limits = httpx.Limits(
-            max_connections=20,
-            max_keepalive_connections=10,
-            keepalive_expiry=60.0,
-        )
-        self.api_client = api_client or httpx.Client(
-            timeout=httpx.Timeout(20.0, connect=10.0),
-            headers={"User-Agent": DEFAULT_UA},
-            follow_redirects=True,
-            limits=pool_limits,
-            http2=True,
-        )
-        self.cdn_client = cdn_client or httpx.Client(
-            timeout=httpx.Timeout(30.0, connect=10.0),
-            headers={"User-Agent": DEFAULT_UA},
-            follow_redirects=True,
-            limits=pool_limits,
-            http2=True,
-        )
+        self._http_lock = threading.Lock()
+        self._pool_limits: Any = None
+        self._api_client: httpx.Client | None = api_client
+        self._cdn_client: httpx.Client | None = cdn_client
+
+    def _get_pool_limits(self) -> Any:
+        if self._pool_limits is None:
+            hx = _ensure_httpx()
+            self._pool_limits = hx.Limits(
+                max_connections=20,
+                max_keepalive_connections=10,
+                keepalive_expiry=60.0,
+            )
+        return self._pool_limits
+
+    @property
+    def api_client(self) -> httpx.Client:
+        if self._api_client is None:
+            with self._http_lock:
+                if self._api_client is None:
+                    hx = _ensure_httpx()
+                    self._api_client = hx.Client(
+                        timeout=hx.Timeout(20.0, connect=10.0),
+                        headers={"User-Agent": DEFAULT_UA},
+                        follow_redirects=True,
+                        limits=self._get_pool_limits(),
+                        verify=_get_shared_ssl_context(),
+                        http2=True,
+                    )
+        return self._api_client
+
+    @api_client.setter
+    def api_client(self, value: httpx.Client) -> None:
+        self._api_client = value
+
+    @property
+    def cdn_client(self) -> httpx.Client:
+        if self._cdn_client is None:
+            with self._http_lock:
+                if self._cdn_client is None:
+                    hx = _ensure_httpx()
+                    self._cdn_client = hx.Client(
+                        timeout=hx.Timeout(30.0, connect=10.0),
+                        headers={"User-Agent": DEFAULT_UA},
+                        follow_redirects=True,
+                        limits=self._get_pool_limits(),
+                        verify=_get_shared_ssl_context(),
+                        http2=True,
+                    )
+        return self._cdn_client
+
+    @cdn_client.setter
+    def cdn_client(self, value: httpx.Client) -> None:
+        self._cdn_client = value
 
     def set_min_interval(self, min_interval_sec: float) -> None:
         self.rate_limiter.min_interval_sec = max(0.0, float(min_interval_sec))
 
     def close(self) -> None:
-        if self._owns_api:
-            self.api_client.close()
-        if self._owns_cdn:
-            self.cdn_client.close()
+        if self._owns_api and self._api_client is not None:
+            self._api_client.close()
+        if self._owns_cdn and self._cdn_client is not None:
+            self._cdn_client.close()
 
     def get_quota_status(self) -> tuple[int, int, float]:
         """Return ``(used, limit, cooldown_sec)`` for the active GD API rate-limit bucket."""
@@ -568,11 +686,6 @@ class GDClient:
                 while len(store) > cap:
                     store.popitem(last=False)
 
-    def _cache_delete(self, key: tuple[Any, ...]) -> None:
-        store, _ = self._cache_store_for(key)
-        with self._cache_lock:
-            store.pop(key, None)
-
     def invalidate_track_audio_cache(
         self,
         source: str,
@@ -599,6 +712,7 @@ class GDClient:
         max_server_retries: int = 1,
         bypass_health_guard: bool = False,
     ) -> tuple[Any, bool]:
+        _ensure_httpx()
         cache_key = ("json", tuple(sorted((k, str(v)) for k, v in params.items())))
         if not bypass_cache:
             cached = self._cache_get(cache_key)
@@ -864,20 +978,78 @@ class GDClient:
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> list[GDTrack]:
-        """Fetch playlist tracks via GD API ``netease_playlist`` (accepting URL or numeric ID)."""
+        """Fetch playlist tracks via GD API ``types=playlist`` (accepting URL or numeric ID)."""
         clean_source = normalize_gd_source_id(source) or "netease"
         playlist_id = extract_netease_playlist_id(playlist_id_or_url) or str(playlist_id_or_url or "").strip()
         if not playlist_id:
             return []
-        playlist_source = clean_source if clean_source.endswith("_playlist") else f"{clean_source}_playlist"
-        return self.search(
-            playlist_id,
-            source=playlist_source,
-            count=count,
-            page=page,
+        data = self._request_json(
+            {
+                "types": "playlist",
+                "source": clean_source,
+                "id": playlist_id,
+            },
             cancel_event=cancel_event,
             wait_cb=wait_cb,
         )
+        raw_items: list[Any] = []
+        if isinstance(data, list):
+            raw_items = data
+        elif isinstance(data, dict):
+            pl = data.get("playlist")
+            if isinstance(pl, dict) and isinstance(pl.get("tracks"), list):
+                raw_items = pl["tracks"]
+            elif isinstance(data.get("tracks"), list):
+                raw_items = data["tracks"]
+
+        tracks: list[GDTrack] = []
+        limit = max(0, int(count))
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or "").strip()
+            name = unicodedata.normalize("NFC", str(item.get("name") or "")).strip()
+            if not tid or not name:
+                continue
+
+            artists_raw = item.get("artist") if "artist" in item else (item.get("ar") or item.get("artists") or [])
+            artists: list[str] = []
+            if isinstance(artists_raw, str):
+                if artists_raw.strip():
+                    artists = [unicodedata.normalize("NFC", artists_raw).strip()]
+            elif isinstance(artists_raw, list):
+                for a in artists_raw:
+                    if isinstance(a, dict):
+                        nm = str(a.get("name") or "").strip()
+                    else:
+                        nm = str(a or "").strip()
+                    if nm:
+                        artists.append(unicodedata.normalize("NFC", nm))
+
+            al_raw = item.get("album") if "album" in item else item.get("al")
+            album_name = ""
+            pic_id = str(item.get("pic_id") or "").strip()
+            if isinstance(al_raw, dict):
+                album_name = unicodedata.normalize("NFC", str(al_raw.get("name") or "")).strip()
+                if not pic_id:
+                    pic_id = str(al_raw.get("pic_str") or al_raw.get("pic") or "").strip()
+            elif al_raw is not None:
+                album_name = unicodedata.normalize("NFC", str(al_raw)).strip()
+
+            tracks.append(
+                GDTrack(
+                    id=tid,
+                    name=name,
+                    artists=artists,
+                    album=album_name,
+                    pic_id=pic_id,
+                    lyric_id=str(item.get("lyric_id") or tid),
+                    source=str(item.get("source") or clean_source),
+                )
+            )
+            if limit > 0 and len(tracks) >= limit:
+                break
+        return tracks
 
     def search_sources(
         self,
@@ -1156,6 +1328,7 @@ class GDClient:
         wait_cb: Callable[[float], None] | None = None,
     ) -> GDTrack:
         """Resolve audio URL and verify real stream quality, downgrading cleanly on dead CDN links."""
+        _ensure_httpx()
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("已取消")
         cache_key = ("probe", track.source, track.id, br)
@@ -1274,6 +1447,7 @@ class GDClient:
         max_retries: int = 3,
     ) -> Path:
         """Stream-download remote audio to `dest_path` with `.part` HTTP Range resume and retry."""
+        _ensure_httpx()
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_name(dest_path.name + ".part")
         backoffs = (1.5, 3.0, 6.0)
@@ -1405,12 +1579,13 @@ class GDClient:
                 candidates.append(cand)
         return candidates
 
-    @staticmethod
-    def _upgrade_cover_url(source: str, url: str) -> str | None:
-        urls = GDClient._upgrade_cover_urls(source, url)
-        return urls[0] if urls else None
-
-    def _download_valid_cover(self, url: str, *, min_dim: int = 64) -> CoverArt | None:
+    def _download_valid_cover(
+        self,
+        url: str,
+        *,
+        min_dim: int = 64,
+        source_label: str = "",
+    ) -> CoverArt | None:
         try:
             resp = self.cdn_client.get(url, follow_redirects=True)
             resp.raise_for_status()
@@ -1423,9 +1598,313 @@ class GDClient:
             _, mime, width, height = validate_and_probe_image(raw)
             if width < min_dim or height < min_dim:
                 return None
-            return CoverArt(data=raw, mime=mime, width=width, height=height, source_url=url)
+            return CoverArt(
+                data=raw,
+                mime=mime,
+                width=width,
+                height=height,
+                source_url=url,
+                source_label=source_label,
+            )
         except Exception:
             return None
+
+    def _fetch_netease_public_cover(
+        self,
+        track: GDTrack,
+        counterparts: Sequence[GDTrack] = (),
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> CoverArt | None:
+        """Fetch original-resolution NetEase album artwork directly from NetEase public endpoints (zero GD quota)."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
+
+        ne_id = ""
+        if track.source == "netease" and str(track.id or "").strip().isdigit():
+            ne_id = str(track.id).strip()
+        else:
+            for alt in counterparts:
+                if alt.source == "netease" and str(alt.id or "").strip().isdigit():
+                    ne_id = str(alt.id).strip()
+                    break
+
+        art_k = normalize_compact(track.artist_str)
+        alb_k = normalize_compact(track.album) if track.album.strip() else ""
+        song_k = normalize_compact(track.name)
+        alb_cache_key = ("cover", "pub_ne_alb", art_k, alb_k) if alb_k else None
+        cache_key = ("cover", "pub_ne", ne_id) if ne_id else ("cover", "pub_ne_meta", art_k, alb_k or song_k)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+        if alb_cache_key is not None:
+            alb_cached = self._cache_get(alb_cache_key)
+            if alb_cached is not None:
+                self._cache_set(cache_key, alb_cached, ttl_sec=self.url_cache_ttl_sec)
+                return alb_cached
+
+        if not ne_id:
+            query = f"{track.artist_str} {track.name}".strip()
+            if not query:
+                return None
+            try:
+                resp = self.cdn_client.get(
+                    "https://music.163.com/api/search/get",
+                    params={"s": query, "type": 1, "limit": 5},
+                    follow_redirects=True,
+                    timeout=8.0,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+            except Exception:
+                return None
+            songs = ((payload.get("result") or {}).get("songs") or []) if isinstance(payload, dict) else []
+            want_title = song_k
+            want_artist = art_k
+            want_album = alb_k
+            best_score = -1
+            for item in songs:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                cand_title = normalize_compact(str(item.get("name") or ""))
+                if not cand_title:
+                    continue
+                score = 0
+                if want_title and cand_title == want_title:
+                    score += 60
+                elif want_title and (want_title in cand_title or cand_title in want_title):
+                    score += 35
+                else:
+                    continue
+                arts = " ".join(
+                    str(a.get("name") or "")
+                    for a in (item.get("artists") or [])
+                    if isinstance(a, dict)
+                )
+                cand_art = normalize_compact(arts)
+                if want_artist and cand_art and (want_artist in cand_art or cand_art in want_artist):
+                    score += 25
+                cand_alb = normalize_compact(str((item.get("album") or {}).get("name") or ""))
+                if want_album and cand_alb and (want_album in cand_alb or cand_alb in want_album):
+                    score += 15
+                if score > best_score:
+                    best_score = score
+                    ne_id = str(item.get("id"))
+
+        if not ne_id:
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
+
+        try:
+            resp = self.cdn_client.get(
+                "https://music.163.com/api/song/detail/",
+                params={"ids": f"[{ne_id}]"},
+                follow_redirects=True,
+                timeout=8.0,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception:
+            return None
+
+        songs = payload.get("songs") if isinstance(payload, dict) else None
+        if not isinstance(songs, list) or not songs or not isinstance(songs[0], dict):
+            return None
+        pic_url = str((songs[0].get("album") or {}).get("picUrl") or "").strip()
+        if not pic_url:
+            return None
+        if "?param=" in pic_url:
+            pic_url = pic_url.split("?param=", 1)[0]
+        if pic_url.startswith("http://"):
+            pic_url = "https://" + pic_url[len("http://"):]
+
+        art = self._download_valid_cover(pic_url, min_dim=200, source_label="網易雲")
+        if art is not None:
+            self._cache_set(cache_key, art, ttl_sec=self.url_cache_ttl_sec)
+            if alb_cache_key is not None:
+                self._cache_set(alb_cache_key, art, ttl_sec=self.url_cache_ttl_sec)
+        return art
+
+    def _fetch_itunes_public_cover(
+        self,
+        track: GDTrack,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> CoverArt | None:
+        """Fetch high-res artwork from the public iTunes Search API (zero GD quota)."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
+        query = f"{track.artist_str} {track.name}".strip()
+        if not query:
+            return None
+        art_k = normalize_compact(track.artist_str)
+        alb_k = normalize_compact(track.album) if track.album.strip() else ""
+        song_k = normalize_compact(track.name)
+        cache_key = ("cover", "pub_itunes", art_k, alb_k or song_k)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            resp = self.cdn_client.get(
+                "https://itunes.apple.com/search",
+                params={"term": query, "entity": "song", "limit": 5},
+                follow_redirects=True,
+                timeout=8.0,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception:
+            return None
+
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(results, list) or not results:
+            return None
+
+        want_title = song_k
+        want_artist = art_k
+        want_album = alb_k
+        best_url = ""
+        best_score = -1
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            art_url = str(item.get("artworkUrl100") or item.get("artworkUrl60") or "").strip()
+            if not art_url:
+                continue
+            cand_title = normalize_compact(str(item.get("trackName") or ""))
+            cand_artist = normalize_compact(str(item.get("artistName") or ""))
+            cand_album = normalize_compact(str(item.get("collectionName") or ""))
+            score = 0
+            if want_title and cand_title and (want_title == cand_title or want_title in cand_title or cand_title in want_title):
+                score += 60 if want_title == cand_title else 35
+            if want_artist and cand_artist and (want_artist == cand_artist or want_artist in cand_artist or cand_artist in want_artist):
+                score += 30
+            if want_album and cand_album and (want_album in cand_album or cand_album in want_album):
+                score += 15
+            # Require at least title OR artist+album signal so unrelated tracks are ignored
+            if score < 30:
+                continue
+            if score > best_score:
+                best_score = score
+                best_url = art_url
+
+        if not best_url:
+            return None
+
+        art: CoverArt | None = None
+        for spec in ("/1200x1200bb.jpg", "/600x600bb.jpg"):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+            cand_url = _APPLE_SIZE_RE.sub(spec, best_url) if _APPLE_SIZE_RE.search(best_url) else best_url
+            art = self._download_valid_cover(cand_url, min_dim=200, source_label="iTunes")
+            if art is not None:
+                break
+
+        if art is not None:
+            self._cache_set(cache_key, art, ttl_sec=self.url_cache_ttl_sec)
+        return art
+
+    def fetch_cover_candidates(
+        self,
+        track: GDTrack,
+        counterparts: Sequence[GDTrack] = (),
+        *,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+        allow_gd_fallback: bool = True,
+    ) -> list[CoverArt]:
+        """Fetch covers from public hosts first (NetEase priority, then iTunes), falling back to GD API only if both fail."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
+
+        # Use daemon threads (instead of blocking ThreadPoolExecutor) so cancellation and exit never stall on slow hosts
+        results: dict[str, CoverArt | None] = {"ne": None, "it": None}
+        cancelled_flag = [False]
+        done_ne = threading.Event()
+        done_it = threading.Event()
+
+        def _run_ne() -> None:
+            try:
+                results["ne"] = self._fetch_netease_public_cover(track, counterparts, cancel_event=cancel_event)
+            except DownloadCancelledError:
+                cancelled_flag[0] = True
+            except Exception:
+                results["ne"] = None
+            finally:
+                done_ne.set()
+
+        def _run_it() -> None:
+            try:
+                results["it"] = self._fetch_itunes_public_cover(track, cancel_event=cancel_event)
+            except DownloadCancelledError:
+                cancelled_flag[0] = True
+            except Exception:
+                results["it"] = None
+            finally:
+                done_it.set()
+
+        threading.Thread(target=_run_ne, name="CoverFetch-NE", daemon=True).start()
+        threading.Thread(target=_run_it, name="CoverFetch-IT", daemon=True).start()
+
+        deadline = time.monotonic() + 12.0
+        while not (done_ne.is_set() and done_it.is_set()):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            if not done_ne.is_set():
+                done_ne.wait(timeout=min(0.05, remaining))
+            elif not done_it.is_set():
+                done_it.wait(timeout=min(0.05, remaining))
+
+        if cancelled_flag[0] or (cancel_event is not None and cancel_event.is_set()):
+            raise DownloadCancelledError("已取消")
+
+        ne_cover = results["ne"]
+        itunes_cover = results["it"]
+
+        candidates: list[CoverArt] = []
+        seen_hashes: set[bytes] = set()
+        # Strict priority: NetEase first, then iTunes
+        for art in (ne_cover, itunes_cover):
+            if art is None:
+                continue
+            digest = hashlib.sha256(art.data).digest()
+            if digest not in seen_hashes:
+                seen_hashes.add(digest)
+                candidates.append(art)
+
+        if candidates or not allow_gd_fallback:
+            return candidates
+
+        # Fallback to GD API types=pic ONLY when both public cover hosts yielded nothing
+        gd_targets: list[GDTrack] = [track]
+        for alt in counterparts:
+            if alt.pic_id and (alt.source != track.source or alt.pic_id != track.pic_id):
+                gd_targets.append(alt)
+        # Prefer NetEase GD cover first if multiple counterparts exist
+        gd_targets.sort(key=lambda t: (0 if t.source == "netease" else 1))
+        for tgt in gd_targets:
+            if not tgt.pic_id:
+                continue
+            alb_key = f"{tgt.artist_str}|{tgt.album}" if tgt.album.strip() else None
+            gd_art = self.get_best_cover(
+                tgt.source,
+                tgt.pic_id,
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
+                album_key=alb_key,
+            )
+            if gd_art is not None:
+                digest = hashlib.sha256(gd_art.data).digest()
+                if digest not in seen_hashes:
+                    seen_hashes.add(digest)
+                    candidates.append(gd_art)
+                break
+        return candidates
 
     def get_best_cover(
         self,
@@ -1437,6 +1916,7 @@ class GDClient:
         album_key: str | None = None,
     ) -> CoverArt | None:
         """Fetch cover URL via GD API and upgrade to highest native original resolution with album caching."""
+        _ensure_httpx()
         if not pic_id:
             return None
         cache_key = ("cover", source, pic_id)
@@ -1469,18 +1949,19 @@ class GDClient:
         if not base_url:
             return None
 
+        src_lbl = f"GD · {gd_source_label(source)}"
         art: CoverArt | None = None
         for upgraded_url in self._upgrade_cover_urls(source, base_url):
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelledError("已取消")
-            art = self._download_valid_cover(upgraded_url, min_dim=200)
+            art = self._download_valid_cover(upgraded_url, min_dim=200, source_label=src_lbl)
             if art is not None:
                 break
 
         if art is None:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelledError("已取消")
-            art = self._download_valid_cover(base_url, min_dim=32)
+            art = self._download_valid_cover(base_url, min_dim=32, source_label=src_lbl)
 
         if art is not None:
             self._cache_set(cache_key, art)
@@ -1496,6 +1977,7 @@ class GDClient:
         wait_cb: Callable[[float], None] | None = None,
     ) -> str:
         """Fetch GD fallback lyric keeping ONLY original `lyric` and discarding `tlyric`."""
+        _ensure_httpx()
         if not lyric_id:
             return ""
         try:

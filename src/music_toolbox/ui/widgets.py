@@ -1,8 +1,7 @@
-"""Custom Qt widgets: ToggleSwitch, ToastManager, Delegates, CommandPalette, and DropOverlay."""
+"""Custom Qt widgets: ToggleSwitch, ToastManager, Delegates, and DropOverlay."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import os
 import re
@@ -58,6 +57,10 @@ from PySide6.QtWidgets import (
 from .icons import make_color_dot_icon, make_icon, make_pixmap
 from .theme import ACCENT_COLOR_OPTIONS, ThemePalette
 from .win_chrome import apply_windows_titlebar_theme
+
+
+def _can_animate_ui() -> bool:
+    return os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
 
 
 def set_widget_prop(widget: QWidget, prop: str, val: Any) -> None:
@@ -142,10 +145,6 @@ class NavSidebarButton(QPushButton):
     def set_icon(self, icon_name: str, color_hex: str, size: int = 20) -> None:
         self._icon_name = icon_name
         self.icon_label.setPixmap(make_pixmap(icon_name, color_hex, size=size))
-
-    def set_title(self, title: str) -> None:
-        self.title_label.setText(title)
-        self.setAccessibleName(title)
 
     def set_badge_count(self, count: int) -> None:
         self._badge_count = max(0, int(count))
@@ -293,10 +292,6 @@ class SearchSkeletonWidget(QWidget):
         self._row_height = max(44, int(row_h))
         self.update()
 
-    @staticmethod
-    def _can_animate() -> bool:
-        return os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
-
     def _tick(self) -> None:
         self._phase += 0.032
         if self._phase > 1.35:
@@ -305,7 +300,7 @@ class SearchSkeletonWidget(QWidget):
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
-        if self._can_animate() and not self._timer.isActive():
+        if _can_animate_ui() and not self._timer.isActive():
             self._phase = -0.35
             self._timer.start()
 
@@ -512,6 +507,7 @@ class AutoFitTableColumns(QObject):
         max_fit_w: int = 220,
         max_fit_widths: dict[int, int] | None = None,
         extra_pad: int = 34,
+        collapsible_cols: tuple[tuple[int, int], ...] = (),
     ) -> None:
         super().__init__(table)
         self._table = table
@@ -522,6 +518,7 @@ class AutoFitTableColumns(QObject):
         self._max_fit_w = max_fit_w
         self._max_fit_widths = dict(max_fit_widths or {})
         self._extra_pad = extra_pad
+        self._collapsible_cols = tuple(collapsible_cols)
         self._font_px = 12
         self._min_widths: dict[int, int] = {}
         self._user_widened_stretch = False
@@ -629,6 +626,22 @@ class AutoFitTableColumns(QObject):
                 self._table.setColumnWidth(col, cur_w - take)
                 overflow -= take
 
+    def _sync_collapsible_cols(self) -> bool:
+        if not self._collapsible_cols:
+            return False
+        vp_w = self._table.viewport().width()
+        if vp_w <= 0:
+            return False
+        changed = False
+        for col, min_vp_w in self._collapsible_cols:
+            if not (0 <= col < self._table.columnCount()):
+                continue
+            should_hide = vp_w < min_vp_w
+            if self._table.isColumnHidden(col) != should_hide:
+                self._table.setColumnHidden(col, should_hide)
+                changed = True
+        return changed
+
     def refit(self, *, font_px: int | None = None, reset_stretch: bool = False) -> None:
         if font_px is not None:
             self._font_px = 14 if font_px >= 14 else 12
@@ -636,6 +649,7 @@ class AutoFitTableColumns(QObject):
             self._user_widened_stretch = False
         self._internal_resize = True
         try:
+            self._sync_collapsible_cols()
             for col, fixed_w in self._fixed_cols.items():
                 if not self._table.isColumnHidden(col):
                     self._table.setColumnWidth(col, fixed_w)
@@ -672,9 +686,17 @@ class AutoFitTableColumns(QObject):
                 if watched is self._table.viewport() and not self._internal_resize:
                     self._internal_resize = True
                     try:
+                        cols_toggled = self._sync_collapsible_cols()
+                        if cols_toggled:
+                            for col in self._fit_cols:
+                                if not self._table.isColumnHidden(col):
+                                    req = self._compute_col_min_width(col)
+                                    self._min_widths[col] = req
+                                    if self._table.columnWidth(col) < req:
+                                        self._table.setColumnWidth(col, req)
                         vp_w = self._table.viewport().width()
                         total_w = sum(self._table.columnWidth(c) for c in self._visible_cols())
-                        if not self._user_widened_stretch or total_w < vp_w:
+                        if cols_toggled or not self._user_widened_stretch or total_w < vp_w:
                             self._snap_right_edge(changed_col=None)
                             if total_w <= vp_w:
                                 self._user_widened_stretch = False
@@ -769,15 +791,11 @@ class RoundedProgressBar(QProgressBar):
             self._track_color = QColor(148, 163, 184, 56) if is_dark else QColor(15, 23, 42, 32)
         self.update()
 
-    @staticmethod
-    def _can_animate() -> bool:
-        return os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
-
     def _is_indeterminate(self) -> bool:
         return self.minimum() == 0 and self.maximum() == 0
 
     def _sync_timer(self) -> None:
-        if self._is_indeterminate() and self.isVisible() and self._can_animate():
+        if self._is_indeterminate() and self.isVisible() and _can_animate_ui():
             if not self._indet_timer.isActive():
                 self._indet_timer.start()
         else:
@@ -1349,7 +1367,7 @@ class TaskProgressDelegate(QStyledItemDelegate):
             fill_color = self._track
 
         filled_segs = int(round((pct / 100.0) * self.SEGMENTS))
-        gap = 4.0
+        gap = 3.0 if bar_w < 96 else 4.0
         seg_w = max(2.0, (bar_w - gap * (self.SEGMENTS - 1)) / self.SEGMENTS)
 
         painter.setPen(Qt.PenStyle.NoPen)
@@ -1364,22 +1382,19 @@ class TaskProgressDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-@dataclass(frozen=True, slots=True)
-class PaletteCommand:
-    """One actionable command entry inside the Ctrl+K Command Palette."""
-
-    title: str
-    subtitle: str
-    shortcut: str
-    callback: Callable[[], None]
-
-
 class ThemedDialog(QDialog):
     """Base modal dialog keeping Windows 10/11 native titlebar colors synced with ThemePalette."""
 
     def __init__(self, palette: ThemePalette | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette: ThemePalette | None = palette
+        if parent is None and palette is not None:
+            from PySide6.QtWidgets import QApplication
+            from .theme import build_app_qss
+
+            qapp = QApplication.instance()
+            if not isinstance(qapp, QApplication) or not qapp.styleSheet():
+                self.setStyleSheet(build_app_qss(is_dark=palette.is_dark, accent_hex=palette.accent))
 
     def apply_titlebar_theme(self, palette: ThemePalette | None = None) -> None:
         if palette is not None:
@@ -1397,84 +1412,6 @@ class ThemedDialog(QDialog):
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         self.apply_titlebar_theme()
-
-
-class CommandPaletteDialog(ThemedDialog):
-    """Quick keyboard command launcher (`Ctrl+K`)."""
-
-    def __init__(
-        self,
-        commands: list[PaletteCommand],
-        parent: QWidget | None = None,
-        *,
-        palette: ThemePalette | None = None,
-    ) -> None:
-        super().__init__(palette, parent)
-        self.setWindowTitle("指令面板")
-        self.setMinimumWidth(520)
-        self.resize(520, 360)
-        self.setMaximumHeight(440)
-        self._all_commands = list(commands)
-        self._filtered: list[PaletteCommand] = []
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(8)
-
-        self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText("搜尋指令")
-        self.filter_edit.setAccessibleName("搜尋指令")
-        self.filter_edit.textChanged.connect(self._apply_filter)
-        self.filter_edit.installEventFilter(self)
-        root.addWidget(self.filter_edit)
-
-        self.cmd_list = QListWidget()
-        self.cmd_list.setObjectName("PaletteList")
-        self.cmd_list.itemActivated.connect(self._execute_selected)
-        root.addWidget(self.cmd_list, 1)
-
-        self._apply_filter("")
-        self.filter_edit.setFocus()
-
-    def _apply_filter(self, text: str) -> None:
-        q = text.strip().lower()
-        self.cmd_list.clear()
-        self._filtered.clear()
-        for cmd in self._all_commands:
-            hay = f"{cmd.title} {cmd.subtitle} {cmd.shortcut}".lower()
-            if q and q not in hay:
-                continue
-            self._filtered.append(cmd)
-            label = f"{cmd.title}    [{cmd.shortcut}]" if cmd.shortcut else cmd.title
-            if cmd.subtitle:
-                label = f"{label} — {cmd.subtitle}"
-            item = QListWidgetItem(label)
-            self.cmd_list.addItem(item)
-        if self.cmd_list.count() > 0:
-            self.cmd_list.setCurrentRow(0)
-
-    def _execute_selected(self) -> None:
-        row = self.cmd_list.currentRow()
-        if 0 <= row < len(self._filtered):
-            cmd = self._filtered[row]
-            self.accept()
-            cmd.callback()
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self.filter_edit and isinstance(event, QKeyEvent) and event.type() == QEvent.Type.KeyPress:
-            key = event.key()
-            if key in (Qt.Key.Key_Down, Qt.Key.Key_Up) and self.cmd_list.count() > 0:
-                cur = self.cmd_list.currentRow()
-                nxt = min(self.cmd_list.count() - 1, cur + 1) if key == Qt.Key.Key_Down else max(0, cur - 1)
-                self.cmd_list.setCurrentRow(nxt)
-                return True
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self._execute_selected()
-                return True
-            if key == Qt.Key.Key_Escape:
-                self.reject()
-                return True
-        return super().eventFilter(watched, event)
 
 
 class AccentSwatchButton(QAbstractButton):
@@ -2180,7 +2117,7 @@ class SearchHistoryPopup(QFrame):
             self.hide()
             return False
         self._anchor = anchor
-        width = max(240, anchor.width())
+        width = max(120, anchor.width())
         self.setFixedWidth(width)
         self._rebuild_rows(queries, popup_width=width)
         pos = anchor.mapTo(self._host, QPoint(0, anchor.height() + 4))
@@ -2196,3 +2133,136 @@ class SearchHistoryPopup(QFrame):
         if q:
             self.hide()
             self.query_selected.emit(q)
+
+
+class MarqueeTitleButton(QAbstractButton):
+    """Fixed-width clickable status label that smoothly loops long song titles with zero layout jitter."""
+
+    _GAP_PX = 32
+    _STEP_PX = 1
+    _TICK_MS = 35
+    _PAUSE_TICKS = 36
+
+    def __init__(self, width: int = 168, height: int = 22, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(width, height)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._normal_color = QColor("#8E8E93")
+        self._hover_color = QColor("#F5F5F7")
+        self._hovered = False
+        self._running = False
+        self._offset = 0
+        self._pause_remaining = self._PAUSE_TICKS
+        self._text_w = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(self._TICK_MS)
+        self._timer.timeout.connect(self._tick)
+
+    @property
+    def is_overflowing(self) -> bool:
+        return self._text_w > max(0, self.width() - 8)
+
+    def set_text_colors(self, *, normal_hex: str, hover_hex: str) -> None:
+        self._normal_color = QColor(normal_hex)
+        self._hover_color = QColor(hover_hex)
+        self.update()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        clean = str(text or "")
+        if clean == self.text():
+            return
+        super().setText(clean)
+        self._recompute_metrics()
+        self._offset = 0
+        self._pause_remaining = self._PAUSE_TICKS
+        self._sync_timer()
+        self.update()
+
+    def set_running(self, running: bool) -> None:
+        self._running = bool(running)
+        if not self._running:
+            self._timer.stop()
+        else:
+            self._sync_timer()
+        self.update()
+
+    def _recompute_metrics(self) -> None:
+        fm = QFontMetrics(self.font())
+        self._text_w = fm.horizontalAdvance(self.text())
+
+    def _sync_timer(self) -> None:
+        should_run = (
+            self._running
+            and not self._hovered
+            and self.isVisible()
+            and self.is_overflowing
+            and _can_animate_ui()
+        )
+        if should_run:
+            if not self._timer.isActive():
+                self._timer.start()
+        elif self._timer.isActive():
+            self._timer.stop()
+
+    def _tick(self) -> None:
+        if not self.isVisible() or not self._running or self._hovered or not self.is_overflowing:
+            self._timer.stop()
+            return
+        if self._pause_remaining > 0:
+            self._pause_remaining -= 1
+            return
+        cycle = self._text_w + self._GAP_PX
+        self._offset = (self._offset + self._STEP_PX) % cycle
+        if self._offset == 0:
+            self._pause_remaining = self._PAUSE_TICKS
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:  # noqa: N802
+        self._hovered = True
+        self._sync_timer()
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        self._hovered = False
+        self._sync_timer()
+        self.update()
+        super().leaveEvent(event)
+
+    def showEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._recompute_metrics()
+        self._sync_timer()
+
+    def hideEvent(self, event: QEvent) -> None:  # noqa: N802
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._recompute_metrics()
+        self._sync_timer()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802
+        txt = self.text()
+        if not txt:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        inner = self.rect().adjusted(4, 0, -4, 0)
+        painter.setClipRect(inner)
+        painter.setPen(self._hover_color if self._hovered else self._normal_color)
+        fm = painter.fontMetrics()
+        baseline_y = inner.top() + (inner.height() + fm.ascent() - fm.descent()) // 2
+        if not self.is_overflowing:
+            x = inner.right() - self._text_w if self._text_w <= inner.width() else inner.left()
+            painter.drawText(max(inner.left(), x), baseline_y, txt)
+        else:
+            cycle = self._text_w + self._GAP_PX
+            x1 = inner.left() - self._offset
+            painter.drawText(x1, baseline_y, txt)
+            x2 = x1 + cycle
+            if x2 < inner.right():
+                painter.drawText(x2, baseline_y, txt)
+        painter.end()

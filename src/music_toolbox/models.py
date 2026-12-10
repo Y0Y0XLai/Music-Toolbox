@@ -37,6 +37,13 @@ GD_QUALITY_OPTIONS: tuple[tuple[int, str, str], ...] = (
 )
 GD_VALID_BRS: tuple[int, ...] = tuple(br for br, _, _ in GD_QUALITY_OPTIONS)
 
+# GD counterpart audio probing strategies: (mode_id, display_label)
+GD_PROBE_MODES: tuple[tuple[str, str], ...] = (
+    ("smart", "按需探測（命中即停，省額度）"),
+    ("all", "全音源自動比對最高音質"),
+    ("selected_only", "僅探測所選音源"),
+)
+
 
 def normalize_gd_source_id(raw: str) -> str:
     """Validate and normalize a GD API source identifier, returning '' when invalid."""
@@ -244,6 +251,7 @@ class CoverArt:
     width: int
     height: int
     source_url: str = ""
+    source_label: str = ""
 
 
 @dataclass(slots=True)
@@ -319,6 +327,7 @@ class GDQueueItem:
     speed_bps: float = 0.0
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M"))
     quality_text: str = ""
+    selected_cover: CoverArt | None = None
 
 
 @dataclass(slots=True)
@@ -330,6 +339,7 @@ class TrackBundle:
     local_audio_path: Path | None = None
     local_quality: AudioQualityInfo | None = None
     cover: CoverArt | None = None
+    cover_candidates: list[CoverArt] = field(default_factory=list)
     lyrics: LyricResult | None = None
     lyric_candidates: list[LyricResult] = field(default_factory=list)
     selection_note: str = ""
@@ -345,6 +355,7 @@ class AppSettings:
     gd_source_mode: str = "auto"  # "auto" | "joox" | "netease" | "custom"
     gd_custom_sources: list[str] = field(default_factory=lambda: ["joox", "netease"])
     gd_audio_br: int = 999  # 999 | 740 | 320 | 192 | 128
+    gd_probe_mode: str = "smart"  # "smart" | "all" | "selected_only"
     lyrics_style: LyricsStyle = LyricsStyle.ENHANCED_LRC
     lrc_ms_digits: int = 3
     include_translation_lyrics: bool = False

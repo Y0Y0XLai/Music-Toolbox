@@ -14,9 +14,10 @@ import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from . import __version__
 from .formatting import SpeedTracker
@@ -160,7 +161,14 @@ def check_for_updates(
     }
 
     owns_client = client is None
-    http = client or httpx.Client(timeout=15.0, follow_redirects=True)
+    import httpx
+
+    if client is not None:
+        http = client
+    else:
+        from .gd_client import _get_shared_ssl_context
+
+        http = httpx.Client(timeout=15.0, follow_redirects=True, verify=_get_shared_ssl_context())
     try:
         try:
             resp = http.get(api_url, headers=headers)
@@ -222,7 +230,13 @@ def download_update_asset(
     tmp_path = Path(tmp_name)
 
     owns_client = client is None
-    http = client or httpx.Client(timeout=30.0, follow_redirects=True)
+    if client is not None:
+        http = client
+    else:
+        import httpx
+        from .gd_client import _get_shared_ssl_context
+
+        http = httpx.Client(timeout=30.0, follow_redirects=True, verify=_get_shared_ssl_context())
     tracker = SpeedTracker()
     last_emit = [0.0]
 

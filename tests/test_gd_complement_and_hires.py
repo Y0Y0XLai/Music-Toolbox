@@ -176,12 +176,13 @@ def test_search_album_and_fetch_playlist_endpoints(tmp_path: Path) -> None:
 
         pl = client.fetch_playlist("https://music.163.com/#/playlist?id=987654321")
         assert len(pl) == 2
-        assert seen_params[1]["source"] == "netease_playlist"
-        assert seen_params[1]["name"] == "987654321"
+        assert seen_params[1]["types"] == "playlist"
+        assert seen_params[1]["source"] == "netease"
+        assert seen_params[1]["id"] == "987654321"
         assert pl[0].source == "netease"
 
         used, limit, _cd = client.get_quota_status()
-        assert used == 2 and limit == 45
+        assert used == 2 and limit == 9
     finally:
         client.close()
 

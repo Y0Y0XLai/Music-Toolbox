@@ -5,18 +5,73 @@ from __future__ import annotations
 import base64
 import os
 import re
+import threading
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from mutagen import File as MutagenFile
-from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, TALB, TDRC, TIT2, TPE1, TPE2, TRCK, USLT
-from mutagen.mp3 import MP3
-from mutagen.mp4 import MP4, MP4Cover
-from mutagen.oggopus import OggOpus
-from mutagen.oggvorbis import OggVorbis
-from mutagen.wave import WAVE
+if TYPE_CHECKING:
+    from mutagen import File as MutagenFile
+    from mutagen.flac import FLAC, Picture
+    from mutagen.id3 import APIC, TALB, TDRC, TIT2, TPE1, TPE2, TRCK, USLT
+    from mutagen.mp3 import MP3
+    from mutagen.mp4 import MP4, MP4Cover
+    from mutagen.oggopus import OggOpus
+    from mutagen.oggvorbis import OggVorbis
+    from mutagen.wave import WAVE
+
+_MUTAGEN_LOCK = threading.Lock()
+_MUTAGEN_LOADED = False
+
+
+def _ensure_mutagen_loaded() -> None:
+    """Import mutagen format modules lazily so GUI startup never pays tagger import latency."""
+    global _MUTAGEN_LOADED
+    if _MUTAGEN_LOADED:
+        return
+    with _MUTAGEN_LOCK:
+        if _MUTAGEN_LOADED:
+            return
+        from mutagen import File as _MutagenFile
+        from mutagen.flac import FLAC as _FLAC
+        from mutagen.flac import Picture as _Picture
+        from mutagen.id3 import APIC as _APIC
+        from mutagen.id3 import TALB as _TALB
+        from mutagen.id3 import TDRC as _TDRC
+        from mutagen.id3 import TIT2 as _TIT2
+        from mutagen.id3 import TPE1 as _TPE1
+        from mutagen.id3 import TPE2 as _TPE2
+        from mutagen.id3 import TRCK as _TRCK
+        from mutagen.id3 import USLT as _USLT
+        from mutagen.mp3 import MP3 as _MP3
+        from mutagen.mp4 import MP4 as _MP4
+        from mutagen.mp4 import MP4Cover as _MP4Cover
+        from mutagen.oggopus import OggOpus as _OggOpus
+        from mutagen.oggvorbis import OggVorbis as _OggVorbis
+        from mutagen.wave import WAVE as _WAVE
+
+        globals().update(
+            {
+                "MutagenFile": _MutagenFile,
+                "FLAC": _FLAC,
+                "Picture": _Picture,
+                "APIC": _APIC,
+                "TALB": _TALB,
+                "TDRC": _TDRC,
+                "TIT2": _TIT2,
+                "TPE1": _TPE1,
+                "TPE2": _TPE2,
+                "TRCK": _TRCK,
+                "USLT": _USLT,
+                "MP3": _MP3,
+                "MP4": _MP4,
+                "MP4Cover": _MP4Cover,
+                "OggOpus": _OggOpus,
+                "OggVorbis": _OggVorbis,
+                "WAVE": _WAVE,
+            }
+        )
+        _MUTAGEN_LOADED = True
 
 from .image_ops import (
     encode_qimage,
@@ -109,11 +164,12 @@ def load_cover_from_file(path: Path) -> CoverArt:
     """Load and normalize a user-selected local image file as CoverArt."""
     raw = path.read_bytes()
     data, mime, w, h = prepare_cover_bytes(raw)
-    return CoverArt(data=data, mime=mime, width=w, height=h, source_url=str(path))
+    return CoverArt(data=data, mime=mime, width=w, height=h, source_url=str(path), source_label="自訂")
 
 
 def extract_embedded_cover(path: Path) -> CoverArt | None:
     """Extract the existing embedded front cover art from a local audio file, returning None if absent."""
+    _ensure_mutagen_loaded()
     try:
         audio = MutagenFile(path)
     except Exception:
@@ -152,7 +208,14 @@ def extract_embedded_cover(path: Path) -> CoverArt | None:
         _, mime, w, h = validate_and_probe_image(raw_bytes)
         if w <= 0 or h <= 0:
             return None
-        return CoverArt(data=raw_bytes, mime=mime, width=w, height=h, source_url=str(path))
+        return CoverArt(
+            data=raw_bytes,
+            mime=mime,
+            width=w,
+            height=h,
+            source_url=str(path),
+            source_label="原檔內嵌",
+        )
     except Exception:
         return None
 
@@ -267,6 +330,7 @@ def _embed_into_path(
     album_artist: str = "",
     preserve_original_cover: bool = False,
 ) -> None:
+    _ensure_mutagen_loaded()
     ext = path.suffix.lower()
 
     if ext == ".flac":
@@ -392,6 +456,7 @@ def _embed_into_path(
 
 def verify_embedded_file(path: Path) -> dict[str, Any]:
     """Re-read an embedded audio file via mutagen and summarize embedded metadata/cover/lyrics."""
+    _ensure_mutagen_loaded()
     audio = MutagenFile(path)
     if audio is None:
         raise ValueError(f"無法驗證輸出音訊檔: {path.name}")

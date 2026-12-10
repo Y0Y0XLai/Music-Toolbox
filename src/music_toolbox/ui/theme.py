@@ -749,11 +749,10 @@ QLineEdit#SearchBoxInput {{
     color: {pal.text};
 }}
 QLabel#KeycapHint {{
-    background-color: {pal.surface2};
+    background-color: transparent;
     color: {pal.text_tertiary};
-    border: 1px solid {pal.border};
-    border-radius: {r_sm}px;
-    padding: 0px 6px;
+    border: none;
+    padding: 0px 2px;
     font-size: 12px;
 }}
 QFrame#InspectorPane {{
@@ -771,7 +770,7 @@ QLabel#InspectorSectionTitle {{
     font-size: {fs}px;
     font-weight: 600;
 }}
-QFrame#InspectorFooter {{
+QFrame#InspectorFooter, QFrame#QueueFooter {{
     background-color: {pal.chrome};
     border-top: 1px solid {pal.hairline};
 }}
@@ -1189,6 +1188,17 @@ QLabel#CoverPreview[hasCover="true"] {{
     border: none;
     background-color: transparent;
 }}
+QLabel#CoverSourceBadge {{
+    background-color: rgba(15, 18, 26, 188);
+    color: #FFFFFF;
+    border: 1px solid rgba(255, 255, 255, 48);
+    border-radius: 8px;
+    padding: 0px 8px;
+    min-height: 20px;
+    max-height: 20px;
+    font-size: 12px;
+    font-weight: 600;
+}}
 QComboBox#QualityBadge {{
     border-radius: {r_md}px;
     padding: 0px 10px;
@@ -1304,6 +1314,23 @@ QPushButton#PreviewPlayBtn:pressed {{
 QPushButton#PreviewPlayBtn:disabled {{
     background-color: {disabled_bg};
     border-color: {pal.hairline};
+}}
+QPushButton#MiniPreviewPlayBtn {{
+    background-color: {pal.card};
+    color: {pal.text};
+    border: 1px solid {pal.border};
+    border-radius: 12px;
+    padding: 0px;
+    min-width: 22px;
+    max-width: 24px;
+    min-height: 22px;
+    max-height: 24px;
+}}
+QPushButton#MiniPreviewPlayBtn:hover {{
+    background-color: {pal.hover};
+}}
+QPushButton#MiniPreviewPlayBtn:pressed {{
+    background-color: {pal.nav_selected};
 }}
 QFrame#QueueBar {{
     background-color: transparent;
@@ -1482,16 +1509,6 @@ QFrame#ToastAccentBar[toastLevel="warning"] {{
 QFrame#ToastAccentBar[toastLevel="error"] {{
     background-color: {pal.error};
 }}
-QListWidget#PaletteList {{
-    background-color: {pal.card};
-    border: 1px solid {pal.hairline};
-    border-radius: {r_md}px;
-    outline: 0;
-}}
-QListWidget#PaletteList::item {{
-    padding: 8px 12px;
-    border-radius: {r_md}px;
-}}
 QFrame#SearchHistoryPopup {{
     background-color: {popup_bg};
     border-radius: {r_md}px;
@@ -1580,9 +1597,7 @@ QWidget#qt_scrollarea_hcontainer {{
 QFrame#LyricsCard QWidget#qt_scrollarea_vcontainer,
 QFrame#LyricsCard QWidget#qt_scrollarea_hcontainer,
 QPlainTextEdit QWidget#qt_scrollarea_vcontainer,
-QPlainTextEdit QWidget#qt_scrollarea_hcontainer,
-QListWidget#PaletteList QWidget#qt_scrollarea_vcontainer,
-QListWidget#PaletteList QWidget#qt_scrollarea_hcontainer {{
+QPlainTextEdit QWidget#qt_scrollarea_hcontainer {{
     background-color: {pal.card};
 }}
 QComboBox QAbstractItemView QWidget#qt_scrollarea_vcontainer,
@@ -1606,9 +1621,7 @@ QScrollBar:vertical {{
 QFrame#LyricsCard QScrollBar:vertical,
 QFrame#LyricsCard QScrollBar:horizontal,
 QPlainTextEdit QScrollBar:vertical,
-QPlainTextEdit QScrollBar:horizontal,
-QListWidget#PaletteList QScrollBar:vertical,
-QListWidget#PaletteList QScrollBar:horizontal {{
+QPlainTextEdit QScrollBar:horizontal {{
     background-color: {pal.card};
 }}
 QComboBox QAbstractItemView QScrollBar:vertical,
@@ -1771,15 +1784,15 @@ QPushButton#PrimaryButton:pressed {{ background-color: {accent_pressed}; }}
 QPushButton#PrimaryButton:disabled {{ background-color: {accent_disabled}; color: {accent_fg}; }}
 QLabel#SpeedLabel[idle="false"] {{ color: {accent}; }}
 QLabel#TagDiffBanner {{ background-color: {diff_bg}; color: {diff_fg}; border: 1px solid {diff_bd}; }}
-QPushButton#PreviewPlayBtn:hover {{ border-color: {accent}; }}
+QPushButton#PreviewPlayBtn:hover, QPushButton#MiniPreviewPlayBtn:hover {{ border-color: {accent}; }}
 QFrame#DropOverlayCard {{ border: 2px dashed {accent}; }}
 QListView {{ border: 1px solid {popup_border}; selection-background-color: {accent}; selection-color: {accent_fg}; }}
 QListView::item:selected, QListView::item:selected:active, QListView::item:selected:!active {{ background-color: {accent}; color: {accent_fg}; }}
-QListWidget#LyricsPreviewList {{ border: none; background-color: transparent; border-radius: 0px; }}
+QListWidget#LyricsPreviewList, QListWidget#SearchHistoryList {{ border: none; background-color: transparent; border-radius: 0px; }}
 QPushButton#SettingsNavBtn:checked {{ color: {accent}; }}
-QToolTip, QFrame#ToastBanner, QFrame#SearchHistoryPopup, QMenu {{ border: 1px solid {popup_border}; }}
+QToolTip, QFrame#ToastBanner, QMenu {{ border: 1px solid {popup_border}; }}
+QFrame#SearchHistoryPopup {{ border: 1px solid {pal.border}; }}
 QFrame#ToastAccentBar {{ background-color: {accent}; }}
-QListWidget#PaletteList::item:selected {{ background-color: {row_sel}; color: {pal.text}; }}
 QPushButton#SearchHistoryClearBtn:hover {{ color: {accent}; }}
 QListWidget#SearchHistoryList::item:selected {{ background-color: {row_sel}; }}
 QMenu::item:selected {{ background-color: {accent}; color: {accent_fg}; }}
