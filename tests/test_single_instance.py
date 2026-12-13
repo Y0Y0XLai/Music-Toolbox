@@ -61,9 +61,11 @@ def test_app_main_exits_early_and_notifies_when_already_running(monkeypatch) -> 
     def _fail_ctor(*_args, **_kwargs):
         raise AssertionError("MainWindow must not be constructed on duplicate launch")
 
+    import music_toolbox.ui.main_window as mw_mod
+
     monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
     monkeypatch.setattr(app_mod, "SingleInstanceGuard", lambda: _FakeGuard())
-    monkeypatch.setattr(app_mod, "MainWindow", _fail_ctor)
+    monkeypatch.setattr(mw_mod, "MainWindow", _fail_ctor)
 
     rc = app_mod.main([])
     assert rc == 0
@@ -220,7 +222,7 @@ def test_startup_and_dialogs_emit_zero_stray_toplevel_shows(tmp_path) -> None:
     from PySide6.QtWidgets import QWidget
 
     from music_toolbox.models import AppSettings, CloseBehavior
-    from music_toolbox.ui.dialogs import CloseConfirmDialog, GDCustomSourceDialog, UpdateDialog
+    from music_toolbox.ui.dialogs import CloseConfirmDialog, UpdateDialog
     from music_toolbox.ui.main_window import MainWindow
     from music_toolbox.ui.settings_dialog import SettingsDialog
     from music_toolbox.updater import ReleaseInfo
@@ -264,7 +266,6 @@ def test_startup_and_dialogs_emit_zero_stray_toplevel_shows(tmp_path) -> None:
                 win._palette,
                 parent=win,
             ),
-            GDCustomSourceDialog(["joox", "netease"], 999, win._palette, parent=win),
         ]
         assert stray_shows == [], f"Unexpected top-level window flashes during __init__: {stray_shows}"
     finally:

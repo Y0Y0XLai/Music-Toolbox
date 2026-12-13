@@ -26,7 +26,6 @@ from music_toolbox.io_utils import (
 )
 from music_toolbox.logging_setup import get_log_dir, get_log_file, setup_logging
 from music_toolbox.models import AppSettings, CloseBehavior, GDQueueItem, GDTrack
-from music_toolbox.protocols import MusicSourceProvider
 from music_toolbox.task_store import (
     TASKS_SCHEMA_VERSION,
     load_task_queue,
@@ -180,11 +179,3 @@ def test_logging_setup_creates_rotating_log_idempotently(tmp_path: Path) -> None
     for h in mtb_handlers:
         h.flush()
     assert "PR1 rotating log verification" in log_path.read_text(encoding="utf-8")
-
-
-def test_gd_client_conforms_to_music_source_provider_protocol() -> None:
-    client = GDClient(min_interval_sec=0.0)
-    try:
-        assert isinstance(client, MusicSourceProvider)
-    finally:
-        client.close()

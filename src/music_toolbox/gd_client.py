@@ -52,7 +52,7 @@ def _ensure_httpx() -> Any:
 
 
 GD_API_URL = "https://music-api.gdstudio.xyz/api.php"
-_DEAD_URL_STATUS_CODES = (403, 404, 410)
+_DEAD_URL_STATUS_CODES = (401, 403, 404, 410)
 _RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
 _HOST_COOLDOWN_SEC = 20.0
 _SOURCE_COOLDOWN_SEC = 45.0
@@ -156,13 +156,11 @@ class RateLimiter:
         self._last_request_by_bucket: dict[str, float] = {}
         self._cooldown_until_by_bucket: dict[str, float] = {}
         self._listeners: list[Callable[[int, int, float], None]] = []
+        self._persist_lock = threading.Lock()
+        self._persist_seq = 0
+        self._persisted_seq = 0
         if self._state_path is not None:
             self._load_state()
-
-    @property
-    def _timestamps(self) -> deque[float]:
-        """Backward-compatible alias to the default bucket timestamps."""
-        return self._buckets.setdefault("default", deque())
 
     def add_listener(self, callback: Callable[[int, int, float], None]) -> None:
         with self._lock:
@@ -181,13 +179,22 @@ class RateLimiter:
             q.popleft()
         return q
 
-    def _burst_wait_locked(self, q: deque[float], now_epoch: float) -> float:
+    def _burst_wait_locked(
+        self,
+        q: deque[float],
+        now_epoch: float,
+        *,
+        reserve_slots: int = 0,
+    ) -> float:
         if self.burst_max is None or not q:
             return 0.0
+        reserve = max(0, int(reserve_slots))
+        eff_burst = max(1, self.burst_max - min(1, reserve)) if reserve > 0 else self.burst_max
         cutoff = now_epoch - self.burst_window_sec
         recent = [ts for ts in q if ts > cutoff]
-        if len(recent) >= self.burst_max:
-            return max(0.0, recent[0] + self.burst_window_sec - now_epoch)
+        if len(recent) >= eff_burst:
+            idx = len(recent) - eff_burst
+            return max(0.0, recent[idx] + self.burst_window_sec - now_epoch)
         return 0.0
 
     def _status_locked(self, bucket: str, now_epoch: float) -> tuple[int, int, float]:
@@ -233,22 +240,47 @@ class RateLimiter:
                 )
                 self._buckets[bname] = deque(valid_ts[-self.max_per_window :])
 
-    def _persist_state_locked(self) -> None:
+    def _build_state_payload_locked(self) -> tuple[int, dict[str, Any]] | None:
+        if self._state_path is None:
+            return None
+        self._persist_seq += 1
+        return (
+            self._persist_seq,
+            {
+                "schema_version": 1,
+                "buckets": {b: list(q) for b, q in self._buckets.items() if q},
+            },
+        )
+
+    def _flush_state_payload(self, seq: int, payload: dict[str, Any]) -> None:
         if self._state_path is None:
             return
-        payload = {
-            "schema_version": 1,
-            "buckets": {b: list(q) for b, q in self._buckets.items() if q},
-        }
-        try:
-            atomic_write_json(self._state_path, payload, prefix=".mtb_rl_", fsync=False)
-        except Exception:
-            pass
+        with self._persist_lock:
+            if seq <= self._persisted_seq:
+                return
+            try:
+                atomic_write_json(self._state_path, payload, prefix=".mtb_rl_", fsync=False)
+                self._persisted_seq = seq
+            except Exception:
+                pass
 
     def get_status(self, bucket: str = "default") -> tuple[int, int, float]:
         """Return ``(used, limit, cooldown_sec)`` for the given host/source bucket."""
         with self._lock:
             return self._status_locked(bucket, time.time())
+
+    def has_headroom(self, bucket: str = "default", *, reserve_slots: int = 0) -> bool:
+        """Return True when a request with ``reserve_slots`` can proceed without waiting on window/burst/cooldown."""
+        with self._lock:
+            now_epoch = time.time()
+            q = self._prune_locked(bucket, now_epoch)
+            if self._cooldown_until_by_bucket.get(bucket, 0.0) > now_epoch:
+                return False
+            reserve = max(0, int(reserve_slots))
+            eff_max = max(1, self.max_per_window - reserve) if reserve > 0 else self.max_per_window
+            if len(q) >= eff_max:
+                return False
+            return self._burst_wait_locked(q, now_epoch, reserve_slots=reserve) <= 0.0
 
     def next_release_sec(self, bucket: str = "default") -> float:
         """Return seconds until the oldest in-window request, burst limit, or server cooldown expires (0.0 if idle)."""
@@ -305,9 +337,12 @@ class RateLimiter:
         wait_cb: Callable[[float], None] | None = None,
         *,
         bucket: str = "default",
+        reserve_slots: int = 0,
     ) -> None:
-        """Block until minimum spacing, server cooldown, and 5-minute window limits allow a request."""
+        """Block until spacing, cooldown, burst, and window limits allow a request (respecting optional reserve)."""
         last_notified = 0.0
+        reserve = max(0, int(reserve_slots))
+        eff_max = max(1, self.max_per_window - reserve) if reserve > 0 else self.max_per_window
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelledError("已取消")
@@ -324,12 +359,13 @@ class RateLimiter:
                     window_wait = max(window_wait, srv_cd)
                     wait_for = max(wait_for, srv_cd)
 
-                if len(q) >= self.max_per_window:
-                    win_cd = q[0] + self.window_sec - now_epoch + 0.05
+                if len(q) >= eff_max:
+                    idx = len(q) - eff_max
+                    win_cd = q[idx] + self.window_sec - now_epoch + 0.05
                     window_wait = max(window_wait, win_cd)
                     wait_for = max(wait_for, win_cd)
 
-                burst_cd = self._burst_wait_locked(q, now_epoch)
+                burst_cd = self._burst_wait_locked(q, now_epoch, reserve_slots=reserve)
                 if burst_cd > 0.0:
                     b_wait = burst_cd + 0.05
                     window_wait = max(window_wait, b_wait)
@@ -340,14 +376,17 @@ class RateLimiter:
                 if last_req > 0 and since_last < self.min_interval_sec:
                     wait_for = max(wait_for, self.min_interval_sec - since_last)
 
+                persist_snap: tuple[int, dict[str, Any]] | None = None
                 if wait_for <= 0:
                     self._last_request_by_bucket[bucket] = now_mono
                     q.append(now_epoch)
-                    self._persist_state_locked()
+                    persist_snap = self._build_state_payload_locked()
                     status_to_emit = self._status_locked(bucket, now_epoch)
-                else:
+                elif reserve == 0:
                     status_to_emit = self._status_locked(bucket, now_epoch)
 
+            if persist_snap is not None:
+                self._flush_state_payload(persist_snap[0], persist_snap[1])
             if status_to_emit is not None:
                 self._notify_listeners(status_to_emit)
             if wait_for <= 0:
@@ -422,9 +461,14 @@ class GDClient:
         self._owns_api = api_client is None
         self._owns_cdn = cdn_client is None
         self._http_lock = threading.Lock()
+        self._tls = threading.local()
         self._pool_limits: Any = None
         self._api_client: httpx.Client | None = api_client
         self._cdn_client: httpx.Client | None = cdn_client
+
+    def last_probe_had_transient_error(self) -> bool:
+        """Return True when the most recent `probe_track_audio` call on this thread hit a transient API/CDN error."""
+        return bool(getattr(self._tls, "last_probe_transient_error", False))
 
     def _get_pool_limits(self) -> Any:
         if self._pool_limits is None:
@@ -617,6 +661,7 @@ class GDClient:
                 cancel_event=cancel_event,
                 bypass_cache=True,
                 max_server_retries=0,
+                max_rate_limit_retries=0,
                 bypass_health_guard=True,
             )
             return True, "GD API 連線已恢復正常"
@@ -712,6 +757,8 @@ class GDClient:
         ttl_sec: float | None = None,
         bypass_cache: bool = False,
         max_server_retries: int = 1,
+        max_rate_limit_retries: int | None = None,
+        reserve_slots: int = 0,
         bypass_health_guard: bool = False,
     ) -> tuple[Any, bool]:
         _ensure_httpx()
@@ -734,15 +781,38 @@ class GDClient:
                     host_wide=True,
                 )
 
-        rate_limit_backoffs = (2.0, 5.0, 10.0)
+        # Cumulative 66s ceiling spans GD's 60s sliding window so high-hit-rate callers do not give up prematurely
+        all_rl_backoffs = (3.0, 6.0, 12.0, 20.0, 25.0)
+        if max_rate_limit_retries is None:
+            rate_limit_backoffs = all_rl_backoffs
+        else:
+            rate_limit_backoffs = all_rl_backoffs[: max(0, int(max_rate_limit_retries))]
         server_retry_cap = max(0, int(max_server_retries))
         bucket = self.API_BUCKET
         rl_retries = 0
         srv_retries = 0
         last_exc: Exception | None = None
 
+        def _next_429_delay(resp_obj: httpx.Response, attempt_idx: int) -> float:
+            base = rate_limit_backoffs[attempt_idx]
+            if resp_obj.headers.get("Retry-After"):
+                return self._compute_retry_delay(resp_obj, base)
+            delay_val = self._compute_retry_delay(resp_obj, base)
+            if attempt_idx >= 1:
+                used_cnt, lim_cnt, _ = self.rate_limiter.get_status(bucket=bucket)
+                if used_cnt >= lim_cnt:
+                    next_rel = self.rate_limiter.next_release_sec(bucket=bucket)
+                    if next_rel > delay_val:
+                        delay_val = min(next_rel + 0.5, 62.0)
+            return delay_val
+
         while True:
-            self.rate_limiter.acquire(cancel_event=cancel_event, wait_cb=wait_cb, bucket=bucket)
+            self.rate_limiter.acquire(
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
+                bucket=bucket,
+                reserve_slots=reserve_slots,
+            )
             # Re-check cache in case a concurrent caller populated the same key while waiting
             if not bypass_cache:
                 cached = self._cache_get(cache_key)
@@ -751,7 +821,7 @@ class GDClient:
             try:
                 resp = self.api_client.get(GD_API_URL, params=params)
                 if resp.status_code == 429 and rl_retries < len(rate_limit_backoffs):
-                    delay = self._compute_retry_delay(resp, rate_limit_backoffs[rl_retries])
+                    delay = _next_429_delay(resp, rl_retries)
                     rl_retries += 1
                     self.rate_limiter.record_server_cooldown(delay, bucket=bucket)
                     if wait_cb is not None and delay >= 1.5:
@@ -806,7 +876,7 @@ class GDClient:
                 last_exc = exc
                 code = exc.response.status_code
                 if code == 429 and rl_retries < len(rate_limit_backoffs):
-                    delay = self._compute_retry_delay(exc.response, rate_limit_backoffs[rl_retries])
+                    delay = _next_429_delay(exc.response, rl_retries)
                     rl_retries += 1
                     self.rate_limiter.record_server_cooldown(delay, bucket=bucket)
                     if wait_cb is not None and delay >= 1.5:
@@ -843,13 +913,13 @@ class GDClient:
             try:
                 sec = float(cleaned)
                 if sec >= 0:
-                    return min(sec, 60.0)
+                    return min(sec, 65.0)
             except ValueError:
                 try:
                     dt = parsedate_to_datetime(cleaned)
                     delta = dt.timestamp() - time.time()
                     if delta > 0:
-                        return min(delta, 60.0)
+                        return min(delta, 65.0)
                 except Exception:
                     pass
         return base_backoff * random.uniform(0.85, 1.15)
@@ -863,6 +933,8 @@ class GDClient:
         ttl_sec: float | None = None,
         bypass_cache: bool = False,
         max_server_retries: int = 1,
+        max_rate_limit_retries: int | None = None,
+        reserve_slots: int = 0,
         bypass_health_guard: bool = False,
     ) -> Any:
         data, _ = self._request_json_with_meta(
@@ -872,6 +944,8 @@ class GDClient:
             ttl_sec=ttl_sec,
             bypass_cache=bypass_cache,
             max_server_retries=max_server_retries,
+            max_rate_limit_retries=max_rate_limit_retries,
+            reserve_slots=reserve_slots,
             bypass_health_guard=bypass_health_guard,
         )
         return data
@@ -886,6 +960,8 @@ class GDClient:
         wait_cb: Callable[[float], None] | None = None,
         *,
         max_server_retries: int = 1,
+        max_rate_limit_retries: int | None = None,
+        reserve_slots: int = 0,
         bypass_health_guard: bool = False,
     ) -> list[GDTrack]:
         """Search songs on a single GD source (e.g. `joox`, `netease`, `bilibili`, `qobuz`)."""
@@ -907,6 +983,8 @@ class GDClient:
             cancel_event=cancel_event,
             wait_cb=wait_cb,
             max_server_retries=max_server_retries,
+            max_rate_limit_retries=max_rate_limit_retries,
+            reserve_slots=reserve_slots,
             bypass_health_guard=bypass_health_guard,
         )
         if not isinstance(data, list):
@@ -1074,7 +1152,7 @@ class GDClient:
         if not ordered:
             ordered = list(self.SUPPORTED_SOURCES)
 
-        combined: list[GDTrack] = []
+        combined_ranked: list[tuple[GDTrack, int]] = []
         errors: list[Exception] = []
         partial_failures: list[tuple[str, str]] = []
         host_err_count = 0
@@ -1084,22 +1162,21 @@ class GDClient:
 
         for idx, source in enumerate(query_order):
             # If cooled-down sources remain but healthy sources already returned matches, skip degraded ones
-            if source in cooled_sources and combined:
+            if source in cooled_sources and combined_ranked:
                 partial_failures.append((source, "暫時略過異常音源"))
                 continue
             try:
-                combined.extend(
-                    self.search(
-                        keyword,
-                        source=source,
-                        count=count,
-                        page=1,
-                        cancel_event=cancel_event,
-                        wait_cb=wait_cb,
-                        max_server_retries=0 if host_err_count > 0 else 1,
-                        bypass_health_guard=(idx == 0 and host_err_count == 0 and self._host_cooldown_remaining() <= 0),
-                    )
+                batch = self.search(
+                    keyword,
+                    source=source,
+                    count=count,
+                    page=1,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                    max_server_retries=0 if host_err_count > 0 else 1,
+                    bypass_health_guard=(idx == 0 and host_err_count == 0 and self._host_cooldown_remaining() <= 0),
                 )
+                combined_ranked.extend((track, rank) for rank, track in enumerate(batch))
             except DownloadCancelledError:
                 raise
             except Exception as exc:
@@ -1109,11 +1186,11 @@ class GDClient:
                 if is_host:
                     host_err_count += 1
                     # Two distinct sources hit host-wide 5xx/connect failure -> short-circuit remaining sources
-                    if host_err_count >= 2 and not combined:
+                    if host_err_count >= 2 and not combined_ranked:
                         break
 
-        self.last_partial_failures = partial_failures if combined else []
-        if not combined and errors:
+        self.last_partial_failures = partial_failures if combined_ranked else []
+        if not combined_ranked and errors:
             _, short_reason, _, _ = format_gd_error_message(errors[0])
             self._record_request_failure(
                 reason=short_reason or "GD 暫時無法連線",
@@ -1121,7 +1198,7 @@ class GDClient:
                 force_notify=True,
             )
             raise errors[0]
-        if combined and partial_failures:
+        if combined_ranked and partial_failures:
             failed_srcs = "、".join(s for s, _ in partial_failures)
             self._record_request_failure(
                 reason=f"{failed_srcs} 異常",
@@ -1129,7 +1206,7 @@ class GDClient:
                 force_notify=True,
             )
 
-        for track in combined:
+        for track, _ in combined_ranked:
             score, penalized = score_gd_candidate(
                 keyword,
                 track,
@@ -1140,14 +1217,16 @@ class GDClient:
             track.is_variant_penalized = penalized
 
         priority = {src: idx for idx, src in enumerate(ordered)}
-        combined.sort(
-            key=lambda t: (
-                -t.match_score,
-                1 if t.is_variant_penalized else 0,
-                priority.get(t.source, len(ordered)),
+        # Interleave per-source relevance rank on score ties so one source's tail never buries another source's top hit
+        combined_ranked.sort(
+            key=lambda item: (
+                -item[0].match_score,
+                1 if item[0].is_variant_penalized else 0,
+                item[1],
+                priority.get(item[0].source, len(ordered)),
             )
         )
-        return combined
+        return [track for track, _ in combined_ranked]
 
     def search_both(
         self,
@@ -1179,7 +1258,7 @@ class GDClient:
         wait_cb: Callable[[float], None] | None = None,
     ) -> list[GDTrack]:
         """Query netease first; if top match >= 98.0 (unpenalized), skip joox to save batch quota."""
-        combined: list[GDTrack] = []
+        combined_ranked: list[tuple[GDTrack, int]] = []
         errors: list[Exception] = []
         host_err_count = 0
 
@@ -1192,7 +1271,8 @@ class GDClient:
                 cancel_event=cancel_event,
                 wait_cb=wait_cb,
             )
-            for track in ne_tracks:
+            ne_ranked = [(track, rank) for rank, track in enumerate(ne_tracks)]
+            for track, _ in ne_ranked:
                 score, penalized = score_gd_candidate(
                     keyword,
                     track,
@@ -1201,10 +1281,10 @@ class GDClient:
                 )
                 track.match_score = score
                 track.is_variant_penalized = penalized
-            ne_tracks.sort(key=lambda t: (-t.match_score, 1 if t.is_variant_penalized else 0))
-            if ne_tracks and ne_tracks[0].match_score >= 98.0 and not ne_tracks[0].is_variant_penalized:
-                return ne_tracks
-            combined.extend(ne_tracks)
+            ne_sorted = sorted(ne_ranked, key=lambda item: (-item[0].match_score, 1 if item[0].is_variant_penalized else 0, item[1]))
+            if ne_sorted and ne_sorted[0][0].match_score >= 98.0 and not ne_sorted[0][0].is_variant_penalized:
+                return [track for track, _ in ne_sorted]
+            combined_ranked.extend(ne_ranked)
         except DownloadCancelledError:
             raise
         except Exception as exc:
@@ -1223,7 +1303,8 @@ class GDClient:
                 wait_cb=wait_cb,
                 max_server_retries=0 if host_err_count > 0 else 1,
             )
-            for track in jx_tracks:
+            jx_ranked = [(track, rank) for rank, track in enumerate(jx_tracks)]
+            for track, _ in jx_ranked:
                 score, penalized = score_gd_candidate(
                     keyword,
                     track,
@@ -1232,13 +1313,13 @@ class GDClient:
                 )
                 track.match_score = score
                 track.is_variant_penalized = penalized
-            combined.extend(jx_tracks)
+            combined_ranked.extend(jx_ranked)
         except DownloadCancelledError:
             raise
         except Exception as exc:
             errors.append(exc)
 
-        if not combined and errors:
+        if not combined_ranked and errors:
             _, short_reason, _, _ = format_gd_error_message(errors[0])
             self._record_request_failure(
                 reason=short_reason or "GD 暫時無法連線",
@@ -1247,14 +1328,15 @@ class GDClient:
             )
             raise errors[0]
 
-        combined.sort(
-            key=lambda t: (
-                -t.match_score,
-                1 if t.is_variant_penalized else 0,
-                0 if t.source == "joox" else 1,
+        combined_ranked.sort(
+            key=lambda item: (
+                -item[0].match_score,
+                1 if item[0].is_variant_penalized else 0,
+                item[1],
+                0 if item[0].source == "joox" else 1,
             )
         )
-        return combined
+        return [track for track, _ in combined_ranked]
 
     def _get_audio_url_internal(
         self,
@@ -1265,6 +1347,8 @@ class GDClient:
         wait_cb: Callable[[float], None] | None = None,
         *,
         bypass_cache: bool = False,
+        reserve_slots: int = 0,
+        max_rate_limit_retries: int | None = None,
     ) -> tuple[str, int, int, bool]:
         data, was_cached = self._request_json_with_meta(
             {
@@ -1277,6 +1361,8 @@ class GDClient:
             wait_cb=wait_cb,
             ttl_sec=self.url_cache_ttl_sec,
             bypass_cache=bypass_cache,
+            reserve_slots=reserve_slots,
+            max_rate_limit_retries=max_rate_limit_retries,
         )
         if not isinstance(data, dict):
             return "", -1, 0, was_cached
@@ -1328,9 +1414,14 @@ class GDClient:
         br: int = 999,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
+        *,
+        allow_downgrade: bool = True,
+        reserve_slots: int = 0,
+        max_rate_limit_retries: int | None = None,
     ) -> GDTrack:
-        """Resolve audio URL and verify real stream quality, downgrading cleanly on dead CDN links."""
+        """Resolve audio URL and verify real stream quality, optionally downgrading on dead CDN links."""
         _ensure_httpx()
+        self._tls.last_probe_transient_error = False
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("已取消")
         cache_key = ("probe", track.source, track.id, br)
@@ -1338,6 +1429,8 @@ class GDClient:
         if cached is not None:
             url, quality = cached
             return replace(track, audio_url=url, quality=quality)
+
+        transient_err = [False]
 
         def _probe_tier(req_br: int, failed_paths: set[str]) -> tuple[str, Any, bool]:
             """Return (url, quality, should_try_lower_tier)."""
@@ -1350,10 +1443,15 @@ class GDClient:
                     br=req_br,
                     cancel_event=cancel_event,
                     wait_cb=wait_cb,
+                    reserve_slots=reserve_slots,
+                    max_rate_limit_retries=max_rate_limit_retries,
                 )
             except DownloadCancelledError:
                 raise
-            except (httpx.HTTPError, ValueError, GDServiceUnavailableError):
+            except (httpx.HTTPError, GDServiceUnavailableError):
+                transient_err[0] = True
+                return "", None, False
+            except ValueError:
                 return "", None, False
 
             if not url:
@@ -1387,10 +1485,15 @@ class GDClient:
                                 cancel_event=cancel_event,
                                 wait_cb=wait_cb,
                                 bypass_cache=True,
+                                reserve_slots=reserve_slots,
+                                max_rate_limit_retries=max_rate_limit_retries,
                             )
                         except DownloadCancelledError:
                             raise
-                        except (httpx.HTTPError, ValueError, GDServiceUnavailableError):
+                        except (httpx.HTTPError, GDServiceUnavailableError):
+                            transient_err[0] = True
+                            fresh_url, fresh_br, fresh_size = "", -1, 0
+                        except ValueError:
                             fresh_url, fresh_br, fresh_size = "", -1, 0
                         if fresh_url and fresh_url != url:
                             try:
@@ -1409,11 +1512,21 @@ class GDClient:
                                     failed_paths.add(fresh_url.split("?", 1)[0])
                                     failed_paths.add(url_path)
                                     return "", None, True
+                                if exc2.response.status_code in _RETRYABLE_STATUS_CODES or exc2.response.status_code >= 500:
+                                    transient_err[0] = True
+                                return "", None, False
+                            except (httpx.TimeoutException, httpx.TransportError):
+                                transient_err[0] = True
                                 return "", None, False
                             except (httpx.HTTPError, ValueError):
                                 return "", None, False
                     failed_paths.add(url_path)
                     return "", None, True
+                if exc.response.status_code in _RETRYABLE_STATUS_CODES or exc.response.status_code >= 500:
+                    transient_err[0] = True
+                return "", None, False
+            except (httpx.TimeoutException, httpx.TransportError):
+                transient_err[0] = True
                 return "", None, False
             except (httpx.HTTPError, ValueError):
                 return "", None, False
@@ -1421,7 +1534,7 @@ class GDClient:
         failed_paths: set[str] = set()
         url, quality, try_lower = _probe_tier(br, failed_paths)
         downgraded = False
-        if not url and try_lower:
+        if not url and try_lower and allow_downgrade:
             for fb_br in self._fallback_brs_for(track.source, br):
                 url, quality, try_lower = _probe_tier(fb_br, failed_paths)
                 if url and quality is not None:
@@ -1430,6 +1543,7 @@ class GDClient:
                 if not try_lower:
                     break
 
+        self._tls.last_probe_transient_error = transient_err[0]
         if not url or quality is None:
             return replace(track, audio_url="", quality=None)
 
@@ -1446,25 +1560,58 @@ class GDClient:
         progress_cb: Callable[[int, int | None], None] | None = None,
         cancel_event: threading.Event | None = None,
         *,
+        pause_event: threading.Event | None = None,
+        on_pause_change: Callable[[bool], None] | None = None,
+        url_refresher: Callable[[int], str | None] | None = None,
+        max_url_refreshes: int = 2,
         max_retries: int = 3,
+        keep_part_on_error: bool = False,
+        preserve_part_event: threading.Event | None = None,
     ) -> Path:
-        """Stream-download remote audio to `dest_path` with `.part` HTTP Range resume and retry."""
+        """Stream-download remote audio with `.part` HTTP Range resume, pause/resume, and expired-URL refresh."""
         _ensure_httpx()
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_name(dest_path.name + ".part")
         backoffs = (1.5, 3.0, 6.0)
         attempts = max(1, int(max_retries) + 1)
+        refresh_cap = max(0, int(max_url_refreshes))
+
+        def _wait_if_paused() -> bool:
+            if pause_event is None or not pause_event.is_set():
+                return False
+            if on_pause_change is not None:
+                on_pause_change(True)
+            try:
+                while pause_event.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadCancelledError("已取消下載")
+                    time.sleep(0.15)
+            finally:
+                if on_pause_change is not None:
+                    on_pause_change(False)
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消下載")
+            return True
 
         try:
-            for attempt in range(attempts):
+            current_url = url
+            attempt = 0
+            consecutive_refreshes = 0
+            expected_total_bytes: int | None = None
+
+            while attempt < attempts:
                 if cancel_event is not None and cancel_event.is_set():
                     raise DownloadCancelledError("已取消下載")
+                _wait_if_paused()
 
                 resume_from = part_path.stat().st_size if part_path.is_file() else 0
                 headers = {"Range": f"bytes={resume_from}-"} if resume_from > 0 else {}
+                paused_mid_stream = False
+                dead_status_code: int | None = None
+                restart_from_zero = False
 
                 try:
-                    with self.cdn_client.stream("GET", url, headers=headers, follow_redirects=True) as resp:
+                    with self.cdn_client.stream("GET", current_url, headers=headers, follow_redirects=True) as resp:
                         if resp.status_code == 416 and resume_from > 0:
                             cr = resp.headers.get("Content-Range", "").strip()
                             m_unsat = _CONTENT_RANGE_UNSAT_RE.match(cr)
@@ -1474,80 +1621,157 @@ class GDClient:
                                 part_path.replace(dest_path)
                                 return dest_path
                             part_path.unlink(missing_ok=True)
-                            if attempt + 1 < attempts:
+                            expected_total_bytes = None
+                            attempt += 1
+                            if attempt < attempts:
                                 continue
                             resp.raise_for_status()
 
-                        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
-                            delay = self._compute_retry_delay(resp, backoffs[min(attempt, len(backoffs) - 1)])
-                            RateLimiter._sleep_cancellable(delay, cancel_event)
-                            continue
+                        if (
+                            resp.status_code in _DEAD_URL_STATUS_CODES
+                            and url_refresher is not None
+                            and consecutive_refreshes < refresh_cap
+                        ):
+                            dead_status_code = resp.status_code
+                        else:
+                            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                                delay = self._compute_retry_delay(resp, backoffs[min(attempt, len(backoffs) - 1)])
+                                attempt += 1
+                                RateLimiter._sleep_cancellable(delay, cancel_event)
+                                continue
 
-                        resp.raise_for_status()
+                            resp.raise_for_status()
 
-                        cl_raw = resp.headers.get("Content-Length", "")
-                        cl_int = int(cl_raw) if cl_raw.isdigit() else None
+                            cl_raw = resp.headers.get("Content-Length", "")
+                            cl_int = int(cl_raw) if cl_raw.isdigit() else None
 
-                        open_mode = "wb"
-                        downloaded = 0
-                        total_bytes = cl_int
+                            open_mode = "wb"
+                            downloaded = 0
+                            total_bytes = cl_int
 
-                        if resp.status_code == 206 and resume_from > 0:
-                            cr = resp.headers.get("Content-Range", "").strip()
-                            m_cr = _CONTENT_RANGE_RE.match(cr)
-                            if m_cr and int(m_cr.group(1)) == resume_from:
-                                open_mode = "ab"
-                                downloaded = resume_from
-                                if m_cr.group(3) != "*":
-                                    total_bytes = int(m_cr.group(3))
-                                elif cl_int is not None:
-                                    total_bytes = resume_from + cl_int
+                            if resp.status_code == 206 and resume_from > 0:
+                                cr = resp.headers.get("Content-Range", "").strip()
+                                m_cr = _CONTENT_RANGE_RE.match(cr)
+                                if m_cr and int(m_cr.group(1)) == resume_from:
+                                    if m_cr.group(3) != "*":
+                                        total_bytes = int(m_cr.group(3))
+                                    elif cl_int is not None:
+                                        total_bytes = resume_from + cl_int
+                                    else:
+                                        total_bytes = None
+                                    if (
+                                        expected_total_bytes is not None
+                                        and total_bytes is not None
+                                        and total_bytes != expected_total_bytes
+                                    ):
+                                        # Refreshed URL points to a different file size; restart cleanly from byte 0
+                                        part_path.unlink(missing_ok=True)
+                                        expected_total_bytes = None
+                                        restart_from_zero = True
+                                    else:
+                                        open_mode = "ab"
+                                        downloaded = resume_from
                                 else:
-                                    total_bytes = None
-                            else:
-                                # Server returned unexpected range start; restart cleanly from byte 0
-                                part_path.unlink(missing_ok=True)
-                                if attempt + 1 < attempts:
-                                    continue
+                                    # Server returned unexpected range start; restart cleanly from byte 0
+                                    part_path.unlink(missing_ok=True)
+                                    expected_total_bytes = None
+                                    restart_from_zero = True
+                            elif total_bytes is not None:
+                                expected_total_bytes = total_bytes
 
-                        if progress_cb:
-                            progress_cb(downloaded, total_bytes)
-
-                        with part_path.open(open_mode) as fh:
-                            for chunk in resp.iter_bytes():
-                                if cancel_event is not None and cancel_event.is_set():
-                                    raise DownloadCancelledError("已取消下載")
-                                if not chunk:
-                                    continue
-                                fh.write(chunk)
-                                downloaded += len(chunk)
+                            if not restart_from_zero:
+                                if total_bytes is not None and expected_total_bytes is None:
+                                    expected_total_bytes = total_bytes
                                 if progress_cb:
                                     progress_cb(downloaded, total_bytes)
 
-                        if total_bytes is not None and downloaded < total_bytes:
-                            raise httpx.RemoteProtocolError(
-                                f"下載未完整 ({downloaded}/{total_bytes} bytes)"
-                            )
+                                with part_path.open(open_mode) as fh:
+                                    for chunk in resp.iter_bytes():
+                                        if cancel_event is not None and cancel_event.is_set():
+                                            raise DownloadCancelledError("已取消下載")
+                                        if pause_event is not None and pause_event.is_set():
+                                            fh.flush()
+                                            paused_mid_stream = True
+                                            break
+                                        if not chunk:
+                                            continue
+                                        fh.write(chunk)
+                                        downloaded += len(chunk)
+                                        consecutive_refreshes = 0
+                                        if progress_cb:
+                                            progress_cb(downloaded, total_bytes)
+                                        if pause_event is not None and pause_event.is_set():
+                                            fh.flush()
+                                            paused_mid_stream = True
+                                            break
+                                    if (
+                                        not paused_mid_stream
+                                        and pause_event is not None
+                                        and pause_event.is_set()
+                                        and (total_bytes is None or downloaded < total_bytes)
+                                    ):
+                                        fh.flush()
+                                        paused_mid_stream = True
+
+                                if not paused_mid_stream and total_bytes is not None and downloaded < total_bytes:
+                                    raise httpx.RemoteProtocolError(
+                                        f"下載未完整 ({downloaded}/{total_bytes} bytes)"
+                                    )
+
+                    if dead_status_code is not None:
+                        assert url_refresher is not None
+                        fresh_url = url_refresher(dead_status_code)
+                        if not fresh_url or fresh_url == current_url:
+                            raise RuntimeError(f"音訊串流連結已失效（HTTP {dead_status_code}），無法重新取得")
+                        current_url = fresh_url
+                        consecutive_refreshes += 1
+                        continue
+
+                    if restart_from_zero:
+                        attempt += 1
+                        continue
+
+                    if paused_mid_stream:
+                        _wait_if_paused()
+                        continue
 
                     part_path.replace(dest_path)
                     return dest_path
-                except DownloadCancelledError:
+                except (DownloadCancelledError, GDServiceUnavailableError):
                     raise
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     if attempt + 1 < attempts:
                         base_wait = backoffs[min(attempt, len(backoffs) - 1)]
+                        attempt += 1
                         RateLimiter._sleep_cancellable(base_wait * random.uniform(0.85, 1.15), cancel_event)
                         continue
                     raise exc
                 except httpx.HTTPStatusError as exc:
+                    if (
+                        exc.response.status_code in _DEAD_URL_STATUS_CODES
+                        and url_refresher is not None
+                        and consecutive_refreshes < refresh_cap
+                    ):
+                        fresh_url = url_refresher(exc.response.status_code)
+                        if not fresh_url or fresh_url == current_url:
+                            raise
+                        current_url = fresh_url
+                        consecutive_refreshes += 1
+                        continue
                     if exc.response.status_code in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
                         delay = self._compute_retry_delay(exc.response, backoffs[min(attempt, len(backoffs) - 1)])
+                        attempt += 1
                         RateLimiter._sleep_cancellable(delay, cancel_event)
                         continue
                     raise
             raise RuntimeError("音訊下載重試次數已達上限")
+        except DownloadCancelledError:
+            preserve = preserve_part_event is not None and preserve_part_event.is_set()
+            if not preserve and part_path.exists():
+                part_path.unlink(missing_ok=True)
+            raise
         except Exception:
-            if part_path.exists():
+            if not keep_part_on_error and part_path.exists():
                 part_path.unlink(missing_ok=True)
             raise
 

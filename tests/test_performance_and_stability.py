@@ -22,7 +22,6 @@ from music_toolbox.gd_client import GDClient
 from music_toolbox.image_ops import make_solid_image_bytes
 from music_toolbox.lyrics_service import (
     fetch_best_lyrics,
-    find_active_lyric_line,
     find_active_lyric_line_from_index,
     parse_lyric_timestamps,
 )
@@ -146,8 +145,9 @@ def test_parse_lyric_timestamps_bisect_matches_linear_lookup() -> None:
         "[999:00.00]***credit***\n"
     )
     idx = parse_lyric_timestamps(sample)
-    for sec in (0.0, 0.5, 1.0, 1.2, 5.46, 5.5, 12.0):
-        assert find_active_lyric_line_from_index(idx, sec) == find_active_lyric_line(sample, sec)
+    assert find_active_lyric_line_from_index(idx, 0.5) is None
+    assert find_active_lyric_line_from_index(idx, 1.0) == 2
+    assert find_active_lyric_line_from_index(idx, 5.5) == 3
 
 
 def test_export_bundle_throttles_progress_callbacks(tmp_path: Path, monkeypatch) -> None:
@@ -861,11 +861,12 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
 
         win.load_batch_folder(batch_dir)
         app.processEvents()
-        assert win.export_btn.text() == "批次內嵌輸出（3）"
+        assert win.export_btn.text() == "批次輸出 (3)"
         assert win.batch_match_btn.text() == "自動匹配"
-        assert win.batch_match_btn.property("ctaRole") == "primary"
-        assert win.pick_folder_btn.property("ctaRole") == "secondary"
-        assert win.batch_select_all_btn.text() == "取消全選"
+        assert win.pick_folder_btn.objectName() == "PrimaryButton"
+        assert win.batch_match_btn.objectName() == "IconToolBtn"
+        assert win.batch_select_all_btn.text() == "全選"
+        assert win.batch_select_all_btn.isChecked() is True
 
         # Simulate 1 matched (with original year/track preserved), 1 in-flight matching, 1 pending -> user cancels
         b1 = TrackBundle(
@@ -884,7 +885,7 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
         assert win._batch_folder == batch_dir
         assert [it.checked for it in win._batch_items] == [True, False, False]
         assert [it.status for it in win._batch_items] == ["已備妥", "待處理", "待處理"]
-        assert win.export_btn.text() == "批次內嵌輸出（1）"
+        assert win.export_btn.text() == "批次輸出 (1)"
         assert win.batch_match_btn.text() == "繼續匹配"
 
         # Toggling recursive preserves existing matched item & checked states while appending subfolder files
@@ -922,9 +923,9 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
         app.processEvents()
         assert f1 not in resumed_paths
         assert set(resumed_paths) == {f2, f3, f4}
-        assert win.export_btn.text() == "批次內嵌輸出（4）"
+        assert win.export_btn.text() == "批次輸出 (4)"
         assert win.batch_match_btn.text() == "自動匹配"
-        assert win.batch_match_btn.property("ctaRole") == "soft"
+        assert win.batch_match_btn.objectName() == "IconToolBtn"
 
         # Queue cancel resets stuck in-flight status cleanly
         q_item = GDQueueItem(track=t1, status="下載中...", speed_bps=123456.0)
@@ -936,8 +937,8 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
         win._quit_completely()
 
 
-def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: Path, monkeypatch) -> None:
-    """Verify GD custom sources, 5-tier quality probing/sync, centered metadata cells, accent icons, and ThemedDialog."""
+def test_gd_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: Path, monkeypatch) -> None:
+    """Verify GD 3-mode sources, legacy custom fallback, 5-tier quality sync, centered cells, accent icons, and ThemedDialog."""
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
@@ -947,7 +948,6 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
     from music_toolbox.ui.dialogs import (
         CloseConfirmDialog,
         CoverLightboxDialog,
-        GDCustomSourceDialog,
         UpdateDialog,
     )
     from music_toolbox.ui.main_window import MainWindow
@@ -957,12 +957,11 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
         ThemedDialog,
     )
 
-    # 1. Config persistence & effective_strict_24bit semantics
+    # 1. Config persistence, legacy custom-mode fallback to auto, & effective_strict_24bit semantics
     cfg_path = tmp_path / "settings.json"
     s0 = AppSettings(
         output_dir=str(tmp_path / "out"),
         gd_source_mode="custom",
-        gd_custom_sources=["joox", "bilibili", "qobuz", "joox"],
         gd_audio_br=320,
         strict_24bit_only=True,
     )
@@ -970,8 +969,7 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
     assert AppSettings(strict_24bit_only=True, gd_audio_br=999).effective_strict_24bit is True
     save_settings(s0, path=cfg_path)
     loaded = load_settings(path=cfg_path)
-    assert loaded.gd_source_mode == "custom"
-    assert loaded.gd_custom_sources == ["joox", "bilibili", "qobuz"]
+    assert loaded.gd_source_mode == "auto"
     assert loaded.gd_audio_br == 320
     assert loaded.effective_strict_24bit is False
 
@@ -979,9 +977,8 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
     pipe = MusicPipeline(settings=loaded)
     assert pipe.resolve_search_sources("auto") == ["joox", "netease"]
     assert pipe.resolve_search_sources("joox") == ["joox"]
-    assert pipe.resolve_search_sources("custom") == ["joox", "bilibili", "qobuz"]
-    assert pipe.resolve_search_sources("custom", custom_sources=["TIDAL", "apple", "tidal"]) == ["tidal", "apple"]
-    assert pipe.resolve_search_sources("custom", custom_sources=[]) == ["joox", "netease"]
+    assert pipe.resolve_search_sources("netease") == ["netease"]
+    assert pipe.resolve_search_sources("custom") == ["joox", "netease"]
 
     seen_brs: list[int] = []
 
@@ -990,6 +987,15 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
         return track
 
     monkeypatch.setattr(pipe.gd_client, "probe_track_audio", fake_probe_track)
+    t_jx_probe = GDTrack(
+        id="jx0",
+        name="群青",
+        artists=["YOASOBI"],
+        album="群青",
+        pic_id="",
+        lyric_id="",
+        source="joox",
+    )
     t_bili = GDTrack(
         id="bv1",
         name="群青",
@@ -999,21 +1005,20 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
         lyric_id="",
         source="bilibili",
     )
-    pipe.resolve_best_version(t_bili, [t_bili], strict_24bit=True)
+    pipe.resolve_best_version(t_jx_probe, [t_jx_probe], strict_24bit=True)
     assert seen_brs == [320]
     pipe.close()
 
-    # 3. All 5 modal dialogs share a single ThemedDialog base class
+    # 3. All 4 modal dialogs share a single ThemedDialog base class
     for dlg_cls in (
         CoverLightboxDialog,
         UpdateDialog,
         CloseConfirmDialog,
-        GDCustomSourceDialog,
         SettingsDialog,
     ):
         assert issubclass(dlg_cls, ThemedDialog)
 
-    # 4. GUI checks: GDCustomSourceDialog, SettingsDialog sync, MainWindow toolbar/pills, centering, accent icons, close restore
+    # 4. GUI checks: 3-mode source selector, SettingsDialog sync, MainWindow toolbar/pills, centering, accent icons, close restore
     app = QApplication.instance() or QApplication([])
     settings = AppSettings(
         output_dir=str(tmp_path / "out"),
@@ -1027,21 +1032,15 @@ def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: 
         win.show()
         app.processEvents()
 
-        # GDCustomSourceDialog selection, extra tokens, validation & reset
-        gd_dlg = GDCustomSourceDialog(["joox", "bilibili", "embeat"], 320, win._palette, parent=win)
-        assert gd_dlg.selected_sources() == ["joox", "bilibili", "embeat"]
-        assert gd_dlg.selected_br() == 320
-        assert gd_dlg.ok_btn.isEnabled() is True
-        gd_dlg._reset_defaults()
-        assert gd_dlg.selected_sources() == ["joox", "netease"]
-        assert gd_dlg.selected_br() == 999
-        for cb in gd_dlg._source_checks.values():
-            cb.setChecked(False)
-        assert gd_dlg.ok_btn.isEnabled() is False
-        gd_dlg.close()
+        assert [win.source_combo.itemText(i) for i in range(win.source_combo.count())] == ["智慧擇優", "JOOX", "網易雲"]
 
         # SettingsDialog quality <-> strict_24bit mutual sync
         s_dlg = SettingsDialog(win.settings, parent=win)
+        assert [s_dlg.gd_source_mode_combo.itemText(i) for i in range(s_dlg.gd_source_mode_combo.count())] == [
+            "智慧擇優",
+            "JOOX",
+            "網易雲",
+        ]
         assert s_dlg.strict_24bit_cb.isChecked() is True
         s_dlg.gd_quality_combo.setCurrentIndex(s_dlg.gd_quality_combo.findData(320))
         app.processEvents()

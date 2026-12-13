@@ -8,7 +8,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QTimer, QVariantAnimation, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QTimer, QVariantAnimation, Qt
 from PySide6.QtGui import QColor, QCursor, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -50,40 +50,13 @@ from .theme import (
     theme_label_for_settings,
 )
 from .widgets import (
-    FluxSearchBox,
+    GlobalFocusClickOutsideFilter,
+    SearchBox,
     SearchHistoryPopup,
     StyledMenu,
     set_widget_prop,
 )
 from .win_chrome import apply_windows_titlebar_theme, bring_window_to_front
-
-
-class _SearchClickOutsideFilter(QObject):
-    """Minimal app-level mouse-press filter that clears search focus when clicking anywhere else in MainWindow."""
-
-    def __init__(self, host: Any) -> None:
-        super().__init__(host)
-        self._host = host
-
-    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
-        if event.type() != QEvent.Type.MouseButtonPress:
-            return False
-        if not isinstance(obj, QWidget):
-            return False
-        host = self._host
-        if obj is not host and not host.isAncestorOf(obj):
-            return False
-        popup = getattr(host, "search_history_popup", None)
-        if popup is not None and popup.isVisible() and (obj is popup or popup.isAncestorOf(obj)):
-            return False
-        for sbox in getattr(host, "_all_search_boxes", ()):
-            if sbox.edit.hasFocus() and obj is not sbox and not sbox.isAncestorOf(obj):
-                sbox.edit.clearFocus()
-        if popup is not None and popup.isVisible():
-            anchor = popup.anchor_widget
-            if anchor is None or (obj is not anchor and not anchor.isAncestorOf(obj)):
-                host._hide_search_history_popup()
-        return False
 
 
 class _ChromeMixin:
@@ -134,9 +107,8 @@ class _ChromeMixin:
         self._sync_brand_placement(target_w)
 
     def _save_persisted_settings(self, **updates: Any) -> None:
-        self._persisted_settings = replace(self._persisted_settings, **updates)
         self.settings = replace(self.settings, **updates)
-        save_settings(self._persisted_settings, path=self._settings_path)
+        save_settings(self.settings, path=self._settings_path)
 
     def toggle_sidebar(self, _checked: bool = False, *, animate: bool | None = None) -> None:
         """Toggle full-height left navigation between expanded (240px) and mini-rail (76px) with zero search/inspector jump."""
@@ -157,7 +129,7 @@ class _ChromeMixin:
             make_icon("sidebar", self._palette.text if self._sidebar_expanded else self._palette.muted, size=20)
         )
 
-        if self._persisted_settings.sidebar_visible != self._sidebar_expanded:
+        if self.settings.sidebar_visible != self._sidebar_expanded:
             self._save_persisted_settings(sidebar_visible=self._sidebar_expanded)
 
         if not self._should_animate(animate) or cur_w == target_w:
@@ -438,23 +410,23 @@ class _ChromeMixin:
             and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
         ):
             self._prewarm_started = True
-            QTimer.singleShot(120, self._start_backend_prewarm)
+            QTimer.singleShot(1500, self._start_backend_prewarm)
 
     def _start_backend_prewarm(self) -> None:
-        """Warm httpx, mutagen, LDDC, and shared SSL context on a background daemon thread after first paint."""
-        if getattr(self, "_is_closing", False):
+        """Warm httpx, SSL context, and mutagen during post-startup idle without eager LDDC SQLite I/O."""
+        if getattr(self, "_is_closing", False) or self._workers.is_busy():
             return
 
         def _warm() -> None:
             try:
                 from .. import gd_client as _gdc
-                from .. import lyrics_service as _ls
                 from .. import tagger as _tag
 
                 _gdc._ensure_httpx()
                 _gdc._get_shared_ssl_context()
-                _tag._ensure_mutagen_loaded()
-                _ls._ensure_lddc_loaded()
+                time.sleep(0.05)
+                if not getattr(self, "_is_closing", False):
+                    _tag._ensure_mutagen_loaded()
             except Exception:
                 pass
 
@@ -476,12 +448,12 @@ class _ChromeMixin:
             box.edit.installEventFilter(self)
             box.edit.textEdited.connect(lambda _txt, b=box: self._refresh_search_history_popup(b, filter_text=True))
             box.edit.textChanged.connect(lambda txt, b=box: self._on_history_edit_text_changed(b, txt))
-        self._click_outside_filter = _SearchClickOutsideFilter(self)
+        self._click_outside_filter = GlobalFocusClickOutsideFilter(self)
         app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self._click_outside_filter)
+        if isinstance(app, QApplication):
+            self._click_outside_filter.install_on(app)
 
-    def _on_history_edit_text_changed(self, box: FluxSearchBox, text: str) -> None:
+    def _on_history_edit_text_changed(self, box: SearchBox, text: str) -> None:
         if self._suppress_history_popup or not box.edit.hasFocus():
             return
         if not text:
@@ -493,7 +465,7 @@ class _ChromeMixin:
             return list(self.settings.search_history)
         return [item for item in self.settings.search_history if needle in item.casefold()]
 
-    def _refresh_search_history_popup(self, box: FluxSearchBox, *, filter_text: bool = False) -> None:
+    def _refresh_search_history_popup(self, box: SearchBox, *, filter_text: bool = False) -> None:
         if self._suppress_history_popup or not box.isVisible():
             self._hide_search_history_popup()
             return
@@ -531,7 +503,7 @@ class _ChromeMixin:
         if hist != self.settings.search_history:
             self._save_persisted_settings(search_history=hist)
         anchor = self.search_history_popup.anchor_widget
-        if self.search_history_popup.isVisible() and isinstance(anchor, FluxSearchBox):
+        if self.search_history_popup.isVisible() and isinstance(anchor, SearchBox):
             filter_active = bool(anchor.edit.text().strip()) and anchor.edit.isModified()
             self._refresh_search_history_popup(anchor, filter_text=filter_active)
 
@@ -540,7 +512,7 @@ class _ChromeMixin:
             self._save_persisted_settings(search_history=[])
         self._hide_search_history_popup()
 
-    def _history_box_for_edit(self, obj: Any) -> FluxSearchBox | None:
+    def _history_box_for_edit(self, obj: Any) -> SearchBox | None:
         for box in getattr(self, "_history_search_boxes", ()):
             if obj is box.edit:
                 return box
@@ -664,8 +636,9 @@ class _ChromeMixin:
         adaptive_accent: bool | None = None,
         accent_color: str | None = None,
         ui_font_size: int | None = None,
+        persist: bool = True,
     ) -> None:
-        """Apply visual/theme changes immediately and persist them to settings."""
+        """Apply visual/theme changes immediately, optionally persisting to settings.json."""
         updates: dict[str, Any] = {}
         if theme_mode is not None:
             updates["theme_mode"] = theme_mode
@@ -680,16 +653,11 @@ class _ChromeMixin:
         if not updates:
             return
         self._adaptive_theme_timer.stop()
-        self._save_persisted_settings(**updates)
+        if persist:
+            self._save_persisted_settings(**updates)
+        else:
+            self.settings = replace(self.settings, **updates)
         self._apply_theme()
-
-    def _cycle_theme_mode(self) -> None:
-        order = ("system", "light", "dark")
-        try:
-            nxt = order[(order.index(self.settings.theme_mode) + 1) % len(order)]
-        except ValueError:
-            nxt = "light"
-        self.apply_theme_settings(theme_mode=nxt, theme_preset="default")
 
     def _build_preset_preview_menu(
         self,
@@ -706,7 +674,7 @@ class _ChromeMixin:
             theme_actions[act] = (mode, preset)
 
         menu.addSeparator()
-        accent_menu = menu.addMenu(blank_icon, "Accent Color")
+        accent_menu = menu.addMenu(blank_icon, "主題色")
         accent_actions: dict[Any, str] = {}
         preset_def = resolve_theme_palette(is_dark=self._is_dark, preset=self.settings.theme_preset).accent
         preset_hexes = {hx for hx, _ in ACCENT_COLOR_OPTIONS}
@@ -729,10 +697,10 @@ class _ChromeMixin:
             if is_custom_accent
             else make_blank_icon(16)
         )
-        act_custom_accent = accent_menu.addAction(custom_icon, "Custom...")
+        act_custom_accent = accent_menu.addAction(custom_icon, "自訂...")
 
         menu.addSeparator()
-        act_more = menu.addAction(blank_icon, "Appearance Settings...")
+        act_more = menu.addAction(blank_icon, "外觀設定")
         return menu, theme_actions, accent_actions, act_custom_accent, act_more
 
     def _show_preset_preview_menu(self) -> None:
@@ -772,7 +740,7 @@ class _ChromeMixin:
             else:
                 self.apply_theme_settings(accent_color="")
         elif chosen == act_custom_accent:
-            picked = QColorDialog.getColor(QColor(self._palette.accent), self, "Pick Custom Accent Color")
+            picked = QColorDialog.getColor(QColor(self._palette.accent), self, "選擇自訂主題色")
             if picked.isValid():
                 self.apply_theme_settings(accent_color=picked.name().upper(), adaptive_accent=False)
         elif chosen == act_more:
@@ -788,19 +756,54 @@ class _ChromeMixin:
         self._save_persisted_settings(**updates)
         self.pipeline.update_settings(self.settings)
         self._sync_gd_source_and_quality_controls()
-        if switched_to_999 and self._mode == "gd" and self._current_bundle is not None and not self._is_busy:
-            self._load_candidate_bundle(self._current_bundle.selected_track)
-        elif self._current_bundle is not None:
+        reprobed = False
+        if (
+            new_val
+            and self._effective_inspector_mode() == "gd"
+            and self._current_bundle is not None
+            and self._current_bundle.local_audio_path is None
+        ):
+            cur_tr = self._current_bundle.selected_track
+            cur_q = cur_tr.quality
+            cur_is_24 = bool(cur_q is not None and cur_q.is_24bit_lossless)
+            if switched_to_999 and not self._workers.is_foreground_busy():
+                self.pipeline.invalidate_bundle_cache(source=cur_tr.source, track_id=cur_tr.id)
+                self._load_candidate_bundle(cur_tr)
+                reprobed = True
+            elif cur_q is not None and not cur_is_24:
+                hires_alts = [
+                    c
+                    for c in self._current_bundle.probed_counterparts
+                    if c.audio_url and c.quality is not None and c.quality.is_24bit_lossless
+                ]
+                if hires_alts:
+                    from ..matcher import audio_quality_rank
+
+                    best_hi = max(hires_alts, key=audio_quality_rank)
+                    self._upgrade_current_bundle_track(best_hi, notify=False)
+                else:
+                    # Re-probe counterparts/cross-source in background without wiping user edits, cover, or lyrics
+                    self.pipeline.invalidate_bundle_cache(source=cur_tr.source, track_id=cur_tr.id)
+                    reprobed = self._start_progressive_quality_probe(
+                        self._current_bundle,
+                        anchor_track=cur_tr,
+                    )
+        elif not new_val:
+            self._workers.cancel_background_probe()
+            self._clear_probing_track_keys()
+        if self._current_bundle is not None:
             self._refresh_quality_badge(self._current_bundle)
         self._refresh_status_pills()
         self._refresh_icons(self._palette)
         if new_val and switched_to_999:
             self.toast.show_toast("已開啟 24-bit 鎖定，並切換為 24-bit 無損")
+        elif new_val and reprobed:
+            self.toast.show_toast("已開啟 24-bit 鎖定，正在背景補探 24-bit 音源")
         else:
             self.toast.show_toast("已開啟 24-bit 鎖定" if new_val else "已關閉 24-bit 鎖定")
 
     def _refresh_status_pills(self) -> None:
-        self.status_24bit_pill.setText("24-bit 鎖定")
+        self.status_24bit_pill.setText("24-bit")
         self._set_widget_prop(
             self.status_24bit_pill,
             "active",
@@ -934,8 +937,12 @@ class _ChromeMixin:
                 self._last_applied_font_px = font_px
                 for col_lay in self._table_col_layouts:
                     col_lay.refit(font_px=font_px)
+                if hasattr(self, "_update_output_label"):
+                    self._update_output_label()
 
             self._refresh_icons(pal)
+            if hasattr(self, "_tooltip_styler") and self._tooltip_styler is not None:
+                self._tooltip_styler.set_theme(pal, base_font_px=font_px)
             self._refresh_status_pills()
             self._retheme_table_foregrounds(pal)
             self.viewport_repaint_tables()
@@ -981,15 +988,28 @@ class _ChromeMixin:
         insp_active = not self._inspector_hidden_by_user
         self.sidebar_toggle_btn.setIcon(make_icon("sidebar", pal.text if self._sidebar_expanded else pal.muted, size=20))
         self.view_toggle_btn.setIcon(make_icon("panel_right", pal.text if insp_active else pal.muted, size=18))
+        self.search_btn.setIcon(make_icon("search", primary_fg, size=15))
         self.pick_local_btn.setIcon(make_icon("file_audio", primary_fg, size=16))
+        self.pick_folder_btn.setIcon(make_icon("folder_plus", primary_fg, size=16))
+        self.queue_new_btn.setIcon(make_icon("plus", primary_fg, size=16))
         if hasattr(self, "gd_retry_btn"):
             self.gd_retry_btn.setIcon(make_icon("refresh", pal.muted, size=16))
         if hasattr(self, "local_retry_btn"):
             self.local_retry_btn.setIcon(make_icon("refresh", pal.muted, size=16))
-        self.queue_new_btn.setIcon(make_icon("plus", primary_fg, size=16))
-        self.batch_select_all_btn.setIcon(make_icon("check_all", pal.muted, size=16))
+        self.batch_match_btn.setIcon(
+            make_icon("sparkles", pal.accent if self.batch_match_btn.isEnabled() else pal.muted, size=16)
+        )
+        self.batch_select_all_btn.setIcon(
+            make_icon("check_all", pal.accent if self.batch_select_all_btn.isChecked() else pal.muted, size=16)
+        )
         self.batch_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
-        self._refresh_batch_cta_icons(pal)
+        self.queue_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
+        self.queue_add_btn.setIcon(make_icon("plus", pal.muted, size=15))
+        self.queue_start_btn.setIcon(make_icon("play", pal.muted, size=14))
+        self.refetch_lyrics_btn.setIcon(make_icon("refresh", pal.muted, size=14))
+        self.save_lyrics_btn.setIcon(make_icon("download", pal.muted, size=14))
+        self.replace_cover_btn.setIcon(make_icon("folder_open", pal.muted, size=13))
+        self.save_cover_btn.setIcon(make_icon("download", pal.muted, size=13))
 
         if hasattr(self, "_sync_queue_start_button"):
             self._sync_queue_start_button()
@@ -997,8 +1017,19 @@ class _ChromeMixin:
             self.queue_view_start_btn.setIcon(make_icon("download", primary_fg, size=15))
         self.queue_clear_done_btn.setIcon(make_icon("broom", pal.muted, size=16))
         self.queue_clear_all_btn.setIcon(make_icon("trash", pal.muted, size=16))
+        paused_fg = self._workers.is_active_paused()
+        pause_icon = make_icon("play" if paused_fg else "pause", pal.accent if paused_fg else pal.muted, size=13)
+        pause_tip = "繼續下載" if paused_fg else "暫停下載"
+        if hasattr(self, "footer_pause_btn"):
+            self.footer_pause_btn.setIcon(pause_icon)
+            self.footer_pause_btn.setToolTip(pause_tip)
         if hasattr(self, "footer_cancel_btn"):
             self.footer_cancel_btn.setIcon(make_icon("x", pal.muted, size=13))
+        if hasattr(self, "status_pause_btn"):
+            self.status_pause_btn.setIcon(pause_icon)
+            self.status_pause_btn.setToolTip(pause_tip)
+        if hasattr(self, "cancel_btn"):
+            self.cancel_btn.setIcon(make_icon("x", pal.muted, size=13))
 
         for box in (self.gd_search_box, self.local_search_box, self.batch_search_box, self.queue_search_box):
             box.set_icon_color(pal.muted)

@@ -24,6 +24,14 @@ if TYPE_CHECKING:
     import httpx
 
 from . import __version__
+from .config import (
+    TEMP_UPDATE_CACHE_NAME,
+    TEMP_UPDATE_LOG_NAME,
+    TEMP_UPDATE_STAGING_PREFIX,
+    TEMP_UPDATES_DIR_NAME,
+    get_temp_path,
+    normalize_github_repo,
+)
 from .formatting import SpeedTracker
 from .io_utils import atomic_write_json
 from .models import DownloadCancelledError
@@ -31,11 +39,9 @@ from .models import DownloadCancelledError
 APP_VERSION = __version__
 DEFAULT_GITHUB_REPO = "Y0Y0XLai/Music-Toolbox"
 STARTUP_UPDATE_COOLDOWN_SEC = 1800.0
-DEFAULT_UPDATE_CACHE_FILENAME = "music_toolbox_update_cache.json"
+DEFAULT_UPDATE_CACHE_FILENAME = TEMP_UPDATE_CACHE_NAME
 
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?")
-_GITHUB_URL_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
-_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 _RELEASE_TAG_PATH_RE = re.compile(r"/releases/tag/([^/?#]+)", re.IGNORECASE)
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)\s*$")
@@ -71,20 +77,6 @@ def _version_sort_key(raw: str) -> tuple[tuple[int, ...], int, str]:
 def is_newer_version(remote: str, current: str = APP_VERSION) -> bool:
     """Return True if `remote` represents a strictly newer semantic version than `current`."""
     return _version_sort_key(remote) > _version_sort_key(current)
-
-
-def normalize_github_repo(raw: Any) -> str:
-    """Normalize an `owner/repo` slug or GitHub repository URL into `owner/repo`, else `""`."""
-    if not isinstance(raw, str):
-        return ""
-    cleaned = raw.strip()
-    if not cleaned:
-        return ""
-    m = _GITHUB_URL_RE.search(cleaned)
-    if m:
-        cleaned = m.group(1)
-    cleaned = cleaned.removesuffix(".git").strip("/")
-    return cleaned if _REPO_NAME_RE.fullmatch(cleaned) else ""
 
 
 def detect_github_repo(app_root: Path) -> str:
@@ -154,7 +146,7 @@ def _pick_release_assets(assets: list[dict[str, Any]]) -> tuple[dict[str, Any] |
 
 
 def _default_update_cache_path() -> Path:
-    return Path(tempfile.gettempdir()) / DEFAULT_UPDATE_CACHE_FILENAME
+    return get_temp_path(DEFAULT_UPDATE_CACHE_FILENAME)
 
 
 def _release_to_dict(rel: ReleaseInfo) -> dict[str, Any]:
@@ -395,17 +387,11 @@ def _check_via_web_redirect(
         reset_hint = _format_reset_hint(rate_limit_headers, now=now)
         reset_clause = f"（API 額度預計{reset_hint}恢復）" if reset_hint else ""
         if asset_url:
-            action_clause = (
-                "此模式無法載入完整發行說明，您仍可直接點擊「下載並安裝」（含 SHA-256 校驗），"
-                "或點擊下方「開啟 GitHub 頁面」檢視完整更新內容。"
-            )
+            action_clause = "備援模式不含完整發行說明，仍可直接下載安裝（含 SHA-256 校驗），或開啟 GitHub 檢視詳情。"
         else:
-            action_clause = "此模式無法載入完整發行說明，請點擊下方「開啟 GitHub 頁面」檢視更新內容與下載檔案。"
+            action_clause = "備援模式不含完整發行說明，請開啟 GitHub 檢視詳情與下載。"
         title = tag_name
-        body = (
-            f"目前已達 GitHub API 匿名查詢次數上限，已自動透過備援通道取得最新版本 v{remote_ver}{reset_clause}。\n\n"
-            f"{action_clause}"
-        )
+        body = f"GitHub API 已達匿名查詢上限，已透過備援通道取得 v{remote_ver}{reset_clause}。\n\n{action_clause}"
         published_at = ""
         from_fallback = True
 
@@ -430,7 +416,7 @@ def _check_via_web_redirect(
 def _format_check_result(info: ReleaseInfo, current_version: str) -> tuple[bool, ReleaseInfo, str]:
     if is_newer_version(info.version, current_version):
         return True, info, f"發現新版本 v{info.version}"
-    return False, info, f"目前 v{current_version} 已是最新版本"
+    return False, info, f"已是最新版本 (v{current_version})"
 
 
 def check_for_updates(
@@ -680,7 +666,7 @@ def build_windows_restart_script(
     args_literal = ", ".join(_ps_quote(a) for a in (relaunch_args or []))
     args_stmt = f"    $psi.Arguments = (@({args_literal}) -join ' ')" if relaunch_args else ""
     cleanup_literal = _ps_quote(str(cleanup_dir)) if cleanup_dir is not None else "''"
-    log_literal = _ps_quote(str(Path(tempfile.gettempdir()) / "music_toolbox_update.log"))
+    log_literal = _ps_quote(str(get_temp_path(TEMP_UPDATE_LOG_NAME)))
     return "\n".join(
         [
             "$ErrorActionPreference = 'Stop'",
@@ -792,7 +778,7 @@ def install_update_and_restart(
 
     frozen_flag = bool(getattr(sys, "frozen", False)) if is_frozen is None else bool(is_frozen)
     staging_parent = Path(
-        tempfile.mkdtemp(prefix="mtb_update_", dir=str(staging_base) if staging_base is not None else None)
+        tempfile.mkdtemp(prefix=TEMP_UPDATE_STAGING_PREFIX, dir=str(staging_base) if staging_base is not None else None)
     )
     extract_dir = staging_parent / "extract"
     extract_dir.mkdir(parents=True, exist_ok=True)
@@ -854,7 +840,7 @@ def install_update_and_restart(
             try:
                 package_path.unlink(missing_ok=True)
                 parent_dir = package_path.parent
-                if parent_dir.name == "music_toolbox_updates" and not any(parent_dir.iterdir()):
+                if parent_dir.name == TEMP_UPDATES_DIR_NAME and not any(parent_dir.iterdir()):
                     parent_dir.rmdir()
             except Exception:
                 pass

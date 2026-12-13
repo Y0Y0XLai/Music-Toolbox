@@ -1,4 +1,4 @@
-"""Unit and offscreen GUI tests for v0.4.0 features: Range resume, LDDC cache recovery, bilingual lyrics, duplicate badges, QSS split, multi-stage ETA, and tray deep sleep."""
+"""Unit and offscreen GUI tests for HTTP Range resume, LDDC cache recovery, bilingual lyrics, duplicate badges, QSS split, multi-stage ETA, and tray deep sleep."""
 
 from __future__ import annotations
 
@@ -24,7 +24,15 @@ from music_toolbox.lyrics_service import (
     recover_lddc_cache,
     shift_lddc_lyrics,
 )
-from music_toolbox.models import AppSettings, CloseBehavior, CoverArt, DownloadCancelledError, GDQueueItem, GDTrack, LyricsStyle
+from music_toolbox.models import (
+    AppSettings,
+    CloseBehavior,
+    CoverArt,
+    DownloadCancelledError,
+    GDQueueItem,
+    GDTrack,
+    LyricsStyle,
+)
 from music_toolbox.ui.lyrics_preview import DualModeLyricsView
 from music_toolbox.ui.main_window import MainWindow
 from music_toolbox.ui.queue_controller import _queue_item_state
@@ -256,7 +264,8 @@ def test_output_dir_index_badges_qss_split_stage_bar_and_tray_sleep(tmp_path: Pa
     app = _get_app()
     out_dir = tmp_path / "out"
     out_dir.mkdir()
-    (out_dir / "YOASOBI - 群青.flac").write_bytes(b"fLaC")
+    # Both pure {title}.flac and {artist} - {title}.flac stems are indexed as owned
+    (out_dir / "群青.flac").write_bytes(b"fLaC")
 
     t_owned = GDTrack(id="1", name="群青", artists=["YOASOBI"], album="THE BOOK", pic_id="p1", lyric_id="1", source="qobuz")
     t_live = GDTrack(id="2", name="群青 (Live)", artists=["YOASOBI"], album="THE BOOK", pic_id="p2", lyric_id="2", source="netease")

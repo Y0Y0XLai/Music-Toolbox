@@ -48,7 +48,7 @@ jobs:
             $ver = "${{ github.ref_name }}".TrimStart("v")
           }
           if (-not $ver) {
-            $ver = (uv run --no-sync python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text('utf-8'))['project']['version'])").Trim()
+            $ver = (uv run --no-sync python -c "import music_toolbox; print(music_toolbox.__version__)").Trim()
           }
           "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 

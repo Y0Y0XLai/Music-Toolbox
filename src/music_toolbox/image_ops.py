@@ -291,14 +291,3 @@ def make_solid_image_bytes(
     img = QImage(width, height, QImage.Format.Format_RGB888)
     img.fill(QColor(rgb[0], rgb[1], rgb[2]))
     return encode_qimage(img, fmt=fmt, quality=quality)
-
-
-def make_rgba_noise_png_bytes(width: int, height: int, raw_rgba: bytes) -> bytes:
-    """Encode raw RGBA bytes into a lossless 32-bit PNG using pure Qt."""
-    from PySide6.QtGui import QImage
-
-    expected = width * height * 4
-    if len(raw_rgba) < expected:
-        raise ValueError(f"RGBA 資料長度不足: {len(raw_rgba)} < {expected}")
-    img = QImage(raw_rgba, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
-    return encode_qimage(img, fmt="PNG")

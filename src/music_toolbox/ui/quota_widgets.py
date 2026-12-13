@@ -25,6 +25,7 @@ STAGE_LABELS: dict[str, str] = {
     "idle": "",
     "probing": "探測音質",
     "downloading": "下載中",
+    "paused": "已暫停",
     "packaging": "封面／歌詞封裝",
     "done": "已完成",
     "error": "處理失敗",
@@ -318,15 +319,18 @@ class MultiStageProgressBar(QFrame):
         self._animate_to(100 if stage == "done" else clamped)
 
         parts: list[str] = []
-        if stage == "downloading":
+        if stage in ("downloading", "paused"):
             parts.append(f"{clamped}%")
-        if speed_bps > 0:
+        if stage == "paused":
+            parts.append("已暫停")
+        elif speed_bps > 0:
             parts.append(format_speed(speed_bps))
         if downloaded_bytes > 0 and total_bytes > 0:
             parts.append(f"{format_bytes(downloaded_bytes)} / {format_bytes(total_bytes)}")
-            eta = format_eta(max(0, total_bytes - downloaded_bytes), speed_bps)
-            if eta:
-                parts.append(eta)
+            if stage != "paused":
+                eta = format_eta(max(0, total_bytes - downloaded_bytes), speed_bps)
+                if eta:
+                    parts.append(eta)
         elif stage == "done":
             parts.append("100%")
         self.detail_label.setText(" · ".join(parts))

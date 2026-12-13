@@ -9,12 +9,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from music_toolbox.app import APP_QSS
 from music_toolbox.image_ops import make_solid_image_bytes
 from music_toolbox.lyrics_service import format_lddc_lyrics_orig_only
 from music_toolbox.models import AppSettings, AudioQualityInfo, CoverArt, GDTrack, LyricResult, LyricsStyle, TrackBundle
 from music_toolbox.ui.main_window import MainWindow
 from music_toolbox.ui.settings_dialog import SettingsDialog
+from music_toolbox.ui.theme import build_app_qss
 from LDDC.common.models import Artist, LyricInfo, Lyrics, LyricsData, LyricsLine, LyricsType, LyricsWord, SongInfo, Source
 
 
@@ -22,7 +22,7 @@ def _get_app() -> QApplication:
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
-        app.setStyleSheet(APP_QSS)
+        app.setStyleSheet(build_app_qss(is_dark=False))
     return app
 
 
@@ -33,7 +33,8 @@ def _dummy_cover() -> CoverArt:
 
 def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     app = _get_app()
-    settings = AppSettings(output_dir=str(tmp_path / "out"))
+    assert AppSettings().lyrics_style == LyricsStyle.LINE_LRC
+    settings = AppSettings(output_dir=str(tmp_path / "out"), lyrics_style=LyricsStyle.ENHANCED_LRC)
     win = MainWindow(settings=settings, settings_path=tmp_path / "settings.json")
     win.show()
     app.processEvents()
@@ -47,12 +48,12 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     win.set_mode("local")
     assert win.mode_stack.currentIndex() == 1
     assert win.left_table_stack.currentIndex() == 0
-    assert "內嵌並輸出" in win.export_btn.text()
+    assert win.export_btn.text() == "輸出檔案"
 
     win.set_mode("gd")
     assert win.mode_stack.currentIndex() == 0
     assert win.left_table_stack.currentIndex() == 0
-    assert "下載並內嵌輸出" in win.export_btn.text()
+    assert win.export_btn.text() == "下載輸出"
 
     # Populate candidates and track bundle preview
     t1 = GDTrack(
@@ -136,10 +137,10 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     assert "[逐字]" in win.lyric_combo.itemText(0)
     assert "[逐行]" in win.lyric_combo.itemText(1)
 
-    # All 4 lyric styles present with compatibility labels
+    # All 4 lyric styles present with concise labels
     assert win.lyric_style_combo.count() == 4
     for i in range(win.lyric_style_combo.count()):
-        assert "相容度" in win.lyric_style_combo.itemText(i)
+        assert win.lyric_style_combo.itemText(i).strip() != ""
 
     # Preview bar in GD mode: Play & Copy URL enabled and visible
     assert win.preview_play_btn.isEnabled() is True
@@ -203,7 +204,8 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     assert win.lyric_offset_spin.text() == "+0s"
     assert "<00:01.000>嗚呼" in win.lyrics_edit.toPlainText()
 
-    # Live sync lyric highlight (simulate playing position)
+    # Live sync lyric highlight in edit & preview modes
+    win.lyrics_view.set_view_mode("edit")
     monkeypatch.setattr(win.audio_player, "_state", "playing")
     win._on_preview_position_changed(1.2, 248.0)
     assert win._last_highlighted_line is not None
@@ -211,6 +213,7 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     win._on_preview_state_changed("stopped")
     assert win._last_highlighted_line is None
     assert win.lyrics_edit.extraSelections() == []
+    win.lyrics_view.set_view_mode("preview")
 
     # Theme switching + adaptive cover accent extraction
     from music_toolbox.ui.theme import extract_cover_accent
@@ -219,12 +222,12 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     red_bytes = make_solid_image_bytes(64, 64, (215, 45, 50), fmt="JPEG")
     assert extract_cover_accent(blue_bytes, is_dark=False) != extract_cover_accent(red_bytes, is_dark=True)
 
-    win._cycle_theme_mode()  # system -> light
+    win.apply_theme_settings(theme_mode="light", theme_preset="default")
     assert win.settings.theme_mode == "light"
-    win._cycle_theme_mode()  # light -> dark
+    win.apply_theme_settings(theme_mode="dark", theme_preset="default")
     assert win.settings.theme_mode == "dark"
     assert win._is_dark is True
-    win._cycle_theme_mode()  # dark -> system
+    win.apply_theme_settings(theme_mode="system", theme_preset="default")
 
     # Local mode preview + Before/After tag diff banner
     monkeypatch.setattr(win.pipeline, "search_gd", lambda *a, **kw: [])
@@ -272,7 +275,7 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     dlg = SettingsDialog(settings, parent=win)
     assert dlg.lyrics_style_combo.count() == 4
     for i in range(dlg.lyrics_style_combo.count()):
-        assert "相容度" in dlg.lyrics_style_combo.itemText(i)
+        assert dlg.lyrics_style_combo.itemText(i).strip() != ""
     dlg_plain_idx = dlg.lyrics_style_combo.findData(LyricsStyle.PLAIN_TEXT)
     dlg.lyrics_style_combo.setCurrentIndex(dlg_plain_idx)
     app.processEvents()

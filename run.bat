@@ -7,4 +7,4 @@ if not exist ".venv\Scripts\pythonw.exe" (
         exit /b 1
     )
 )
-powershell -NoProfile -WindowStyle Hidden -Command "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = (Resolve-Path '.venv\Scripts\pythonw.exe').Path; $psi.Arguments = '-m music_toolbox.app'; $psi.WorkingDirectory = (Get-Location).Path; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; [System.Diagnostics.Process]::Start($psi) | Out-Null"
+".venv\Scripts\python.exe" -c "import subprocess; subprocess.Popen([r'.venv\Scripts\pythonw.exe', '-m', 'music_toolbox.app'], creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)"

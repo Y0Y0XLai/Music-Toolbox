@@ -1,7 +1,8 @@
-"""Tests for v0.4.2 quota auto-decay, 4-char queue toolbar, in-place cancel, and exact +/-10s seek."""
+"""Tests for quota auto-decay, 4-char queue toolbar, in-place cancel, and exact +/-10s transport seek."""
 
 from __future__ import annotations
 
+from collections import deque
 import os
 import threading
 import time
@@ -32,7 +33,7 @@ def test_rate_limiter_next_release_sec_floor_and_idle_decay() -> None:
 
     # Sub-5ms remaining must never round down to 0.0 while slot is still in-window
     now = time.time()
-    rl._buckets["gd"] = rl._buckets.setdefault("gd", rl._timestamps.__class__())
+    rl._buckets["gd"] = rl._buckets.setdefault("gd", deque())
     rl._buckets["gd"].clear()
     rl._buckets["gd"].append(now - 0.998)
     rem_tiny = rl.next_release_sec(bucket="gd")
@@ -85,7 +86,7 @@ def test_quota_capsule_live_tooltip_and_icons() -> None:
         cap.close()
 
 
-def test_v042_queue_four_char_buttons_inplace_cancel_no_esc_and_lifecycle(tmp_path: Path) -> None:
+def test_queue_four_char_buttons_inplace_cancel_no_esc_and_lifecycle(tmp_path: Path) -> None:
     app = _app()
     settings = AppSettings(
         output_dir=str(tmp_path / "out"),
@@ -112,15 +113,18 @@ def test_v042_queue_four_char_buttons_inplace_cancel_no_esc_and_lifecycle(tmp_pa
             (win.queue_clear_all_btn, "清空佇列"),
             (win.queue_add_btn, "加入佇列"),
             (win.queue_start_btn, "開始佇列"),
-            (win.queue_clear_btn, "清空佇列"),
         ):
             assert btn.text() == expected
             assert len(btn.text()) == 4
 
-        # 2. Compact 26x26 square footer cancel button (24px QSS content + 2px border) with no Esc shortcut
+        # 2. Compact 26x26 square footer cancel button & 22x22 status cancel button (both Tier-3 IconToolBtn) with no Esc shortcut
+        assert win.footer_cancel_btn.objectName() == "IconToolBtn"
+        assert win.footer_cancel_btn.property("iconOnly") == "true"
         assert win.footer_cancel_btn.property("compact") == "true"
         assert win.footer_cancel_btn.width() == 26
         assert win.footer_cancel_btn.height() == 26
+        assert win.cancel_btn.objectName() == "IconToolBtn"
+        assert win.cancel_btn.width() == 22 and win.cancel_btn.height() == 22
         assert "Esc" not in win.footer_cancel_btn.toolTip()
         assert "Esc" not in win.cancel_btn.toolTip()
         esc_shortcuts = [
@@ -154,7 +158,6 @@ def test_v042_queue_four_char_buttons_inplace_cancel_no_esc_and_lifecycle(tmp_pa
 
         def _slow_queue_job(cancel_event: threading.Event | None = None) -> tuple[int, int]:
             started.set()
-            # Keep thread alive briefly even after cancel_event to simulate real HTTP/COM teardown
             release_worker.wait(timeout=2.0)
             return (0, 0)
 
@@ -166,14 +169,12 @@ def test_v042_queue_four_char_buttons_inplace_cancel_no_esc_and_lifecycle(tmp_pa
             is_queue_job=True,
             job_kind="queue",
         )
-        # Immediately on launch (before any item callback), toolbar shows 停止下載 and status cancel stays hidden
         assert win.queue_view_start_btn.text() == "停止下載"
         assert "Esc" not in win.queue_view_start_btn.toolTip()
         assert win.queue_view_start_btn.isEnabled()
         assert not win.cancel_btn.isVisibleTo(win)
 
         assert started.wait(timeout=2.0)
-        # Click in-place 停止下載 while worker thread is still winding down -> must NOT stay stuck on 停止下載!
         win._on_queue_start_or_stop_clicked()
         app.processEvents()
         assert win.queue_view_start_btn.text() == "開始下載"
@@ -225,7 +226,7 @@ def test_v042_queue_four_char_buttons_inplace_cancel_no_esc_and_lifecycle(tmp_pa
         win._quit_completely()
 
 
-def test_v042_preview_seek_10s_symmetry_and_zero_decimal_drift(tmp_path: Path, monkeypatch) -> None:
+def test_preview_seek_10s_symmetry_and_zero_decimal_drift(tmp_path: Path, monkeypatch) -> None:
     _app()
     settings = AppSettings(
         output_dir=str(tmp_path / "out"),
@@ -252,7 +253,6 @@ def test_v042_preview_seek_10s_symmetry_and_zero_decimal_drift(tmp_path: Path, m
         win.audio_player._state = "playing"
         win._refresh_preview_transport_state()
 
-        # Exact fractional timestamp on a 240s track (1 slider tick = 0.24s) must NOT drift!
         win._on_preview_position_changed(12.34, 240.0)
         assert win.preview_elapsed_label.text() == "00:12.34"
 
@@ -260,12 +260,10 @@ def test_v042_preview_seek_10s_symmetry_and_zero_decimal_drift(tmp_path: Path, m
         assert sought[-1] == 22.34
         assert win.preview_elapsed_label.text() == "00:22.34"
 
-        # Rapid second +10s stacks cleanly onto pending seek target without drift
         win.preview_fwd10_btn.click()
         assert sought[-1] == 32.34
         assert win.preview_elapsed_label.text() == "00:32.34"
 
-        # Rewind -10s twice returns to exact 12.34
         win.preview_back10_btn.click()
         assert sought[-1] == 22.34
         assert win.preview_elapsed_label.text() == "00:22.34"
@@ -274,7 +272,6 @@ def test_v042_preview_seek_10s_symmetry_and_zero_decimal_drift(tmp_path: Path, m
         assert sought[-1] == 12.34
         assert win.preview_elapsed_label.text() == "00:12.34"
 
-        # Keyboard Left/Right arrows also step by exact +/-10.0s
         win._on_preview_position_changed(12.34, 240.0)
         ev_right = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier)
         assert win.eventFilter(win, ev_right) is True
@@ -284,7 +281,6 @@ def test_v042_preview_seek_10s_symmetry_and_zero_decimal_drift(tmp_path: Path, m
         assert win.eventFilter(win, ev_left) is True
         assert sought[-1] == 12.34
 
-        # Short edge seek (0.50s -> -10s -> 0.00s) is not pulled back by stale 0.50s poll
         win._pending_seek_target = None
         win._on_preview_position_changed(0.50, 240.0)
         win.preview_back10_btn.click()

@@ -6,10 +6,10 @@ import ctypes
 import sys
 import time
 from ctypes import wintypes
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QTimer
-from PySide6.QtWidgets import QApplication
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QApplication
 
 DEFAULT_INSTANCE_KEY = "MusicToolbox.SingleInstance"
 ERROR_ALREADY_EXISTS = 183
@@ -37,34 +37,39 @@ def _user32() -> Any:
     return u32
 
 
-class _WakeupEventFilter(QAbstractNativeEventFilter):
-    """Listen for the registered Win32 wakeup message and coalesce rapid bursts."""
+def _make_wakeup_event_filter(msg_id: int, on_wakeup: Callable[[], None]) -> Any:
+    from PySide6.QtCore import QAbstractNativeEventFilter, QTimer
 
-    def __init__(self, msg_id: int, on_wakeup: Callable[[], None]) -> None:
-        super().__init__()
-        self._msg_id = int(msg_id)
-        self._on_wakeup = on_wakeup
-        self._pending = False
-        self._last_dispatch = 0.0
+    class _WakeupEventFilter(QAbstractNativeEventFilter):
+        """Listen for the registered Win32 wakeup message and coalesce rapid bursts."""
 
-    def _dispatch(self) -> None:
-        self._pending = False
-        self._on_wakeup()
+        def __init__(self) -> None:
+            super().__init__()
+            self._msg_id = int(msg_id)
+            self._on_wakeup = on_wakeup
+            self._pending = False
+            self._last_dispatch = 0.0
 
-    def nativeEventFilter(self, event_type: Any, message: Any) -> tuple[bool, int]:
-        if bytes(event_type) == b"windows_generic_MSG":
-            try:
-                msg = wintypes.MSG.from_address(int(message))
-                if int(msg.message) == self._msg_id:
-                    now = time.monotonic()
-                    if not self._pending and (now - self._last_dispatch) >= 0.2:
-                        self._pending = True
-                        self._last_dispatch = now
-                        QTimer.singleShot(0, self._dispatch)
-                    return True, 0
-            except Exception:
-                return False, 0
-        return False, 0
+        def _dispatch(self) -> None:
+            self._pending = False
+            self._on_wakeup()
+
+        def nativeEventFilter(self, event_type: Any, message: Any) -> tuple[bool, int]:
+            if bytes(event_type) == b"windows_generic_MSG":
+                try:
+                    msg = wintypes.MSG.from_address(int(message))
+                    if int(msg.message) == self._msg_id:
+                        now = time.monotonic()
+                        if not self._pending and (now - self._last_dispatch) >= 0.2:
+                            self._pending = True
+                            self._last_dispatch = now
+                            QTimer.singleShot(0, self._dispatch)
+                        return True, 0
+                except Exception:
+                    return False, 0
+            return False, 0
+
+    return _WakeupEventFilter()
 
 
 class SingleInstanceGuard:
@@ -74,7 +79,7 @@ class SingleInstanceGuard:
         self.key = key
         self._handle: int | None = None
         self._msg_id: int = 0
-        self._event_filter: _WakeupEventFilter | None = None
+        self._event_filter: Any = None
 
     @property
     def mutex_name(self) -> str:
@@ -122,7 +127,7 @@ class SingleInstanceGuard:
             return
         if self._event_filter is not None:
             app.removeNativeEventFilter(self._event_filter)
-        self._event_filter = _WakeupEventFilter(self._msg_id, on_wakeup)
+        self._event_filter = _make_wakeup_event_filter(self._msg_id, on_wakeup)
         app.installNativeEventFilter(self._event_filter)
 
     def release(self, app: QApplication | None = None) -> None:

@@ -115,8 +115,10 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         p.drawPath(path)
 
     elif name == "pause":
-        p.drawLine(QPointF(9.0, 5.5), QPointF(9.0, 18.5))
-        p.drawLine(QPointF(15.0, 5.5), QPointF(15.0, 18.5))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color_hex))
+        p.drawRoundedRect(QRectF(7.2, 5.5, 3.2, 13.0), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(13.6, 5.5, 3.2, 13.0), 1.2, 1.2)
 
     elif name == "stop":
         p.setBrush(QColor(color_hex))
@@ -191,10 +193,26 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         p.drawLine(QPointF(11.2, 14.4), QPointF(15.2, 9.8))
 
     elif name == "sparkles":
-        p.drawLine(QPointF(12.0, 4.0), QPointF(12.0, 20.0))
-        p.drawLine(QPointF(4.0, 12.0), QPointF(20.0, 12.0))
-        p.drawLine(QPointF(7.5, 7.5), QPointF(16.5, 16.5))
-        p.drawLine(QPointF(16.5, 7.5), QPointF(7.5, 16.5))
+        star = QPainterPath()
+        cx, cy, r_out, r_mid = 10.5, 13.0, 6.8, 1.9
+        star.moveTo(cx, cy - r_out)
+        star.quadTo(cx + r_mid, cy - r_mid, cx + r_out, cy)
+        star.quadTo(cx + r_mid, cy + r_mid, cx, cy + r_out)
+        star.quadTo(cx - r_mid, cy + r_mid, cx - r_out, cy)
+        star.quadTo(cx - r_mid, cy - r_mid, cx, cy - r_out)
+        star.closeSubpath()
+        p.drawPath(star)
+        mini = QPainterPath()
+        mx, my, mr = 18.0, 6.2, 2.8
+        mini.moveTo(mx, my - mr)
+        mini.quadTo(mx + 0.7, my - 0.7, mx + mr, my)
+        mini.quadTo(mx + 0.7, my + 0.7, mx, my + mr)
+        mini.quadTo(mx - 0.7, my + 0.7, mx - mr, my)
+        mini.quadTo(mx - 0.7, my - 0.7, mx, my - mr)
+        mini.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color_hex))
+        p.drawPath(mini)
 
     elif name == "disc":
         p.drawEllipse(QRectF(3.5, 3.5, 17.0, 17.0))
@@ -414,9 +432,9 @@ def make_icon(name: str, color_hex: str, size: int = 18) -> QIcon:
     return QIcon(make_pixmap(name, color_hex, size=size))
 
 
-def make_text_check_icon(normal_hex: str, active_hex: str, size: int = 16) -> QIcon:
+@lru_cache(maxsize=64)
+def make_text_check_icon(normal_hex: str, active_hex: str, size: int = 16, dpr: int = 2) -> QIcon:
     """Render the original crisp '✓' checkmark glyph centered in a fixed HiDPI icon slot."""
-    dpr = 2
 
     def _render(color_hex: str) -> QPixmap:
         pm = QPixmap(size * dpr, size * dpr)
@@ -439,19 +457,19 @@ def make_text_check_icon(normal_hex: str, active_hex: str, size: int = 16) -> QI
     return icon
 
 
-def make_blank_icon(width: int = 14, height: int | None = None) -> QIcon:
+@lru_cache(maxsize=32)
+def make_blank_icon(width: int = 14, height: int | None = None, dpr: int = 2) -> QIcon:
     """Return a transparent HiDPI placeholder icon so menu labels share one exact left gutter."""
     h = width if height is None else height
-    dpr = 2
     pm = QPixmap(max(1, width * dpr), max(1, h * dpr))
     pm.fill(Qt.GlobalColor.transparent)
     pm.setDevicePixelRatio(float(dpr))
     return QIcon(pm)
 
 
-def make_color_dot_icon(color_hex: str, size: int = 12) -> QIcon:
+@lru_cache(maxsize=64)
+def make_color_dot_icon(color_hex: str, size: int = 12, dpr: int = 2) -> QIcon:
     """Create a crisp 2x circular color dot icon for menus, pills, and custom pickers."""
-    dpr = 2
     px = size * dpr
     pm = QPixmap(px, px)
     pm.fill(Qt.GlobalColor.transparent)
@@ -467,14 +485,15 @@ def make_color_dot_icon(color_hex: str, size: int = 12) -> QIcon:
     return QIcon(pm)
 
 
+@lru_cache(maxsize=64)
 def make_menu_color_dot_icon(
     color_hex: str,
     *,
     checked: bool = False,
     size: int = 16,
+    dpr: int = 2,
 ) -> QIcon:
     """Create a 16x16 square color dot menu icon with an embedded high-contrast check when active."""
-    dpr = 2
     pm = QPixmap(size * dpr, size * dpr)
     pm.fill(Qt.GlobalColor.transparent)
     pm.setDevicePixelRatio(float(dpr))

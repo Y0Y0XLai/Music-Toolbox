@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 # Official GD Studio public API sources: (id, display_label, currently_stable_in_public_api)
 GD_SOURCE_CATALOG: tuple[tuple[str, str, bool], ...] = (
@@ -29,19 +29,19 @@ _GD_SOURCE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 # Official GD Studio API `br` quality tiers: (br_value, full_label, compact_label)
 GD_QUALITY_OPTIONS: tuple[tuple[int, str, str], ...] = (
-    (999, "24-bit 無損 (999)", "24-bit 無損"),
-    (740, "16-bit 無損 (740)", "16-bit 無損"),
-    (320, "320 kbps 高品質", "320K 高品質"),
-    (192, "192 kbps 較高音質", "192K 較高"),
-    (128, "128 kbps 標準音質", "128K 標準"),
+    (999, "24-bit 無損", "24-bit"),
+    (740, "16-bit 無損", "16-bit"),
+    (320, "320K 高音質", "320K"),
+    (192, "192K 中音質", "192K"),
+    (128, "128K 標準", "128K"),
 )
 GD_VALID_BRS: tuple[int, ...] = tuple(br for br, _, _ in GD_QUALITY_OPTIONS)
 
 # GD counterpart audio probing strategies: (mode_id, display_label)
 GD_PROBE_MODES: tuple[tuple[str, str], ...] = (
-    ("smart", "按需探測（命中即停，省額度）"),
-    ("all", "全音源自動比對最高音質"),
-    ("selected_only", "僅探測所選音源"),
+    ("smart", "智慧擇優"),
+    ("all", "全源比對"),
+    ("selected_only", "所選音源"),
 )
 
 
@@ -73,19 +73,6 @@ def gd_quality_label(br: int, *, short: bool = False) -> str:
     return f"{br} kbps"
 
 
-def format_gd_sources_summary(sources: Sequence[str], *, compact: bool = False) -> str:
-    """Format a concise summary of selected custom GD sources for toolbar / settings UI."""
-    clean = [s for s in (normalize_gd_source_id(x) for x in sources) if s]
-    if not clean:
-        clean = ["joox", "netease"]
-    if len(clean) == 1:
-        lbl = gd_source_label(clean[0])
-        return f"自訂（{lbl}）" if compact else lbl
-    if compact:
-        return f"自訂（{len(clean)} 源）"
-    return " · ".join(gd_source_label(s) for s in clean)
-
-
 class DownloadCancelledError(Exception):
     """Raised when a user cancels an in-progress download."""
 
@@ -101,11 +88,11 @@ class FileConflictPolicy(Enum):
     def label(self) -> str:
         match self:
             case FileConflictPolicy.OVERWRITE:
-                return "覆寫同名檔案"
+                return "覆寫原檔"
             case FileConflictPolicy.SKIP:
-                return "跳過已存在檔案"
+                return "跳過同名"
             case FileConflictPolicy.RENAME:
-                return "自動編號改名，例如 (2)"
+                return "自動編號"
 
 
 class CloseBehavior(Enum):
@@ -121,7 +108,7 @@ class CloseBehavior(Enum):
             case CloseBehavior.ASK:
                 return "每次詢問"
             case CloseBehavior.MINIMIZE_TO_TRAY:
-                return "縮小至系統匣"
+                return "縮小常駐"
             case CloseBehavior.EXIT:
                 return "直接退出"
 
@@ -138,26 +125,26 @@ class LyricsStyle(Enum):
     def label(self) -> str:
         match self:
             case LyricsStyle.ENHANCED_LRC:
-                return "增強型逐字 ([mm:ss]<mm:ss>字) · 相容度：中（逐字播放器）"
+                return "增強逐字 LRC"
             case LyricsStyle.VERBATIM_LRC:
-                return "方括弧逐字 ([mm:ss]字[mm:ss]) · 相容度：低（少數逐字引擎）"
+                return "括弧逐字 LRC"
             case LyricsStyle.LINE_LRC:
-                return "逐行 LRC ([mm:ss]整行) · 相容度：高（通用同步播放器）"
+                return "標準逐行 LRC"
             case LyricsStyle.PLAIN_TEXT:
-                return "純文字（無時間戳）· 相容度：最高（內建播放器／靜態）"
+                return "純文字 LRC"
 
     @property
     def short_label(self) -> str:
-        """Compact label with compatibility level for MainWindow inline selector."""
+        """Compact label for MainWindow inline selector."""
         match self:
             case LyricsStyle.ENHANCED_LRC:
-                return "增強型逐字 · 相容度：中"
+                return "增強逐字"
             case LyricsStyle.VERBATIM_LRC:
-                return "方括弧逐字 · 相容度：低"
+                return "括弧逐字"
             case LyricsStyle.LINE_LRC:
-                return "逐行 LRC · 相容度：高"
+                return "標準逐行"
             case LyricsStyle.PLAIN_TEXT:
-                return "純文字（無時間戳）· 相容度：最高"
+                return "純文字"
 
 
 @dataclass(slots=True)
@@ -308,6 +295,7 @@ class BatchItem:
     edited_track_number: str = ""
     edited_year: str = ""
     edited_album_artist: str = ""
+    has_user_edits: bool = False
     output_path: Path | None = None
 
 
@@ -328,6 +316,13 @@ class GDQueueItem:
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M"))
     quality_text: str = ""
     selected_cover: CoverArt | None = None
+    edited_title: str = ""
+    edited_artist: str = ""
+    edited_album: str = ""
+    edited_track_number: str = ""
+    edited_year: str = ""
+    edited_album_artist: str = ""
+    edited_lyrics: str | None = None
 
 
 @dataclass(slots=True)
@@ -352,11 +347,10 @@ class AppSettings:
 
     output_dir: str = field(default_factory=lambda: str(Path.cwd() / "output"))
     strict_24bit_only: bool = False
-    gd_source_mode: str = "auto"  # "auto" | "joox" | "netease" | "custom"
-    gd_custom_sources: list[str] = field(default_factory=lambda: ["joox", "netease"])
+    gd_source_mode: str = "auto"  # "auto" | "joox" | "netease"
     gd_audio_br: int = 999  # 999 | 740 | 320 | 192 | 128
     gd_probe_mode: str = "smart"  # "smart" | "all" | "selected_only"
-    lyrics_style: LyricsStyle = LyricsStyle.ENHANCED_LRC
+    lyrics_style: LyricsStyle = LyricsStyle.LINE_LRC
     lrc_ms_digits: int = 3
     include_translation_lyrics: bool = False
     gd_min_interval_sec: float = 1.2
@@ -364,16 +358,14 @@ class AppSettings:
     preserve_original_cover: bool = False
     theme_mode: str = "system"  # "system" | "light" | "dark"
     adaptive_accent: bool = True
-    theme_preset: str = "default"  # "default" | "oled" | "graphite" | "midnight_blue" | "nord" | "warm_light"
+    theme_preset: str = "default"  # "default" | "oled" | "nord"
     accent_color: str = ""  # "" = follow preset default, or "#RRGGBB"
     file_conflict_policy: FileConflictPolicy = FileConflictPolicy.OVERWRITE
     close_behavior: CloseBehavior = CloseBehavior.ASK
-    minimize_to_tray: bool = False
     notify_on_complete: bool = True
     sidebar_visible: bool = True
     export_sidecar_lrc: bool = False
-    filename_template: str = "{artist} - {title}"
-    auto_open_output_on_complete: bool = False
+    filename_template: str = "{title}"
     ui_font_size: int = 12
     window_width: int = 1280
     window_height: int = 820
@@ -383,6 +375,11 @@ class AppSettings:
     github_repo: str = ""
     check_update_on_startup: bool = True
     skipped_update_version: str = ""
+
+    @property
+    def minimize_to_tray(self) -> bool:
+        """Read-only view derived from `close_behavior` (single source of truth)."""
+        return self.close_behavior == CloseBehavior.MINIMIZE_TO_TRAY
 
     @property
     def effective_strict_24bit(self) -> bool:

@@ -8,8 +8,9 @@ from music_toolbox import lyrics_service
 from music_toolbox.lyrics_service import (
     count_censored_tokens,
     fetch_best_lyrics,
-    find_active_lyric_line,
+    find_active_lyric_line_from_index,
     format_lddc_lyrics_orig_only,
+    parse_lyric_timestamps,
     reformat_lyric_result,
     shift_lddc_lyrics,
     shift_lrc_timestamps,
@@ -364,7 +365,8 @@ def test_shift_lrc_timestamps_shift_lddc_and_find_active_line() -> None:
     rendered = format_lddc_lyrics_orig_only(shifted_lyr, LyricsStyle.ENHANCED_LRC)
     assert "[00:01.500]<00:01.500>嗚呼<00:02.300>いつもの<00:03.500>" in rendered
 
-    assert find_active_lyric_line(sample, 0.1) is None
-    assert find_active_lyric_line(sample, 0.3) == 1
-    assert find_active_lyric_line(sample, 4.2) == 2
-    assert find_active_lyric_line("嗚呼青\n過ぎる\n", 4.2) is None
+    ts_idx = parse_lyric_timestamps(sample)
+    assert find_active_lyric_line_from_index(ts_idx, 0.1) is None
+    assert find_active_lyric_line_from_index(ts_idx, 0.3) == 1
+    assert find_active_lyric_line_from_index(ts_idx, 4.2) == 2
+    assert find_active_lyric_line_from_index(parse_lyric_timestamps("嗚呼青\n過ぎる\n"), 4.2) is None

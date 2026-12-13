@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from music_toolbox.audio_player import AudioPreviewPlayer, format_mmss, hresult_to_message
+from music_toolbox.audio_player import AudioPreviewPlayer, format_mmss_hundredths, hresult_to_message
 
 
 def _make_silent_wav(path: Path, duration_sec: float = 2.0, sample_rate: int = 44100) -> Path:
@@ -37,10 +37,10 @@ def _wait_until(app: QApplication, predicate, timeout_sec: float = 4.0) -> bool:
 
 
 def test_format_mmss_and_hresult_messages() -> None:
-    assert format_mmss(None) == "00:00"
-    assert format_mmss(-5.0) == "00:00"
-    assert format_mmss(0.0) == "00:00"
-    assert format_mmss(230.4) == "03:50"
+    assert format_mmss_hundredths(None) == "00:00.00"
+    assert format_mmss_hundredths(-5.0) == "00:00.00"
+    assert format_mmss_hundredths(0.0) == "00:00.00"
+    assert format_mmss_hundredths(230.4) == "03:50.40"
 
     assert "4 MB" in hresult_to_message(0xC00D36C4)
     assert "串流" in hresult_to_message(0x80072EFD)

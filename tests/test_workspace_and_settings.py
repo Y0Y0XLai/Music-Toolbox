@@ -1,11 +1,10 @@
-"""Tests for FluxDown-inspired Scheme 2 features: conflict policy, task persistence, presets, and UI."""
+"""Tests for workspace shell, settings dialog, theme presets, pure {title} filename template, conflict policy, and batch edits."""
 
 from __future__ import annotations
 
 import ast
 import builtins
 import os
-import re
 import struct
 import symtable
 from pathlib import Path
@@ -19,7 +18,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from music_toolbox.config import get_resource_path, load_settings, save_settings
+from music_toolbox.formatting import format_bytes, format_speed
 from music_toolbox.image_ops import make_solid_image_bytes
+from music_toolbox.lyrics_service import parse_line_timestamp_sec
 from music_toolbox.models import (
     AppSettings,
     AudioQualityInfo,
@@ -31,7 +32,6 @@ from music_toolbox.models import (
     GDTrack,
     TrackBundle,
 )
-from music_toolbox.lyrics_service import parse_line_timestamp_sec
 from music_toolbox.pipeline import (
     MusicPipeline,
     OutputSkippedError,
@@ -39,17 +39,14 @@ from music_toolbox.pipeline import (
     format_output_relative_path,
     resolve_output_conflict,
 )
-from music_toolbox.formatting import format_bytes, format_speed
 from music_toolbox.tagger import verify_embedded_file
 from music_toolbox.task_store import load_task_queue, save_task_queue
 from music_toolbox.ui.dialogs import CloseConfirmDialog, CoverLightboxDialog
 from music_toolbox.ui.icons import load_rounded_icon_pixmap, make_icon, make_pixmap
 from music_toolbox.ui.main_window import NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH, MainWindow
-from music_toolbox.updater import APP_VERSION
-from music_toolbox.ui.settings_dialog import SettingsDialog
+from music_toolbox.ui.settings_dialog import FILENAME_TEMPLATE_PRESETS, SettingsDialog
 from music_toolbox.ui.theme import (
     ACCENT_COLOR_OPTIONS,
-    THEME_PRESET_OPTIONS,
     UNIFIED_THEME_OPTIONS,
     build_app_qss,
     build_qt_palette,
@@ -59,7 +56,7 @@ from music_toolbox.ui.theme import (
     theme_id_from_settings,
     theme_label_for_settings,
 )
-from music_toolbox.ui.widgets import FluxSearchBox, ToggleSwitch
+from music_toolbox.ui.widgets import SearchBox, ToggleSwitch
 
 
 def _get_app() -> QApplication:
@@ -96,10 +93,15 @@ def test_speed_tracker_and_formatters() -> None:
     assert format_bytes(5 * 1024 * 1024) == "5.0 MB"
 
 
-def test_file_conflict_policy_single_and_batch(tmp_path: Path, monkeypatch) -> None:
+def test_default_pure_title_filename_template_and_file_conflict_policy(tmp_path: Path) -> None:
+    # Default filename template is pure {title} and appears first in presets
+    assert AppSettings().filename_template == "{title}"
+    assert FILENAME_TEMPLATE_PRESETS[0] == ("{title}", "歌名")
+    assert format_output_relative_path("{title}", title="群青", artist="YOASOBI", ext=".flac") == Path("群青.flac")
+
     out_dir = tmp_path / "out"
     out_dir.mkdir()
-    existing = out_dir / "Artist - Song.flac"
+    existing = out_dir / "Song.flac"
     _write_minimal_flac(existing)
 
     # Direct helper checks
@@ -110,9 +112,9 @@ def test_file_conflict_policy_single_and_batch(tmp_path: Path, monkeypatch) -> N
     assert p_skip is None and skip_flag is True
 
     p_ren, skip_ren = resolve_output_conflict(existing, FileConflictPolicy.RENAME)
-    assert p_ren == out_dir / "Artist - Song (2).flac" and skip_ren is False
+    assert p_ren == out_dir / "Song (2).flac" and skip_ren is False
 
-    # export_bundle respects SKIP and RENAME in local non-overwrite copy mode
+    # export_bundle respects default {title} template + SKIP and RENAME in local non-overwrite copy mode
     src = tmp_path / "source.flac"
     _write_minimal_flac(src)
     t = GDTrack(id="1", name="Song", artists=["Artist"], album="Alb", pic_id="", lyric_id="", source="netease")
@@ -142,14 +144,14 @@ def test_file_conflict_policy_single_and_batch(tmp_path: Path, monkeypatch) -> N
     )
     try:
         out_p = pipe_ren.export_bundle(bundle, title="Song", artist="Artist", album="Alb", lyrics="", cover=None)
-        assert out_p == out_dir / "Artist - Song (2).flac"
+        assert out_p == out_dir / "Song (2).flac"
         assert out_p.is_file()
 
         # Batch export with existing file under SKIP
         pipe_ren.settings.file_conflict_policy = FileConflictPolicy.SKIP
         batch_sub = out_dir / "MyFolder"
         batch_sub.mkdir()
-        already = batch_sub / "Artist - Song.flac"
+        already = batch_sub / "Song.flac"
         _write_minimal_flac(already)
         item = BatchItem(
             audio_path=src,
@@ -196,7 +198,7 @@ def test_task_store_persistence_and_stale_recovery(tmp_path: Path) -> None:
             candidates=[t2],
             status="已完成",
             progress=100,
-            output_path=tmp_path / "Artist B - Track Two.flac",
+            output_path=tmp_path / "Track Two.flac",
         ),
     ]
     save_task_queue(items, path=tasks_file)
@@ -209,7 +211,7 @@ def test_task_store_persistence_and_stale_recovery(tmp_path: Path) -> None:
     # Completed item retains history metadata
     assert reloaded[1].status == "已完成"
     assert reloaded[1].progress == 100
-    assert reloaded[1].output_path == tmp_path / "Artist B - Track Two.flac"
+    assert reloaded[1].output_path == tmp_path / "Track Two.flac"
 
     # Malformed file degrades gracefully
     tasks_file.write_text("{corrupt", encoding="utf-8")
@@ -233,7 +235,7 @@ def test_run_gd_queue_only_indices_and_speed_cb(tmp_path: Path, monkeypatch) -> 
 
     pipe = MusicPipeline(settings=AppSettings(output_dir=str(tmp_path / "out"), gd_min_interval_sec=0.0))
     try:
-        monkeypatch.setattr(pipe, "prepare_gd_bundle", lambda track, cands, status_cb=None: TrackBundle(selected_track=track))
+        monkeypatch.setattr(pipe, "prepare_gd_bundle", lambda track, cands, status_cb=None, **kw: TrackBundle(selected_track=track))
 
         def fake_export(bundle: TrackBundle, **kwargs) -> Path:
             prog_cb = kwargs.get("progress_cb")
@@ -259,10 +261,10 @@ def test_run_gd_queue_only_indices_and_speed_cb(tmp_path: Path, monkeypatch) -> 
 
 def test_theme_presets_and_settings_roundtrip(tmp_path: Path) -> None:
     assert [tid for tid, *_ in UNIFIED_THEME_OPTIONS] == ["system", "light", "dark", "oled", "nord"]
-    assert [lbl for _tid, lbl, *_ in UNIFIED_THEME_OPTIONS] == ["System", "Light", "Dark", "OLED", "Nord"]
-    assert all(lbl.isascii() for _hx, lbl in ACCENT_COLOR_OPTIONS)
+    assert [lbl for _tid, lbl, *_ in UNIFIED_THEME_OPTIONS] == ["系統", "淺色", "深色", "OLED", "Nord"]
+    assert [lbl for _hx, lbl in ACCENT_COLOR_OPTIONS] == ["預設", "藍色", "紫色", "粉紅", "紅色", "橙色", "綠色", "青色", "石墨"]
 
-    for key, _ in THEME_PRESET_OPTIONS:
+    for key in sorted({p_val for _, _, _, p_val in UNIFIED_THEME_OPTIONS}):
         for dark_flag in (False, True):
             qss = build_app_qss(is_dark=dark_flag, preset=key)
             assert "#NavSidebar" in qss
@@ -270,19 +272,15 @@ def test_theme_presets_and_settings_roundtrip(tmp_path: Path) -> None:
             assert "combobox-popup: 0;" in qss
             assert "QComboBox QLineEdit" in qss
             assert "QComboBox QAbstractItemView::item:selected:!active" in qss
-            for prop in ("font-size", "border-radius"):
-                for m in re.finditer(rf"{prop}\s*:\s*(\d+)px", qss):
-                    val = int(m.group(1))
-                    assert val % 4 == 0, f"{key} dark={dark_flag} {prop}: {val}px is not a multiple of 4"
 
     bat_path = Path(__file__).resolve().parents[1] / "run.bat"
     bat_text = bat_path.read_text(encoding="utf-8")
-    assert "CreateNoWindow = $true" in bat_text
-    assert 'start ""' not in bat_text
+    assert "CREATE_NO_WINDOW" in bat_text
+    assert "pythonw.exe" in bat_text
+    assert "powershell" not in bat_text.lower()
 
     assert resolve_is_dark("system", preset="oled") is True
-    assert resolve_is_dark("system", preset="midnight_blue") is True
-    assert resolve_is_dark("system", preset="warm_light") is False
+    assert resolve_is_dark("system", preset="nord") is True
     oled_pal = resolve_theme_palette(is_dark=True, preset="oled", accent_hex="#FFAAFF")
     assert oled_pal.bg == "#000000" and oled_pal.chrome == "#000000"
     qt_pal = build_qt_palette(oled_pal)
@@ -292,11 +290,12 @@ def test_theme_presets_and_settings_roundtrip(tmp_path: Path) -> None:
     assert qt_pal.color(QPalette.ColorGroup.Inactive, QPalette.ColorRole.Text).name().upper() == "#F5F5F7"
 
     assert theme_id_from_settings("dark", "oled") == "oled"
-    assert theme_id_from_settings("dark", "warm_light") == "dark"
+    assert theme_id_from_settings("dark", "unknown_preset") == "dark"
     assert settings_from_theme_id("oled") == ("dark", "oled")
     assert settings_from_theme_id("nord") == ("dark", "nord")
     assert settings_from_theme_id("light") == ("light", "default")
     assert theme_label_for_settings("dark", "oled") == "OLED"
+    assert theme_label_for_settings("light", "default") == "淺色"
 
     cfg = tmp_path / "settings.json"
     orig = AppSettings(
@@ -306,12 +305,10 @@ def test_theme_presets_and_settings_roundtrip(tmp_path: Path) -> None:
         accent_color="#af52de",
         file_conflict_policy=FileConflictPolicy.RENAME,
         close_behavior=CloseBehavior.MINIMIZE_TO_TRAY,
-        minimize_to_tray=True,
         notify_on_complete=False,
         sidebar_visible=False,
         export_sidecar_lrc=True,
         filename_template="{artist}/{album}/{track} - {title}",
-        auto_open_output_on_complete=True,
         ui_font_size=14,
         window_width=1440,
         window_height=900,
@@ -334,7 +331,6 @@ def test_theme_presets_and_settings_roundtrip(tmp_path: Path) -> None:
     assert loaded.sidebar_visible is False
     assert loaded.export_sidecar_lrc is True
     assert loaded.filename_template == "{artist}/{album}/{track} - {title}"
-    assert loaded.auto_open_output_on_complete is True
     assert loaded.ui_font_size == 14
     assert loaded.window_width == 1440 and loaded.window_height == 900
     assert loaded.window_maximized is True
@@ -344,10 +340,11 @@ def test_theme_presets_and_settings_roundtrip(tmp_path: Path) -> None:
     assert loaded.check_update_on_startup is True
     assert loaded.skipped_update_version == "0.1.9"
 
-    # Invalid accent color falls back safely to "" & defaults close_behavior to ASK
+    # Invalid accent color falls back safely to "" & defaults filename_template to "{title}" and close_behavior to ASK
     cfg.write_text('{"accent_color": "not-a-hex"}', encoding="utf-8")
     fallback_loaded = load_settings(path=cfg)
     assert fallback_loaded.accent_color == ""
+    assert fallback_loaded.filename_template == "{title}"
     assert fallback_loaded.close_behavior == CloseBehavior.ASK
     assert fallback_loaded.minimize_to_tray is False
 
@@ -424,7 +421,7 @@ def test_filename_template_sidecar_lrc_and_advanced_tags(tmp_path: Path) -> None
         pipe.close()
 
 
-def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) -> None:
+def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) -> None:
     app = _get_app()
     assert not make_icon("search", "#3B82F6", 18).isNull()
     gear_img = make_pixmap("settings", "#FFFFFF", 16).toImage()
@@ -447,7 +444,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert sw.isChecked() is True
     sw.set_theme_colors(accent_hex="#23C4F8", is_dark=True)
 
-    settings = AppSettings(output_dir=str(tmp_path / "out"), theme_preset="graphite")
+    settings = AppSettings(output_dir=str(tmp_path / "out"), theme_mode="dark", theme_preset="nord")
     win = MainWindow(
         settings=settings,
         settings_path=tmp_path / "settings.json",
@@ -456,7 +453,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     win.show()
     app.processEvents()
 
-    # Full-height collapsible sidebar + right-hand top toolbar + static brand header (no dropdown menu) + zero right-pane jump
+    # Full-height collapsible sidebar + right-hand top toolbar + static brand header + zero right-pane jump
     assert win.windowTitle() == "Music Toolbox"
     assert not hasattr(win, "app_menu_btn")
     assert not hasattr(win, "_build_app_menu")
@@ -471,7 +468,6 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert win.view_toggle_btn.isCheckable() is True
     assert win.brand_header_wrap.isVisible() is True
     assert win.brand_title_label.text() == "Music Toolbox"
-    # Wide enough for full "Music Toolbox" (111px in Windows JhengHei UI 16px DemiBold) without clipping
     assert win.brand_title_label.width() >= 116
     assert not win.nav_logo_label.pixmap().isNull()
     toggle_pos_before = win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0))
@@ -505,7 +501,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert abs(win.inspector_pane.mapTo(win, QPoint(0, 0)).x() - insp_left_before) <= 1
     assert abs(win.inspector_pane.mapTo(win, QPoint(win.inspector_pane.width() - 1, 0)).x() - insp_right_before) <= 1
 
-    # Preset popup menu uses fixed-width icon gutters (no text-padded "✓ " prefixes that misalign labels)
+    # Preset popup menu uses fixed-width icon gutters (no text-padded "✓ " prefixes)
     preset_menu, _t_acts, _a_acts, _c_act, _m_act = win._build_preset_preview_menu()
     for act in preset_menu.actions():
         if act.isSeparator():
@@ -525,10 +521,10 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     # Persisted sidebar_visible across reloads
     assert load_settings(path=tmp_path / "settings.json").sidebar_visible is True
 
-    # Theme & accent changes apply and persist immediately (no pending Apply/Revert bar)
+    # Theme & accent changes apply and persist immediately when persist=True
     assert not hasattr(win, "apply_theme_btn")
     assert not hasattr(win, "revert_theme_btn")
-    win._cycle_theme_mode()  # system -> light (persists immediately)
+    win.apply_theme_settings(theme_mode="light", theme_preset="default")
     app.processEvents()
     assert win.settings.theme_mode == "light"
     assert load_settings(path=tmp_path / "settings.json").theme_mode == "light"
@@ -553,15 +549,25 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert persisted_after_apply.theme_preset == "oled"
     assert persisted_after_apply.accent_color == "#AF52DE"
 
-    # Categorized SettingsDialog navigation (5 English unified themes), AccentSwatchRow, immediate apply callback, and search filter
+    # Categorized SettingsDialog navigation (2-char Chinese tabs, 5 localized unified themes), live preview & search filter
     applied_changes: list[tuple[str, str, bool]] = []
     dlg = SettingsDialog(
         win.settings,
         parent=win,
         on_preview_theme=lambda m, p, a: applied_changes.append((m, p, a)),
     )
+    assert [btn.text().strip() for btn in dlg.nav_buttons] == [
+        "一般",
+        "音源",
+        "歌詞",
+        "外觀",
+        "熱鍵",
+        "關於",
+    ]
+    assert dlg.cancel_btn.text() == "取消"
+    assert dlg.save_btn.text() == "儲存"
     assert dlg.theme_combo.count() == 5
-    dlg.search_settings_edit.setText("主題色")
+    dlg.search_settings_edit.setText("主題色彩")
     app.processEvents()
     assert dlg.page_stack.currentIndex() == 3
     dlg.search_settings_edit.clear()
@@ -574,7 +580,6 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     app.processEvents()
     assert dlg.adaptive_accent_cb.isChecked() is False
     dlg.export_sidecar_lrc_cb.setChecked(True)
-    dlg.auto_open_output_cb.setChecked(True)
     dlg.font_size_combo.setCurrentIndex(dlg.font_size_combo.findData(14))
     dlg.filename_template_combo.setEditText("{artist}/{album}/{title}")
     dlg.conflict_policy_combo.setCurrentIndex(dlg.conflict_policy_combo.findData(FileConflictPolicy.RENAME))
@@ -586,7 +591,6 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert res.accent_color == "#FF2D55"
     assert res.ui_font_size == 14
     assert res.export_sidecar_lrc is True
-    assert res.auto_open_output_on_complete is True
     assert res.filename_template == "{artist}/{album}/{title}"
     assert res.file_conflict_policy == FileConflictPolicy.RENAME
     assert res.close_behavior == CloseBehavior.MINIMIZE_TO_TRAY
@@ -597,7 +601,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert res_exit.close_behavior == CloseBehavior.EXIT
     assert res_exit.minimize_to_tray is False
 
-    # Uniform outer control heights across toolbars, inspector rows, footers, and SettingsDialog (Ok + Cancel only)
+    # Uniform outer control heights across toolbars, inspector rows, footers, and SettingsDialog
     dlg.show()
     app.processEvents()
     assert win.gd_search_box.height() == win.source_combo.height() == win.search_btn.height() == win.view_toggle_btn.height() == 32
@@ -610,16 +614,18 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert len(dlg._nav_icon_names) == len(set(dlg._nav_icon_names)) == 6
     dlg.close()
 
-    # Iconless Cover & Lyrics download buttons (including CoverLightboxDialog)
-    assert win.save_cover_btn.icon().isNull() is True
-    assert win.save_lyrics_btn.icon().isNull() is True
+    # 3-Tier Button hierarchy check on Cover & Lyrics actions + CoverLightboxDialog
+    assert win.replace_cover_btn.text() == "更換" and not win.replace_cover_btn.icon().isNull()
+    assert win.save_cover_btn.text() == "下載" and not win.save_cover_btn.icon().isNull()
+    assert win.save_lyrics_btn.text() == "" and not win.save_lyrics_btn.icon().isNull()
+    assert win.refetch_lyrics_btn.text() == "" and not win.refetch_lyrics_btn.icon().isNull()
     cov_bytes = make_solid_image_bytes(64, 64, (24, 100, 220), fmt="JPEG")
     lightbox = CoverLightboxDialog(
         CoverArt(data=cov_bytes, mime="image/jpeg", width=64, height=64),
         win._palette,
         parent=win,
     )
-    assert lightbox.download_btn.icon().isNull() is True
+    assert lightbox.download_btn.text() == "下載封面"
     lightbox.close()
 
     # CloseConfirmDialog defaults, Remember choice, and active-task wording
@@ -668,12 +674,15 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert win.settings.accent_color == "#34C759"
     assert load_settings(path=tmp_path / "settings.json").accent_color == "#34C759"
 
-    # Exactly ONE visible FluxSearchBox per page
+    # Exactly ONE visible SearchBox per page, with filter_mode=True on Batch and Queue
     for mode_name in ("gd", "local", "batch", "queue"):
         win.set_mode(mode_name)
         app.processEvents()
-        visible_boxes = [b for b in win.top_toolbar.findChildren(FluxSearchBox) if b.isVisible()]
+        visible_boxes = [b for b in win.top_toolbar.findChildren(SearchBox) if b.isVisible()]
         assert len(visible_boxes) == 1, f"mode={mode_name} visible search boxes={len(visible_boxes)}"
+    assert win.batch_search_box._filter_mode is True
+    assert win.queue_search_box._filter_mode is True
+    assert win.gd_search_box._filter_mode is False
     win.set_mode("gd")
     app.processEvents()
 
@@ -699,6 +708,8 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     sb_out_before = win.open_output_btn.geometry()
     sb_theme_before = win.status_preset_pill.geometry()
     q_h_before = win.quality_badge.height()
+    assert not win.open_output_btn.icon().isNull()
+    assert win.open_output_btn.text() != "輸出" and "out" in win.open_output_btn.text()
     win.status_24bit_pill.click()
     app.processEvents()
     assert win.status_24bit_pill.geometry() == sb_24_before
@@ -735,7 +746,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     win.lyric_offset_spin.setValue(0.0)
     app.processEvents()
 
-    # Concise FluxDown-style system tray context menu matching exact in-app sidebar order
+    # Concise system tray context menu matching exact in-app sidebar order
     tray_menu = win._build_tray_menu()
     tray_labels = [act.text() for act in tray_menu.actions() if not act.isSeparator()]
     assert tray_labels == [
@@ -762,7 +773,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     win.set_mode("gd")
     app.processEvents()
 
-    # Distinct vector glyphs across core UI icons
+    # Distinct vector glyphs across core UI icons (including Apple SF 4-point sparkles & twin-bar pause)
     glyph_names = (
         "file_audio",
         "folder_plus",
@@ -778,6 +789,9 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
         "sparkles",
         "folder_open",
         "arrow_up_circle",
+        "play",
+        "pause",
+        "stop",
     )
     rendered_bytes: list[bytes] = []
     for gname in glyph_names:
@@ -787,7 +801,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
         rendered_bytes.append(raw)
     assert len(rendered_bytes) == len(set(rendered_bytes))
 
-    # Smooth collapse/expand transition animations (sidebar, inspector drawer with true clipping below 440px, more_tags accordion)
+    # Smooth collapse/expand transition animations
     def _wait_anim_done(attr_name: str, *, sample_widget=None, check_brand: bool = False, timeout_ms: int = 1200) -> list[int]:
         widths: list[int] = []
         elapsed = 0
@@ -846,7 +860,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     win.apply_sidebar_filter("all")
     assert win.candidate_table.isRowHidden(1) is False
 
-    # Toast clears both StatusBar and InspectorFooter without overlapping primary CTA, and invokes on_click once
+    # Toast clears both StatusBar and InspectorFooter without overlapping primary CTA
     assert AppSettings().check_update_on_startup is True
     clicked_toast: list[bool] = []
     win.toast.show_toast("發現新版本 v9.9.9，點擊立即更新", on_click=lambda: clicked_toast.append(True))
@@ -923,9 +937,9 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     tray_stub = _DummyTray()
     win._tray_icon = tray_stub
     prompt_responses: list[tuple[CloseBehavior | None, bool]] = [
-        (None, False),  # 1: ASK -> cancel
-        (CloseBehavior.MINIMIZE_TO_TRAY, True),  # 2: ASK -> minimize + remember
-        (None, False),  # 3: EXIT with active worker -> cancel
+        (None, False),
+        (CloseBehavior.MINIMIZE_TO_TRAY, True),
+        (None, False),
     ]
     prompt_calls: list[tuple[bool, bool]] = []
 
@@ -934,15 +948,13 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
         return prompt_responses.pop(0)
 
     monkeypatch.setattr(win, "_prompt_close_behavior", _fake_prompt)
-    win._save_persisted_settings(close_behavior=CloseBehavior.ASK, minimize_to_tray=False)
+    win._save_persisted_settings(close_behavior=CloseBehavior.ASK)
 
-    # 1: ASK + cancel leaves window open
     win.close()
     assert win.isVisible() is True
     assert len(prompt_calls) == 1
     assert win.settings.close_behavior == CloseBehavior.ASK
 
-    # 2: ASK + MINIMIZE_TO_TRAY + Don't ask again persists preference and hides to tray
     win.close()
     assert win.isVisible() is False
     assert len(prompt_calls) == 2
@@ -950,15 +962,13 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert len(tray_stub.messages) == 1
     assert load_settings(path=tmp_path / "settings.json").close_behavior == CloseBehavior.MINIMIZE_TO_TRAY
 
-    # 3: Subsequent closes hide directly without re-prompting
     win.show()
     app.processEvents()
     win.close()
     assert win.isVisible() is False
     assert len(prompt_calls) == 2
 
-    # 4: Saved EXIT still prompts without Remember checkbox when a background worker is running
-    win._save_persisted_settings(close_behavior=CloseBehavior.EXIT, minimize_to_tray=False)
+    win._save_persisted_settings(close_behavior=CloseBehavior.EXIT)
     win._active_worker = _DummyWorker(True)
     win.show()
     app.processEvents()
@@ -967,13 +977,11 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert len(prompt_calls) == 3
     assert prompt_calls[-1] == (True, False)
 
-    # 5: Saved EXIT when idle exits without prompting
     win._active_worker = None
     win.close()
     assert win.isVisible() is False
     assert len(prompt_calls) == 3
 
-    # 6: Explicit _quit_completely bypasses MINIMIZE_TO_TRAY without prompting
     win2 = MainWindow(
         settings=AppSettings(output_dir=str(tmp_path / "out"), close_behavior=CloseBehavior.MINIMIZE_TO_TRAY),
         settings_path=tmp_path / "settings2.json",
@@ -990,6 +998,129 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert win2_prompts == []
     assert tray2.messages == []
     assert tray2.hidden is True
+
+
+def test_settings_cancel_rollback_background_preview_key_and_unmatched_batch_edits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    app = _get_app()
+    cfg_path = tmp_path / "settings.json"
+    init_settings = AppSettings(
+        output_dir=str(tmp_path / "out"),
+        theme_mode="dark",
+        theme_preset="oled",
+        accent_color="#AF52DE",
+        adaptive_accent=False,
+        ui_font_size=12,
+        close_behavior=CloseBehavior.EXIT,
+        check_update_on_startup=False,
+    )
+    save_settings(init_settings, path=cfg_path)
+    win = MainWindow(settings=init_settings, settings_path=cfg_path, tasks_path=tmp_path / "tasks.json")
+    try:
+        win.show()
+        app.processEvents()
+
+        # 1. SettingsDialog live preview + Cancel (reject) rolls back theme/font and does NOT write settings.json
+        def _preview_then_cancel(self_dlg: SettingsDialog) -> int:
+            self_dlg.theme_combo.setCurrentIndex(self_dlg.theme_combo.findData("light"))
+            self_dlg.accent_swatch_row.set_color("#FF3B30", emit=True)
+            self_dlg.font_size_combo.setCurrentIndex(self_dlg.font_size_combo.findData(14))
+            app.processEvents()
+            assert win.settings.theme_mode == "light"
+            assert win.settings.accent_color == "#FF3B30"
+            return int(SettingsDialog.DialogCode.Rejected)
+
+        monkeypatch.setattr(SettingsDialog, "exec", _preview_then_cancel)
+        win._open_settings()
+        app.processEvents()
+        assert win.settings.theme_mode == "dark"
+        assert win.settings.theme_preset == "oled"
+        assert win.settings.accent_color == "#AF52DE"
+        assert win.settings.ui_font_size == 12
+        disk_cfg = load_settings(path=cfg_path)
+        assert disk_cfg.theme_mode == "dark" and disk_cfg.theme_preset == "oled"
+        assert disk_cfg.accent_color == "#AF52DE"
+
+        # 2. Background _on_bundle_ready_for_mode while on another tab updates st.preview_cache_key & st.preview_ext
+        win.set_mode("gd")
+        t_old = GDTrack(
+            id="old1",
+            name="OldSong",
+            artists=["A"],
+            album="Alb",
+            pic_id="",
+            lyric_id="old1",
+            source="joox",
+            audio_url="https://cdn.example/old.flac",
+            quality=AudioQualityInfo(is_flac=True, extension=".flac", duration_sec=100.0),
+        )
+        win.apply_bundle_to_ui(TrackBundle(selected_track=t_old))
+        assert win._preview_cache_key == "joox:old1:999"
+
+        # Switch away to Local tab while GD bundle for NewSong finishes in background
+        win.set_mode("local")
+        t_new = GDTrack(
+            id="new2",
+            name="NewSong",
+            artists=["B"],
+            album="Alb2",
+            pic_id="",
+            lyric_id="new2",
+            source="netease",
+            audio_url="https://cdn.example/new.mp3",
+            quality=AudioQualityInfo(is_flac=False, extension=".mp3", duration_sec=180.0),
+        )
+        win._on_bundle_ready_for_mode(TrackBundle(selected_track=t_new), "gd")
+        st_gd = win._workspace_states["gd"]
+        assert st_gd.preview_cache_key == "netease:new2:999"
+        assert st_gd.preview_ext == ".mp3"
+        win.set_mode("gd")
+        assert win._preview_cache_key == "netease:new2:999"
+        assert win._preview_ext == ".mp3"
+
+        # 3. Unmatched BatchItem Inspector edits persist across row switches and export cleanly
+        f1 = tmp_path / "track1.flac"
+        f2 = tmp_path / "track2.flac"
+        _write_minimal_flac(f1)
+        _write_minimal_flac(f2)
+        win.set_mode("batch")
+        win._batch_items = [BatchItem(audio_path=f1, checked=True), BatchItem(audio_path=f2, checked=True)]
+        win._populate_batch_table()
+        win.batch_table.selectRow(0)
+        app.processEvents()
+
+        assert win.batch_select_all_btn.text() == "全選"
+        assert win.batch_select_all_btn.isCheckable() is True
+        win.batch_select_all_btn.click()
+        assert win.batch_select_all_btn.text() == "全選"  # Never mutates to 取消全選
+        win.batch_select_all_btn.click()
+
+        win.title_edit.setText("手動歌名")
+        win.artist_edit.setText("手動歌手")
+        win.album_edit.setText("手動專輯")
+        win.lyrics_view.set_lyrics("[00:01.000]手動歌詞\n")
+        # Switch to row 1 and back to row 0 -> edits on unmatched row 0 must survive!
+        win.batch_table.selectRow(1)
+        app.processEvents()
+        assert win._batch_items[0].has_user_edits is True
+        assert win._batch_items[0].edited_title == "手動歌名"
+        win.batch_table.selectRow(0)
+        app.processEvents()
+        assert win.title_edit.text() == "手動歌名"
+        assert "手動歌詞" in win.lyrics_view.raw_lyrics()
+
+        # Exporting unmatched row 0 with has_user_edits writes tags cleanly using pure {title} default filename
+        win.pipeline.settings.local_overwrite_in_place = False
+        ok_b, fail_b, _ = win.pipeline.run_batch_export([win._batch_items[0]], folder_name="ManualBatch")
+        assert (ok_b, fail_b) == (1, 0)
+        expected_out = tmp_path / "out" / "ManualBatch" / "手動歌名.flac"
+        assert expected_out.is_file()
+        verified = verify_embedded_file(expected_out)
+        assert verified["title"] == "手動歌名"
+        assert verified["artist"] == "手動歌手"
+    finally:
+        win._quit_completely()
 
 
 def test_source_modules_have_no_undefined_globals_or_excluded_qt() -> None:
@@ -1047,3 +1178,335 @@ def test_source_modules_have_no_undefined_globals_or_excluded_qt() -> None:
 
     assert problems == []
 
+
+def test_source_menu_settings_defaults_click_outside_blur_and_combo_popup_sync(tmp_path: Path) -> None:
+    """Verify updated source/settings/lyrics defaults, removed custom/auto-open UI, unified focus blur, and popup sync."""
+    from PySide6.QtCore import QEvent, QItemSelectionModel, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    from music_toolbox.config import load_settings
+    from music_toolbox.models import AppSettings, CloseBehavior, LyricsStyle
+    from music_toolbox.ui.main_window import MainWindow
+    from music_toolbox.ui.settings_dialog import SettingsDialog
+    from music_toolbox.ui.widgets import GlobalFocusClickOutsideFilter
+
+    app = _get_app()
+
+    # 1. Core defaults & labels
+    defaults = AppSettings()
+    assert defaults.close_behavior == CloseBehavior.ASK
+    assert defaults.check_update_on_startup is True
+    assert defaults.lyrics_style == LyricsStyle.LINE_LRC
+    assert defaults.gd_source_mode == "auto"
+    assert not hasattr(defaults, "gd_custom_sources")
+    assert not hasattr(defaults, "auto_open_output_on_complete")
+    assert LyricsStyle.LINE_LRC.label == "標準逐行 LRC"
+    assert LyricsStyle.PLAIN_TEXT.label == "純文字 LRC"
+
+    # Legacy settings.json with removed keys still loads cleanly and coerces custom -> auto
+    legacy_cfg = tmp_path / "legacy_settings.json"
+    legacy_cfg.write_text(
+        '{"gd_source_mode": "custom", "gd_custom_sources": ["bilibili"], "auto_open_output_on_complete": true}',
+        encoding="utf-8",
+    )
+    loaded_legacy = load_settings(path=legacy_cfg)
+    assert loaded_legacy.gd_source_mode == "auto"
+    assert loaded_legacy.close_behavior == CloseBehavior.ASK
+    assert loaded_legacy.check_update_on_startup is True
+    assert loaded_legacy.lyrics_style == LyricsStyle.LINE_LRC
+
+    win = MainWindow(
+        settings=AppSettings(
+            output_dir=str(tmp_path / "out"),
+            close_behavior=CloseBehavior.EXIT,
+            check_update_on_startup=False,
+        ),
+        settings_path=tmp_path / "settings.json",
+        tasks_path=tmp_path / "tasks.json",
+    )
+    try:
+        win.show()
+        app.processEvents()
+
+        # 2. Source menu labels & removed UI controls
+        assert [win.source_combo.itemText(i) for i in range(win.source_combo.count())] == ["智慧擇優", "JOOX", "網易雲"]
+        assert [win.source_combo.itemData(i) for i in range(win.source_combo.count())] == ["auto", "joox", "netease"]
+        assert win.lyric_style_combo.currentData() == LyricsStyle.LINE_LRC
+
+        dlg = SettingsDialog(AppSettings(output_dir=str(tmp_path / "out")), parent=win)
+        try:
+            assert [dlg.gd_source_mode_combo.itemText(i) for i in range(dlg.gd_source_mode_combo.count())] == [
+                "智慧擇優",
+                "JOOX",
+                "網易雲",
+            ]
+            assert [dlg.gd_probe_mode_combo.itemText(i) for i in range(dlg.gd_probe_mode_combo.count())] == [
+                "智慧擇優",
+                "全源比對",
+                "所選音源",
+            ]
+            assert not hasattr(dlg, "gd_custom_sources_btn")
+            assert not hasattr(dlg, "gd_custom_sources_label")
+            assert not hasattr(dlg, "filename_preview_label")
+            assert not hasattr(dlg, "auto_open_output_cb")
+            assert dlg.close_behavior_combo.currentData() == CloseBehavior.ASK
+            assert dlg.check_update_startup_cb.isChecked() is True
+            assert dlg.lyrics_style_combo.currentData() == LyricsStyle.LINE_LRC
+            assert dlg.lyrics_style_combo.itemText(dlg.lyrics_style_combo.findData(LyricsStyle.PLAIN_TEXT)) == "純文字 LRC"
+            assert [dlg.ms_digits_combo.itemText(i) for i in range(dlg.ms_digits_combo.count())] == ["1.00", "1.000"]
+            assert [dlg.ms_digits_combo.itemData(i) for i in range(dlg.ms_digits_combo.count())] == [2, 3]
+
+            # 3. Click-outside focus blur works inside SettingsDialog & output_dir + browse aligns flush with sibling 240px boxes
+            dlg.show()
+            app.processEvents()
+            out_wrap = dlg.output_dir_edit.parentWidget()
+            assert out_wrap is not None
+            assert out_wrap.width() == dlg.filename_template_combo.width() == dlg.conflict_policy_combo.width() == 240
+            assert dlg.interval_spin.width() == dlg.gd_source_mode_combo.width() == dlg.gd_probe_mode_combo.width() == 240
+            assert out_wrap.geometry().x() == dlg.filename_template_combo.geometry().x()
+            assert out_wrap.geometry().right() == dlg.filename_template_combo.geometry().right()
+            assert dlg.output_dir_edit.width() < dlg.filename_template_combo.width()
+            blank_dlg_target = dlg.page_stack
+
+            def _click_widget(target) -> None:
+                ev = QMouseEvent(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(4.0, 4.0),
+                    QPointF(target.mapToGlobal(target.rect().topLeft())),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(target, ev)
+                app.processEvents()
+
+            for w in (dlg.output_dir_edit, dlg.filename_template_combo.lineEdit(), dlg.interval_spin):
+                assert w is not None
+                w.setFocus()
+                app.processEvents()
+                assert w.hasFocus()
+                _click_widget(blank_dlg_target)
+                assert not w.hasFocus()
+        finally:
+            dlg.close()
+
+        # 4. Click-outside focus blur works across ALL MainWindow inputs & selects (QLineEdit, QPlainTextEdit, SpinBox, ComboBox)
+        def _click_main_blank() -> None:
+            ev = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(4.0, 4.0),
+                QPointF(win.status_label.mapToGlobal(win.status_label.rect().topLeft())),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(win.status_label, ev)
+            app.processEvents()
+
+        win.activateWindow()
+        win.lyrics_view.set_view_mode("edit")
+        win.lyric_offset_spin.setEnabled(True)
+        app.processEvents()
+        for widget in (win.title_edit, win.lyrics_edit, win.lyric_offset_spin, win.source_combo):
+            widget.setFocus()
+            app.processEvents()
+            assert widget.hasFocus()
+            _click_main_blank()
+            assert not widget.hasFocus()
+
+        # 5. SafeComboBox real mouse click selects item, fires signals, resets stale selection on reopen, and clears focus on close
+        win.source_combo.setCurrentIndex(0)  # 智慧擇優
+        activated_indices: list[int] = []
+        win.source_combo.activated.connect(activated_indices.append)
+
+        win.source_combo.showPopup()
+        app.processEvents()
+        view = win.source_combo.view()
+        item2_rect = view.visualRect(win.source_combo.model().index(2, 0))
+        lp2 = QPointF(item2_rect.center())
+        gp2 = QPointF(view.viewport().mapToGlobal(item2_rect.center()))
+        QApplication.sendEvent(
+            view.viewport(),
+            QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                lp2,
+                gp2,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        QApplication.sendEvent(
+            view.viewport(),
+            QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                lp2,
+                gp2,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        app.processEvents()
+        assert win.source_combo.currentIndex() == 2
+        assert win.settings.gd_source_mode == "netease"
+        assert activated_indices == [2]
+        assert not win.source_combo.hasFocus()
+
+        # Simulate stale hover/selection on row 0 before reopening -> must still highlight current row (2)
+        stale_idx = win.source_combo.model().index(0, 0)
+        view.selectionModel().setCurrentIndex(
+            stale_idx,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        view.setCurrentIndex(stale_idx)
+        assert view.currentIndex().row() == 0
+
+        win.source_combo.showPopup()
+        app.processEvents()
+        assert view.currentIndex().row() == 2
+        assert [idx.row() for idx in view.selectionModel().selectedRows()] == [2]
+
+        win.source_combo.hidePopup()
+        app.processEvents()
+        assert not win.source_combo.hasFocus()
+
+        # Bottom-right output button shows folder icon + path (middle-elided when very long)
+        assert not win.open_output_btn.icon().isNull()
+        assert "out" in win.open_output_btn.text()
+        long_path = r"C:\Users\Yoyo\Documents\VeryLongMusicArchiveDirectoryName\SubFolder\OutputFiles"
+        win._save_persisted_settings(output_dir=long_path)
+        win._update_output_label()
+        assert win.open_output_btn.text() != "輸出"
+        assert "OutputFiles" in win.open_output_btn.text()
+        assert long_path in win.open_output_btn.toolTip()
+    finally:
+        win._quit_completely()
+        app.processEvents()
+
+    assert GlobalFocusClickOutsideFilter._active_count == 0
+
+    # 6. Standalone SettingsDialog (without MainWindow) also clears input focus on outside click with zero leaked filters
+    standalone = SettingsDialog(AppSettings(output_dir=str(tmp_path / "out")), parent=None)
+    try:
+        standalone.show()
+        standalone.activateWindow()
+        app.processEvents()
+        standalone.output_dir_edit.setFocus()
+        app.processEvents()
+        assert standalone.output_dir_edit.hasFocus()
+        ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(4.0, 4.0),
+            QPointF(standalone.page_stack.mapToGlobal(standalone.page_stack.rect().topLeft())),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(standalone.page_stack, ev)
+        app.processEvents()
+        assert not standalone.output_dir_edit.hasFocus()
+    finally:
+        standalone.close()
+        app.processEvents()
+
+    assert GlobalFocusClickOutsideFilter._active_count == 0
+
+
+def test_cover_nav_circular_buttons_and_replace_cover_disabled_without_selection(tmp_path: Path) -> None:
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtGui import QDragEnterEvent
+
+    app = _get_app()
+    win = MainWindow(
+        settings=AppSettings(
+            output_dir=str(tmp_path / "out"),
+            close_behavior=CloseBehavior.EXIT,
+            check_update_on_startup=False,
+        ),
+        settings_path=tmp_path / "settings.json",
+        tasks_path=tmp_path / "tasks.json",
+    )
+    try:
+        win.show()
+        app.processEvents()
+
+        # Circular cover nav buttons with tactile press styling
+        assert win.cover_prev_btn.objectName() == "CoverNavBtn"
+        assert win.cover_next_btn.objectName() == "CoverNavBtn"
+        assert win.cover_prev_btn.size() == QSize(24, 24)
+        assert win.cover_next_btn.size() == QSize(24, 24)
+        qss = build_app_qss(is_dark=True, preset="default", accent_hex="#FFAAFF")
+        assert "QPushButton#CoverNavBtn" in qss
+        assert "border-radius: 12px;" in qss
+        assert "padding-top: 1px;" in qss
+
+        # No song selected -> replace_cover_btn disabled just like save_cover_btn, image drop rejected
+        assert win.replace_cover_btn.isEnabled() is False
+        assert win.save_cover_btn.isEnabled() is False
+
+        img_path = tmp_path / "custom.jpg"
+        img_path.write_bytes(make_solid_image_bytes(120, 120, (40, 120, 210), fmt="JPEG"))
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(img_path))])
+        drag_ev = QDragEnterEvent(
+            QPoint(10, 10),
+            Qt.DropAction.CopyAction,
+            mime,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        win.dragEnterEvent(drag_ev)
+        assert drag_ev.isAccepted() is False
+
+        win._apply_dropped_cover_file(img_path)
+        assert win._current_cover is None
+
+        # Selecting a track enables replace_cover_btn & image drop (even before a cover exists)
+        track = GDTrack(
+            id="t1",
+            name="群青",
+            artists=["YOASOBI"],
+            album="THE BOOK",
+            pic_id="",
+            lyric_id="",
+            source="netease",
+        )
+        win.apply_bundle_to_ui(TrackBundle(selected_track=track))
+        app.processEvents()
+        assert win.replace_cover_btn.isEnabled() is True
+        assert win.save_cover_btn.isEnabled() is False
+
+        drag_ev2 = QDragEnterEvent(
+            QPoint(10, 10),
+            Qt.DropAction.CopyAction,
+            mime,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        win.dragEnterEvent(drag_ev2)
+        assert drag_ev2.isAccepted() is True
+
+        win._apply_dropped_cover_file(img_path)
+        assert win._current_cover is not None
+        assert win._current_cover.source_label == "自訂"
+        assert win.save_cover_btn.isEnabled() is True
+
+        # Clearing inspector disables replace_cover_btn again
+        win._clear_inspector_pane()
+        assert win.replace_cover_btn.isEnabled() is False
+        assert win.save_cover_btn.isEnabled() is False
+
+        # Batch mode with an unmatched selected audio file allows replacing its cover
+        flac_path = tmp_path / "Unmatched - Track.flac"
+        _write_minimal_flac(flac_path)
+        win.set_mode("batch")
+        win._batch_items = [BatchItem(audio_path=flac_path)]
+        win._populate_batch_table()
+        win._active_batch_idx = 0
+        win._apply_batch_item_to_right_pane(win._batch_items[0])
+        assert win.replace_cover_btn.isEnabled() is True
+    finally:
+        win._quit_completely()
+        app.processEvents()

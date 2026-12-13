@@ -33,7 +33,6 @@ from .widgets import (
     AutoFitTableColumns,
     ClipDrawerFrame,
     FilterPillBar,
-    FluxSearchBox,
     LyricOffsetSpinBox,
     MarqueeTitleButton,
     NavSidebarButton,
@@ -41,6 +40,7 @@ from .widgets import (
     RoundedProgressBar,
     RoundedSlider,
     SafeComboBox,
+    SearchBox,
     TableWithEmptyState,
     TaskProgressDelegate,
     TwoLineItemDelegate,
@@ -234,11 +234,11 @@ class _WindowBuilderMixin:
         self.mode_stack.setObjectName("ToolbarStack")
         self.mode_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
-        # Page 0: GD search — fixed-position search bar + source switcher + primary Search CTA
+        # Page 0: GD search — fixed-position search bar + source switcher + primary Search CTA + pure-icon retry
         gd_page = self._make_toolbar_page()
         gd_row = gd_page.layout()
         assert isinstance(gd_row, QHBoxLayout)
-        self.gd_search_box = FluxSearchBox(
+        self.gd_search_box = SearchBox(
             "搜尋歌曲",
             accessible_name="搜尋歌曲關鍵字",
             min_width=TOOLBAR_SEARCH_WIDTH,
@@ -250,10 +250,9 @@ class _WindowBuilderMixin:
 
         self.source_combo = SafeComboBox()
         self.source_combo.setAccessibleName("選擇 GD 搜尋音源")
-        self.source_combo.addItem("雙源擇優", "auto")
-        self.source_combo.addItem("僅 JOOX", "joox")
-        self.source_combo.addItem("僅網易雲", "netease")
-        self.source_combo.addItem("自訂...", "custom")
+        self.source_combo.addItem("智慧擇優", "auto")
+        self.source_combo.addItem("JOOX", "joox")
+        self.source_combo.addItem("網易雲", "netease")
         self.source_combo.activated.connect(self._on_gd_source_combo_activated)
 
         self.gd_quality_combo = SafeComboBox()
@@ -267,9 +266,13 @@ class _WindowBuilderMixin:
         self.search_btn.setObjectName("PrimaryButton")
         self.search_btn.clicked.connect(self.trigger_search)
 
-        self.gd_retry_btn = QPushButton("重試")
+        self.gd_retry_btn = QPushButton()
         self.gd_retry_btn.setObjectName("IconToolBtn")
-        self.gd_retry_btn.setToolTip("重新搜尋目前關鍵字")
+        self.gd_retry_btn.setProperty("iconOnly", "true")
+        self.gd_retry_btn.setFixedSize(32, 32)
+        self.gd_retry_btn.setIconSize(QSize(16, 16))
+        self.gd_retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.gd_retry_btn.setToolTip("重新搜尋")
         self.gd_retry_btn.setAccessibleName("重新搜尋")
         self.gd_retry_btn.setEnabled(False)
         self.gd_retry_btn.clicked.connect(self._retry_gd_search)
@@ -277,17 +280,18 @@ class _WindowBuilderMixin:
         gd_row.addWidget(self.gd_search_box)
         gd_row.addWidget(self.source_combo)
         gd_row.addWidget(self.gd_quality_combo)
+        gd_row.addWidget(self._make_toolbar_sep())
         gd_row.addWidget(self.search_btn)
         gd_row.addWidget(self.gd_retry_btn)
         gd_row.addStretch(1)
         self.mode_stack.addWidget(gd_page)
 
-        # Page 1: Local audio repair — fixed-position rematch search + file picker + active file badge
+        # Page 1: Local audio repair — fixed-position rematch search + file picker + pure-icon retry + active file badge
         local_page = self._make_toolbar_page()
         local_row = local_page.layout()
         assert isinstance(local_row, QHBoxLayout)
-        self.local_search_box = FluxSearchBox(
-            "搜尋匹配歌曲",
+        self.local_search_box = SearchBox(
+            "搜尋匹配",
             accessible_name="搜尋匹配歌曲關鍵字",
             min_width=TOOLBAR_SEARCH_WIDTH,
             max_width=TOOLBAR_SEARCH_WIDTH,
@@ -301,9 +305,13 @@ class _WindowBuilderMixin:
         self.pick_local_btn.setObjectName("PrimaryButton")
         self.pick_local_btn.clicked.connect(self._pick_local_file)
 
-        self.local_retry_btn = QPushButton("重試")
+        self.local_retry_btn = QPushButton()
         self.local_retry_btn.setObjectName("IconToolBtn")
-        self.local_retry_btn.setToolTip("重新匹配目前本地音檔")
+        self.local_retry_btn.setProperty("iconOnly", "true")
+        self.local_retry_btn.setFixedSize(32, 32)
+        self.local_retry_btn.setIconSize(QSize(16, 16))
+        self.local_retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.local_retry_btn.setToolTip("重新匹配")
         self.local_retry_btn.setAccessibleName("重新匹配本地音檔")
         self.local_retry_btn.setEnabled(False)
         self.local_retry_btn.clicked.connect(self._retry_local_match)
@@ -321,14 +329,15 @@ class _WindowBuilderMixin:
         local_row.addStretch(1)
         self.mode_stack.addWidget(local_page)
 
-        # Page 2: Batch folder — fixed-position table filter + folder picker + grouped batch actions
+        # Page 2: Batch folder — static filter input + primary folder picker + uniform secondary actions
         batch_page = self._make_toolbar_page()
         batch_row = batch_page.layout()
         assert isinstance(batch_row, QHBoxLayout)
         batch_row.setSpacing(6)
-        self.batch_search_box = FluxSearchBox(
+        self.batch_search_box = SearchBox(
             "篩選音檔",
             accessible_name="篩選批次清單",
+            filter_mode=True,
             min_width=TOOLBAR_SEARCH_WIDTH,
             max_width=TOOLBAR_SEARCH_WIDTH,
         )
@@ -336,13 +345,12 @@ class _WindowBuilderMixin:
         self.batch_filter_input.textChanged.connect(lambda _txt: self.apply_sidebar_filter(self._batch_filter))
 
         self.pick_folder_btn = QPushButton("選擇資料夾")
-        self.pick_folder_btn.setObjectName("BatchActionBtn")
-        self.pick_folder_btn.setProperty("ctaRole", "primary")
+        self.pick_folder_btn.setObjectName("PrimaryButton")
         self.pick_folder_btn.clicked.connect(self._pick_batch_folder)
 
         self.batch_match_btn = QPushButton("自動匹配")
-        self.batch_match_btn.setObjectName("BatchActionBtn")
-        self.batch_match_btn.setProperty("ctaRole", "soft")
+        self.batch_match_btn.setObjectName("IconToolBtn")
+        self.batch_match_btn.setMinimumWidth(92)
         self.batch_match_btn.setEnabled(False)
         self.batch_match_btn.clicked.connect(self._trigger_batch_match)
 
@@ -353,9 +361,12 @@ class _WindowBuilderMixin:
 
         self.batch_select_all_btn = QPushButton("全選")
         self.batch_select_all_btn.setObjectName("IconToolBtn")
+        self.batch_select_all_btn.setCheckable(True)
+        self.batch_select_all_btn.setToolTip("全選或取消全選")
         self.batch_select_all_btn.clicked.connect(self._toggle_batch_select_all)
 
-        self.batch_recursive_cb = QCheckBox("含子資料夾")
+        self.batch_recursive_cb = QCheckBox("子資料夾")
+        self.batch_recursive_cb.setToolTip("包含子資料夾內的音檔")
         self.batch_recursive_cb.toggled.connect(self._rescan_batch_folder)
 
         batch_row.addWidget(self.batch_search_box)
@@ -369,13 +380,14 @@ class _WindowBuilderMixin:
         batch_row.addStretch(1)
         self.mode_stack.addWidget(batch_page)
 
-        # Page 3: Queue manager — non-download list management on top; download execution moved to bottom-right footer
+        # Page 3: Queue manager — static filter input + primary add CTA + secondary list management
         queue_page = self._make_toolbar_page()
         queue_row = queue_page.layout()
         assert isinstance(queue_row, QHBoxLayout)
-        self.queue_search_box = FluxSearchBox(
+        self.queue_search_box = SearchBox(
             "篩選任務",
             accessible_name="篩選下載任務",
+            filter_mode=True,
             min_width=TOOLBAR_SEARCH_WIDTH,
             max_width=TOOLBAR_SEARCH_WIDTH,
         )
@@ -392,6 +404,7 @@ class _WindowBuilderMixin:
 
         self.queue_clear_all_btn = QPushButton("清空佇列")
         self.queue_clear_all_btn.setObjectName("IconToolBtn")
+        self.queue_clear_all_btn.setProperty("danger", "true")
         self.queue_clear_all_btn.clicked.connect(self._confirm_clear_gd_queue)
 
         queue_row.addWidget(self.queue_search_box)
@@ -530,14 +543,14 @@ class _WindowBuilderMixin:
         self._queue_col_layout = AutoFitTableColumns(
             self.queue_table,
             stretch_col=0,
-            fixed_cols={2: 120},
+            fixed_cols={2: 108},
             fit_cols={
-                1: ("音質 / 大小", "24-bit/96k"),
-                3: ("狀態", "等待中", "已完成", "已跳過", "失敗"),
+                1: ("音質 / 大小", "24-bit FLAC · 96 kHz"),
+                3: ("狀態", "8.0 MB/s · 約 9s", "38.0 MB / 68.0 MB"),
                 4: ("建立時間", "12-04 01:23"),
             },
-            min_stretch_w=152,
-            max_fit_widths={1: 140, 3: 92, 4: 100},
+            min_stretch_w=148,
+            max_fit_widths={1: 152, 3: 124, 4: 100},
             extra_pad=18,
             collapsible_cols=((4, 640),),
         )
@@ -574,16 +587,26 @@ class _WindowBuilderMixin:
         qf_row.setContentsMargins(16, 12, 16, 12)
         qf_row.setSpacing(8)
         self.queue_retry_failed_btn = QPushButton("重試失敗")
-        self.queue_retry_failed_btn.setObjectName("FooterBtn")
+        self.queue_retry_failed_btn.setObjectName("IconToolBtn")
         self.queue_retry_failed_btn.clicked.connect(self._retry_failed_queue_items)
+
+        self.queue_pause_btn = QPushButton("暫停下載")
+        self.queue_pause_btn.setObjectName("IconToolBtn")
+        self.queue_pause_btn.setMinimumWidth(92)
+        self.queue_pause_btn.setVisible(False)
+        self.queue_pause_btn.setEnabled(False)
+        self.queue_pause_btn.setToolTip("暫停或繼續佇列下載")
+        self.queue_pause_btn.clicked.connect(self._on_queue_pause_or_resume_clicked)
 
         self.queue_view_start_btn = QPushButton("開始下載")
         self.queue_view_start_btn.setObjectName("PrimaryButton")
+        self.queue_view_start_btn.setMinimumWidth(96)
         self.queue_view_start_btn.clicked.connect(self._on_queue_start_or_stop_clicked)
 
         qf_row.addWidget(self.queue_view_summary_label, 0, Qt.AlignmentFlag.AlignVCenter)
         qf_row.addStretch(1)
         qf_row.addWidget(self.queue_retry_failed_btn)
+        qf_row.addWidget(self.queue_pause_btn)
         qf_row.addWidget(self.queue_view_start_btn)
 
         queue_pane = QWidget()
@@ -628,11 +651,10 @@ class _WindowBuilderMixin:
         cover_nav_row.setSpacing(4)
 
         self.cover_prev_btn = QPushButton()
-        self.cover_prev_btn.setObjectName("IconToolBtn")
-        self.cover_prev_btn.setProperty("iconOnly", "true")
-        self.cover_prev_btn.setProperty("compact", "true")
-        self.cover_prev_btn.setFixedSize(20, 32)
-        self.cover_prev_btn.setIconSize(QSize(14, 14))
+        self.cover_prev_btn.setObjectName("CoverNavBtn")
+        self.cover_prev_btn.setFixedSize(24, 24)
+        self.cover_prev_btn.setIconSize(QSize(13, 13))
+        self.cover_prev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cover_prev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cover_prev_btn.setToolTip("上一張封面")
         self.cover_prev_btn.setAccessibleName("切換至上一張封面")
@@ -658,11 +680,10 @@ class _WindowBuilderMixin:
         cover_overlay_lay.addStretch(1)
 
         self.cover_next_btn = QPushButton()
-        self.cover_next_btn.setObjectName("IconToolBtn")
-        self.cover_next_btn.setProperty("iconOnly", "true")
-        self.cover_next_btn.setProperty("compact", "true")
-        self.cover_next_btn.setFixedSize(20, 32)
-        self.cover_next_btn.setIconSize(QSize(14, 14))
+        self.cover_next_btn.setObjectName("CoverNavBtn")
+        self.cover_next_btn.setFixedSize(24, 24)
+        self.cover_next_btn.setIconSize(QSize(13, 13))
+        self.cover_next_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cover_next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cover_next_btn.setToolTip("下一張封面")
         self.cover_next_btn.setAccessibleName("切換至下一張封面")
@@ -683,16 +704,25 @@ class _WindowBuilderMixin:
         cover_btn_wrap.setFixedWidth(128)
         cover_btn_row = QHBoxLayout(cover_btn_wrap)
         cover_btn_row.setContentsMargins(0, 0, 0, 0)
-        cover_btn_row.setSpacing(6)
+        cover_btn_row.setSpacing(4)
         self.replace_cover_btn = QPushButton("更換")
-        self.replace_cover_btn.setObjectName("InlineBtn")
+        self.replace_cover_btn.setObjectName("IconToolBtn")
+        self.replace_cover_btn.setProperty("compact", "true")
+        self.replace_cover_btn.setFixedHeight(26)
+        self.replace_cover_btn.setIconSize(QSize(13, 13))
+        self.replace_cover_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.replace_cover_btn.setToolTip("更換封面")
         self.replace_cover_btn.setAccessibleName("更換封面圖片")
+        self.replace_cover_btn.setEnabled(False)
         self.replace_cover_btn.clicked.connect(self._pick_local_cover)
 
         self.save_cover_btn = QPushButton("下載")
-        self.save_cover_btn.setObjectName("InlineBtn")
-        self.save_cover_btn.setToolTip("下載封面原圖")
+        self.save_cover_btn.setObjectName("IconToolBtn")
+        self.save_cover_btn.setProperty("compact", "true")
+        self.save_cover_btn.setFixedHeight(26)
+        self.save_cover_btn.setIconSize(QSize(13, 13))
+        self.save_cover_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_cover_btn.setToolTip("另存封面原圖")
         self.save_cover_btn.setAccessibleName("下載封面圖片")
         self.save_cover_btn.setEnabled(False)
         self.save_cover_btn.clicked.connect(self._save_cover_to_file)
@@ -756,9 +786,9 @@ class _WindowBuilderMixin:
         self.album_artist_edit.setAccessibleName("專輯歌手")
         for ed in (self.track_num_edit, self.year_edit, self.album_artist_edit):
             ed.textEdited.connect(self._on_editor_field_changed)
-        adv_form.addRow("曲目", self.track_num_edit)
+        adv_form.addRow("曲號", self.track_num_edit)
         adv_form.addRow("年份", self.year_edit)
-        adv_form.addRow("專歌", self.album_artist_edit)
+        adv_form.addRow("專輯歌手", self.album_artist_edit)
 
         self.tag_diff_label = QLabel("")
         self.tag_diff_label.setObjectName("TagDiffBanner")
@@ -963,18 +993,26 @@ class _WindowBuilderMixin:
             self.lyric_style_combo.addItem(style.short_label, style)
         self.lyric_style_combo.currentIndexChanged.connect(self._on_lyric_style_changed)
 
-        self.refetch_lyrics_btn = QPushButton("重抓")
-        self.refetch_lyrics_btn.setObjectName("InlineBtn")
-        self.refetch_lyrics_btn.setFixedWidth(52)
-        self.refetch_lyrics_btn.setToolTip("重抓歌詞")
+        self.refetch_lyrics_btn = QPushButton()
+        self.refetch_lyrics_btn.setObjectName("IconToolBtn")
+        self.refetch_lyrics_btn.setProperty("iconOnly", "true")
+        self.refetch_lyrics_btn.setProperty("compact", "28")
+        self.refetch_lyrics_btn.setFixedSize(28, 28)
+        self.refetch_lyrics_btn.setIconSize(QSize(14, 14))
+        self.refetch_lyrics_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.refetch_lyrics_btn.setToolTip("重新抓取歌詞")
         self.refetch_lyrics_btn.setAccessibleName("重新抓取歌詞")
         self.refetch_lyrics_btn.clicked.connect(self._refetch_lyrics)
 
-        self.save_lyrics_btn = QPushButton("下載")
-        self.save_lyrics_btn.setObjectName("InlineBtn")
-        self.save_lyrics_btn.setFixedWidth(52)
-        self.save_lyrics_btn.setToolTip("另存歌詞檔案")
-        self.save_lyrics_btn.setAccessibleName("下載歌詞檔案")
+        self.save_lyrics_btn = QPushButton()
+        self.save_lyrics_btn.setObjectName("IconToolBtn")
+        self.save_lyrics_btn.setProperty("iconOnly", "true")
+        self.save_lyrics_btn.setProperty("compact", "28")
+        self.save_lyrics_btn.setFixedSize(28, 28)
+        self.save_lyrics_btn.setIconSize(QSize(14, 14))
+        self.save_lyrics_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_lyrics_btn.setToolTip("另存歌詞檔")
+        self.save_lyrics_btn.setAccessibleName("另存歌詞檔")
         self.save_lyrics_btn.setEnabled(False)
         self.save_lyrics_btn.clicked.connect(self._save_lyrics_to_file)
 
@@ -1032,24 +1070,18 @@ class _WindowBuilderMixin:
         q_row.setContentsMargins(0, 0, 0, 0)
         q_row.setSpacing(8)
         self.queue_add_btn = QPushButton("加入佇列")
-        self.queue_add_btn.setObjectName("FooterBtn")
+        self.queue_add_btn.setObjectName("IconToolBtn")
         self.queue_add_btn.setEnabled(False)
         self.queue_add_btn.clicked.connect(lambda: self._add_selected_to_gd_queue())
         self.queue_status_label = QLabel("佇列：0 首")
         self.queue_status_label.setObjectName("MutedLabel")
         self.queue_start_btn = QPushButton("開始佇列")
-        self.queue_start_btn.setObjectName("FooterBtn")
+        self.queue_start_btn.setObjectName("IconToolBtn")
         self.queue_start_btn.setEnabled(False)
         self.queue_start_btn.clicked.connect(self._trigger_gd_queue_download)
-        self.queue_clear_btn = QPushButton("清空佇列")
-        self.queue_clear_btn.setObjectName("FooterBtn")
-        self.queue_clear_btn.setEnabled(False)
-        self.queue_clear_btn.setVisible(False)
-        self.queue_clear_btn.clicked.connect(self._clear_gd_queue)
         q_row.addWidget(self.queue_add_btn)
         q_row.addWidget(self.queue_status_label)
         q_row.addWidget(self.queue_start_btn)
-        q_row.addWidget(self.queue_clear_btn)
 
         self.footer_progress_wrap = QWidget()
         self.footer_progress_wrap.setObjectName("TransparentWrap")
@@ -1070,6 +1102,19 @@ class _WindowBuilderMixin:
         self.progress_pct_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.progress_pct_label.setVisible(False)
 
+        self.footer_pause_btn = QPushButton()
+        self.footer_pause_btn.setObjectName("IconToolBtn")
+        self.footer_pause_btn.setProperty("iconOnly", "true")
+        self.footer_pause_btn.setProperty("compact", "true")
+        self.footer_pause_btn.setFixedSize(26, 26)
+        self.footer_pause_btn.setIconSize(QSize(13, 13))
+        self.footer_pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.footer_pause_btn.setToolTip("暫停下載")
+        self.footer_pause_btn.setAccessibleName("暫停或繼續下載")
+        self.footer_pause_btn.setVisible(False)
+        self.footer_pause_btn.setEnabled(False)
+        self.footer_pause_btn.clicked.connect(self._toggle_active_download_pause)
+
         self.footer_cancel_btn = QPushButton()
         self.footer_cancel_btn.setObjectName("IconToolBtn")
         self.footer_cancel_btn.setProperty("iconOnly", "true")
@@ -1085,11 +1130,13 @@ class _WindowBuilderMixin:
 
         fp_row.addWidget(self.progress_bar, 0, Qt.AlignmentFlag.AlignVCenter)
         fp_row.addWidget(self.progress_pct_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        fp_row.addWidget(self.footer_pause_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         fp_row.addWidget(self.footer_cancel_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.footer_progress_wrap.setVisible(False)
 
-        self.export_btn = QPushButton("下載並內嵌輸出")
+        self.export_btn = QPushButton("下載輸出")
         self.export_btn.setObjectName("PrimaryButton")
+        self.export_btn.setMinimumWidth(96)
         self.export_btn.setEnabled(False)
         self.export_btn.clicked.connect(self._trigger_export)
 
@@ -1174,25 +1221,49 @@ class _WindowBuilderMixin:
         sp_row.addWidget(self.status_progress_pct_label, 0, Qt.AlignmentFlag.AlignVCenter)
         self.status_progress_wrap.setVisible(False)
 
-        self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.setObjectName("StatusCancelBtn")
+        self.status_pause_btn = QPushButton()
+        self.status_pause_btn.setObjectName("IconToolBtn")
+        self.status_pause_btn.setProperty("iconOnly", "true")
+        self.status_pause_btn.setProperty("compact", "22")
+        self.status_pause_btn.setFixedSize(22, 22)
+        self.status_pause_btn.setIconSize(QSize(13, 13))
+        self.status_pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_pause_btn.setToolTip("暫停下載")
+        self.status_pause_btn.setAccessibleName("暫停或繼續下載")
+        self.status_pause_btn.setVisible(False)
+        self.status_pause_btn.setEnabled(False)
+        self.status_pause_btn.clicked.connect(self._toggle_active_download_pause)
+
+        self.cancel_btn = QPushButton()
+        self.cancel_btn.setObjectName("IconToolBtn")
+        self.cancel_btn.setProperty("iconOnly", "true")
+        self.cancel_btn.setProperty("compact", "22")
+        self.cancel_btn.setFixedSize(22, 22)
+        self.cancel_btn.setIconSize(QSize(13, 13))
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setToolTip("取消")
+        self.cancel_btn.setAccessibleName("取消進行中任務")
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._cancel_active_task)
 
         self.api_quota_capsule = ApiQuotaCapsule()
 
-        self.open_output_btn = QPushButton("輸出")
+        self.open_output_btn = QPushButton("")
         self.open_output_btn.setObjectName("StatusPillBtn")
+        self.open_output_btn.setMaximumWidth(280)
+        self.open_output_btn.setAccessibleName("開啟輸出資料夾")
         self.open_output_btn.clicked.connect(self._open_output_dir)
 
-        self.status_24bit_pill = QPushButton("24-bit 鎖定")
+        self.status_24bit_pill = QPushButton("24-bit")
         self.status_24bit_pill.setObjectName("StatusPillBtn")
+        self.status_24bit_pill.setToolTip("鎖定僅下載 24-bit 無損")
         self.status_24bit_pill.clicked.connect(self._toggle_24bit_guard)
 
         self.status_preset_pill = QPushButton()
         self.status_preset_pill.setObjectName("StatusPillBtn")
-        self.status_preset_pill.setFixedWidth(88)
+        self.status_preset_pill.setFixedWidth(74)
+        self.status_preset_pill.setToolTip("切換主題與色彩")
         self.status_preset_pill.clicked.connect(self._show_preset_preview_menu)
 
         self.status_update_pill = QPushButton("")
@@ -1222,6 +1293,7 @@ class _WindowBuilderMixin:
         self._status_prog_sep = _add_sep(visible=False)
         sb_row.addWidget(self.status_progress_wrap)
         self._status_cancel_sep = _add_sep(visible=False)
+        sb_row.addWidget(self.status_pause_btn)
         sb_row.addWidget(self.cancel_btn)
         _add_sep()
         sb_row.addWidget(self.api_quota_capsule)

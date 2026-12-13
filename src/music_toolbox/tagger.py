@@ -548,6 +548,7 @@ def embed_all_metadata(
     year: str = "",
     album_artist: str = "",
     preserve_original_cover: bool = False,
+    consume_source: bool = False,
 ) -> Path:
     """Atomically write title, artist, album, optional advanced tags, cover art, and lyrics into one output file."""
     if not src_audio_path.is_file():
@@ -573,5 +574,11 @@ def embed_all_metadata(
                 raise ValueError(
                     f"FLAC 中繼資料過大 ({meta_bytes} bytes)，超出播放器相容上限，已中止覆寫"
                 )
+
+    if consume_source:
+        dest_audio_path.parent.mkdir(parents=True, exist_ok=True)
+        _transform(src_audio_path)
+        src_audio_path.replace(dest_audio_path)
+        return dest_audio_path
 
     return atomic_copy_and_transform(src_audio_path, dest_audio_path, _transform, prefix=".mtb_tmp_")

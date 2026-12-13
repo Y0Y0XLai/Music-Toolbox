@@ -104,6 +104,8 @@ class DualModeLyricsView(QWidget):
         self._parsed_lines: list[tuple[float | None, str]] = []
         self._active_row = -1
         self._active_rows: set[int] = set()
+        self._styled_active_rows: set[int] = set()
+        self._preview_dirty = False
         self._syncing_editor = False
 
         layout = QVBoxLayout(self)
@@ -130,7 +132,7 @@ class DualModeLyricsView(QWidget):
         seg_row.setContentsMargins(2, 2, 2, 2)
         seg_row.setSpacing(2)
 
-        self.preview_btn = QPushButton("純淨預覽")
+        self.preview_btn = QPushButton("預覽")
         self.preview_btn.setCheckable(True)
         self.preview_btn.setChecked(True)
         self.preview_btn.setFixedHeight(22)
@@ -138,7 +140,7 @@ class DualModeLyricsView(QWidget):
         self.preview_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_btn.clicked.connect(lambda: self.set_view_mode("preview"))
 
-        self.edit_btn = QPushButton("原始碼編輯")
+        self.edit_btn = QPushButton("編輯")
         self.edit_btn.setCheckable(True)
         self.edit_btn.setFixedHeight(22)
         self.edit_btn.setObjectName("LyricsModeBtn")
@@ -177,7 +179,7 @@ class DualModeLyricsView(QWidget):
         self.raw_editor = QPlainTextEdit()
         self.raw_editor.setObjectName("LyricsRawEditor")
         self.raw_editor.setFrameShape(QFrame.Shape.NoFrame)
-        self.raw_editor.setPlaceholderText("在此檢視或編輯含時間軸的 LRC / 逐字歌詞...")
+        self.raw_editor.setPlaceholderText("輸入或編輯歌詞...")
         self.raw_editor.textChanged.connect(self._on_editor_text_changed)
 
         self.stack.addWidget(self._preview_stack)
@@ -194,7 +196,7 @@ class DualModeLyricsView(QWidget):
     def set_theme_colors(self, *, is_dark: bool, accent_hex: str) -> None:
         self._is_dark = is_dark
         self._accent_hex = accent_hex
-        self._apply_active_highlight()
+        self._apply_active_highlight(force_all=True)
 
     def set_font_pixel_size(self, font_px: int) -> None:
         px = 14 if font_px >= 14 else 12
@@ -212,7 +214,7 @@ class DualModeLyricsView(QWidget):
         self.preview_btn.setChecked(mode == "preview")
         self.edit_btn.setChecked(mode == "edit")
         self.stack.setCurrentIndex(0 if mode == "preview" else 1)
-        if mode == "preview":
+        if mode == "preview" and self._preview_dirty:
             self._rebuild_preview(self.raw_editor.toPlainText())
         if changed:
             self.mode_changed.emit(mode)
@@ -223,7 +225,10 @@ class DualModeLyricsView(QWidget):
             self.raw_editor.setPlainText(raw_lrc or "")
         finally:
             self._syncing_editor = False
-        self._rebuild_preview(raw_lrc or "")
+        if self._mode == "preview":
+            self._rebuild_preview(raw_lrc or "")
+        else:
+            self._preview_dirty = True
 
     def raw_lyrics(self) -> str:
         return self.raw_editor.toPlainText()
@@ -232,13 +237,18 @@ class DualModeLyricsView(QWidget):
         if self._syncing_editor:
             return
         text = self.raw_editor.toPlainText()
-        self._rebuild_preview(text)
+        if self._mode == "preview":
+            self._rebuild_preview(text)
+        else:
+            self._preview_dirty = True
         self.lyrics_changed.emit(text)
 
     def _rebuild_preview(self, raw_lrc: str) -> None:
+        self._preview_dirty = False
         self._parsed_lines = parse_clean_lyric_lines(raw_lrc)
         self._active_row = -1
         self._active_rows = set()
+        self._styled_active_rows = set()
         self.preview_list.clear()
         for ts, text in self._parsed_lines:
             item = QListWidgetItem(text)
@@ -343,11 +353,15 @@ class DualModeLyricsView(QWidget):
         self._set_active_for_row(target)
         return self._active_row
 
-    def _apply_active_highlight(self) -> None:
+    def _apply_active_highlight(self, *, force_all: bool = False) -> None:
         bg_col, fg_col = lyric_highlight_colors(is_dark=self._is_dark, accent_hex=self._accent_hex)
         self._delegate.set_highlight_colors(bg_col, fg_col)
         clear_bg = QColor(0, 0, 0, 0)
-        for idx in range(self.preview_list.count()):
+        count = self.preview_list.count()
+        indices = range(count) if force_all else (self._styled_active_rows | self._active_rows)
+        for idx in indices:
+            if not (0 <= idx < count):
+                continue
             item = self.preview_list.item(idx)
             if item is None:
                 continue
@@ -364,4 +378,5 @@ class DualModeLyricsView(QWidget):
                 item.setData(_ROLE_ACTIVE, False)
                 item.setBackground(clear_bg)
                 item.setData(Qt.ItemDataRole.ForegroundRole, None)
+        self._styled_active_rows = set(self._active_rows)
         self.preview_list.viewport().update()

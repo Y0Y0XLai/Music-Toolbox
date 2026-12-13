@@ -79,51 +79,6 @@ def _stem_to_dedupe_key(stem: str) -> tuple[str, str, frozenset[str]]:
     return track_dedupe_key(stem, ())
 
 
-def find_existing_duplicates(
-    tracks: Sequence[GDTrack],
-    *,
-    output_dir: Path | None = None,
-    queued_items: Sequence[GDQueueItem] = (),
-) -> dict[str, str]:
-    """Identify tracks that already exist in the active queue or target output directory.
-
-    Returns a mapping ``{"{source}:{id}": reason_label}`` for UI badges and duplicate guards.
-    """
-    queued_ids: set[tuple[str, str]] = set()
-    queued_keys: set[tuple[str, str, frozenset[str]]] = set()
-    for item in queued_items:
-        tr = item.track
-        queued_ids.add((tr.source, tr.id))
-        k = track_dedupe_key(tr.name, tr.artists)
-        if k[0]:
-            queued_keys.add(k)
-
-    disk_keys: set[tuple[str, str, frozenset[str]]] = set()
-    disk_title_only: set[tuple[str, frozenset[str]]] = set()
-    if output_dir is not None and output_dir.is_dir():
-        for entry in output_dir.rglob("*"):
-            if entry.is_file() and entry.suffix.lower() in _AUDIO_EXTS:
-                dk = _stem_to_dedupe_key(entry.stem)
-                if dk[0]:
-                    disk_keys.add(dk)
-                    if not dk[1]:
-                        disk_title_only.add((dk[0], dk[2]))
-
-    hits: dict[str, str] = {}
-    for tr in tracks:
-        tid_key = f"{tr.source}:{tr.id}"
-        if (tr.source, tr.id) in queued_ids:
-            hits[tid_key] = "已在佇列中"
-            continue
-        tk = track_dedupe_key(tr.name, tr.artists)
-        if tk[0] and tk in queued_keys:
-            hits[tid_key] = "已在佇列中"
-            continue
-        if tk[0] and (tk in disk_keys or (tk[0], tk[2]) in disk_title_only):
-            hits[tid_key] = "資料夾已有同名曲"
-    return hits
-
-
 class OutputDirIndex:
     """Thread-safe background cache of audio stems in `output_dir` for zero-lag duplicate badges."""
 

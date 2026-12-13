@@ -13,15 +13,15 @@ _TRAD_TO_SIMP = str.maketrans(
         "羣": "群",
         "臺": "台",
         "為": "为",
+        "爲": "为",
         "與": "与",
         "體": "体",
-        "音": "音",
         "樂": "乐",
+        "楽": "乐",
         "專": "专",
         "輯": "辑",
         "無": "无",
         "損": "损",
-        "歌": "歌",
         "詞": "词",
         "愛": "爱",
         "國": "国",
@@ -71,6 +71,7 @@ _TRAD_TO_SIMP = str.maketrans(
         "綠": "绿",
         "黃": "黄",
         "淚": "泪",
+        "涙": "泪",
         "現": "现",
         "場": "场",
         "實": "实",
@@ -82,13 +83,14 @@ _TRAD_TO_SIMP = str.maketrans(
         "純": "纯",
         "後": "后",
         "裡": "里",
+        "裏": "里",
         "發": "发",
+        "髮": "发",
         "會": "会",
-        "翻": "翻",
-        "演": "演",
         "歲": "岁",
         "還": "还",
         "邊": "边",
+        "辺": "边",
         "過": "过",
         "進": "进",
         "選": "选",
@@ -107,8 +109,301 @@ _TRAD_TO_SIMP = str.maketrans(
         "億": "亿",
         "雙": "双",
         "單": "单",
-        "曲": "曲",
-        "版": "版",
+        "倫": "伦",
+        "傑": "杰",
+        "靜": "静",
+        "軒": "轩",
+        "藝": "艺",
+        "興": "兴",
+        "偉": "伟",
+        "濱": "滨",
+        "櫻": "樱",
+        "桜": "樱",
+        "澤": "泽",
+        "沢": "泽",
+        "廣": "广",
+        "広": "广",
+        "駅": "站",
+        "響": "响",
+        "陽": "阳",
+        "陰": "阴",
+        "銀": "银",
+        "鐵": "铁",
+        "鉄": "铁",
+        "鐘": "钟",
+        "鏡": "镜",
+        "鎖": "锁",
+        "鍵": "键",
+        "錄": "录",
+        "葉": "叶",
+        "蓮": "莲",
+        "蘇": "苏",
+        "蘭": "兰",
+        "螢": "萤",
+        "觀": "观",
+        "視": "视",
+        "覺": "觉",
+        "親": "亲",
+        "認": "认",
+        "記": "记",
+        "許": "许",
+        "詩": "诗",
+        "誠": "诚",
+        "調": "调",
+        "談": "谈",
+        "請": "请",
+        "謝": "谢",
+        "證": "证",
+        "識": "识",
+        "譜": "谱",
+        "譯": "译",
+        "護": "护",
+        "讀": "读",
+        "讚": "赞",
+        "貴": "贵",
+        "費": "费",
+        "賞": "赏",
+        "質": "质",
+        "贈": "赠",
+        "贏": "赢",
+        "趙": "赵",
+        "跡": "迹",
+        "躍": "跃",
+        "輪": "轮",
+        "輕": "轻",
+        "輝": "辉",
+        "輸": "输",
+        "達": "达",
+        "遙": "遥",
+        "遲": "迟",
+        "遺": "遗",
+        "鄰": "邻",
+        "鄭": "郑",
+        "鄧": "邓",
+        "醫": "医",
+        "釋": "释",
+        "裝": "装",
+        "複": "复",
+        "懷": "怀",
+        "憶": "忆",
+        "戲": "戏",
+        "戰": "战",
+        "擁": "拥",
+        "擇": "择",
+        "擊": "击",
+        "斷": "断",
+        "舊": "旧",
+        "晝": "昼",
+        "曉": "晓",
+        "曆": "历",
+        "歷": "历",
+        "機": "机",
+        "殺": "杀",
+        "雜": "杂",
+        "權": "权",
+        "條": "条",
+        "楊": "杨",
+        "極": "极",
+        "楓": "枫",
+        "業": "业",
+        "榮": "荣",
+        "樓": "楼",
+        "標": "标",
+        "樹": "树",
+        "橋": "桥",
+        "橫": "横",
+        "歡": "欢",
+        "歐": "欧",
+        "歸": "归",
+        "殘": "残",
+        "溫": "温",
+        "滅": "灭",
+        "淨": "净",
+        "測": "测",
+        "滿": "满",
+        "漢": "汉",
+        "漲": "涨",
+        "漸": "渐",
+        "潔": "洁",
+        "潛": "潜",
+        "潤": "润",
+        "濃": "浓",
+        "濟": "济",
+        "濤": "涛",
+        "灣": "湾",
+        "烏": "乌",
+        "煙": "烟",
+        "煩": "烦",
+        "熱": "热",
+        "燈": "灯",
+        "燒": "烧",
+        "燦": "灿",
+        "燭": "烛",
+        "爛": "烂",
+        "爭": "争",
+        "爾": "尔",
+        "牆": "墙",
+        "牽": "牵",
+        "獲": "获",
+        "獵": "猎",
+        "獸": "兽",
+        "獻": "献",
+        "環": "环",
+        "瓊": "琼",
+        "產": "产",
+        "畢": "毕",
+        "異": "异",
+        "疊": "叠",
+        "瘋": "疯",
+        "癡": "痴",
+        "療": "疗",
+        "盜": "盗",
+        "盡": "尽",
+        "監": "监",
+        "盤": "盘",
+        "眾": "众",
+        "確": "确",
+        "碼": "码",
+        "禮": "礼",
+        "禱": "祷",
+        "種": "种",
+        "稱": "称",
+        "積": "积",
+        "穩": "稳",
+        "窮": "穷",
+        "競": "竞",
+        "筆": "笔",
+        "節": "节",
+        "範": "范",
+        "築": "筑",
+        "簡": "简",
+        "簽": "签",
+        "籃": "篮",
+        "紙": "纸",
+        "級": "级",
+        "紛": "纷",
+        "細": "细",
+        "紹": "绍",
+        "終": "终",
+        "組": "组",
+        "結": "结",
+        "絕": "绝",
+        "絡": "络",
+        "給": "给",
+        "統": "统",
+        "絲": "丝",
+        "維": "维",
+        "綿": "绵",
+        "緊": "紧",
+        "緒": "绪",
+        "線": "线",
+        "緣": "缘",
+        "編": "编",
+        "緩": "缓",
+        "練": "练",
+        "縣": "县",
+        "縮": "缩",
+        "績": "绩",
+        "織": "织",
+        "繞": "绕",
+        "繪": "绘",
+        "繼": "继",
+        "續": "续",
+        "纏": "缠",
+        "纖": "纤",
+        "網": "网",
+        "羅": "罗",
+        "義": "义",
+        "習": "习",
+        "聖": "圣",
+        "聞": "闻",
+        "聯": "联",
+        "聰": "聪",
+        "職": "职",
+        "勝": "胜",
+        "脫": "脱",
+        "臉": "脸",
+        "臨": "临",
+        "舉": "举",
+        "艱": "艰",
+        "豔": "艳",
+        "蒼": "苍",
+        "蓋": "盖",
+        "藥": "药",
+        "處": "处",
+        "虛": "虚",
+        "號": "号",
+        "衛": "卫",
+        "補": "补",
+        "製": "制",
+        "規": "规",
+        "觸": "触",
+        "訴": "诉",
+        "評": "评",
+        "詳": "详",
+        "誕": "诞",
+        "諒": "谅",
+        "諧": "谐",
+        "諾": "诺",
+        "謠": "谣",
+        "謹": "谨",
+        "豐": "丰",
+        "貓": "猫",
+        "隻": "只",
+        "霧": "雾",
+        "靈": "灵",
+        "韓": "韩",
+        "韻": "韵",
+        "頁": "页",
+        "頂": "顶",
+        "項": "项",
+        "順": "顺",
+        "須": "须",
+        "預": "预",
+        "領": "领",
+        "頭": "头",
+        "頻": "频",
+        "顆": "颗",
+        "題": "题",
+        "額": "额",
+        "顏": "颜",
+        "願": "愿",
+        "類": "类",
+        "顧": "顾",
+        "顯": "显",
+        "飄": "飘",
+        "飲": "饮",
+        "飯": "饭",
+        "飾": "饰",
+        "養": "养",
+        "餘": "余",
+        "館": "馆",
+        "馳": "驰",
+        "驅": "驱",
+        "驕": "骄",
+        "驗": "验",
+        "驚": "惊",
+        "鬆": "松",
+        "鬥": "斗",
+        "鬧": "闹",
+        "鬱": "郁",
+        "鮮": "鲜",
+        "鯨": "鲸",
+        "鳳": "凤",
+        "鳴": "鸣",
+        "鴉": "鸦",
+        "鴻": "鸿",
+        "鴿": "鸽",
+        "鶴": "鹤",
+        "鷹": "鹰",
+        "麗": "丽",
+        "麥": "麦",
+        "麵": "面",
+        "齊": "齐",
+        "齒": "齿",
+        "齡": "龄",
+        "龐": "庞",
+        "龜": "龟",
     }
 )
 
@@ -148,6 +443,58 @@ _ASCII_VARIANT_PATTERNS = {
 }
 
 _BRACKET_RE = re.compile(r"\s*[\(\[（【]([^\)\]）】]+)[\)\]）】]")
+_FEAT_PREFIX_RE = re.compile(r"^(?:feat\.?|ft\.?|featuring|with)\s+\S", re.IGNORECASE)
+_TRAILING_FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+(.+)$", re.IGNORECASE)
+_ARTIST_SPLIT_RE = re.compile(r"[,/&、]+|\s+(?:feat\.?|ft\.?|featuring)\s+", re.IGNORECASE)
+# CJK bootleg DJ uploaders (e.g. "DJ星澤", "DJ留白"); avoids false positives on Latin DJs like "DJ Okawari" / "DJ Snake"
+_DJ_CJK_ARTIST_RE = re.compile(r"(?<![a-z0-9])dj[\s._-]*[\u4e00-\u9fff]", re.IGNORECASE)
+_HAS_CJK_KANA_HANGUL_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_GENERIC_ALBUM_WORD_RE = re.compile(
+    r"(?<![a-z0-9])(?:single|e\.?p\.?|hits|best\s+of|greatest\s+hits|vol\.?\s*\d*|"
+    r"compilation|collection|anison|anime\s+(?:hits|songs|covers?|box)|"
+    r"cover(?:s)?|karaoke|tiktok|douyin|various\s+artists)(?![a-z0-9])"
+)
+_GENERIC_ALBUM_EXACT = frozenset(
+    {
+        "single",
+        "ep",
+        "album",
+        "ost",
+        "soundtrack",
+        "hits",
+        "best",
+        "greatest",
+        "greatesthits",
+        "various",
+        "variousartists",
+        "collection",
+        "compilation",
+        "covers",
+        "cover",
+        "karaoke",
+        "instrumental",
+        "remix",
+        "remixes",
+        "anison",
+        "anisonbox",
+    }
+)
+_GENERIC_ALBUM_CJK = (
+    "热门",
+    "热歌",
+    "合集",
+    "精选",
+    "抖音",
+    "网红",
+    "翻唱",
+    "伴奏",
+    "神曲",
+    "金曲",
+    "排行榜",
+    "动漫",
+    "动画",
+    "单曲",
+)
 _BENIGN_WORDS = {
     "explicit",
     "clean",
@@ -159,6 +506,12 @@ _BENIGN_WORDS = {
     "original version",
     "remaster",
     "remastered",
+    "deluxe",
+    "deluxe edition",
+    "standard edition",
+    "special edition",
+    "hi-res",
+    "master",
     "radio edit",
     "bonus track",
     "完整版",
@@ -167,6 +520,13 @@ _BENIGN_WORDS = {
     "专辑版",
     "单曲版",
     "数字专辑",
+    "数字单曲",
+    "标准版",
+    "豪华版",
+    "典藏版",
+    "重制版",
+    "母带",
+    "无损",
 }
 
 SOURCE_QUALITY_PRIORITY: dict[str, int] = {
@@ -230,15 +590,30 @@ def detect_variant_tokens(text: str) -> set[str]:
     return found
 
 
-def strip_benign_edition(title: str) -> str:
-    """Remove benign edition tags like (Explicit) while preserving meaningful variant tags like (Remix)."""
-    norm = normalize_text(title)
+def _normalize_compact_raw_script(text: str) -> str:
+    """Compact-normalize text (NFKC + lowercase + strip punctuation) while preserving Trad/Simp/JP Kanji script."""
+    if not text:
+        return ""
+    norm = unicodedata.normalize("NFKC", text).lower()
+    return re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", "", norm)
+
+
+def _strip_benign_edition_core(title: str, *, fold_cjk: bool) -> str:
+    if not title:
+        return ""
+    if fold_cjk:
+        norm = normalize_text(title)
+    else:
+        norm = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", title).lower()).strip()
 
     def _repl(match: re.Match[str]) -> str:
         inner = match.group(1).strip()
-        if detect_variant_tokens(inner):
+        inner_folded = normalize_text(inner)
+        if detect_variant_tokens(inner_folded):
             return match.group(0)
-        parts = [p.strip() for p in re.split(r"[|/,&]", inner) if p.strip()]
+        if _FEAT_PREFIX_RE.match(inner_folded):
+            return ""
+        parts = [p.strip() for p in re.split(r"[|/,&]", inner_folded) if p.strip()]
         if parts and all(
             p in _BENIGN_WORDS or re.fullmatch(r"(?:19|20)\d{2}\s*remaster(?:ed)?", p)
             for p in parts
@@ -247,7 +622,15 @@ def strip_benign_edition(title: str) -> str:
         return match.group(0)
 
     cleaned = _BRACKET_RE.sub(_repl, norm)
+    m_trail = _TRAILING_FEAT_RE.search(cleaned)
+    if m_trail and not detect_variant_tokens(m_trail.group(1)):
+        cleaned = cleaned[: m_trail.start()]
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def strip_benign_edition(title: str) -> str:
+    """Remove benign edition/featuring tags like (Explicit)/(feat. X) while preserving variant tags like (Remix)."""
+    return _strip_benign_edition_core(title, fold_cjk=True)
 
 
 def _sim_ratio(a: str, b: str) -> float:
@@ -343,6 +726,11 @@ def score_gd_candidate(
 
     query_variants = detect_variant_tokens(f"{query} {expected_title or ''}")
     cand_variants = detect_variant_tokens(f"{track.name} {track.album}")
+    if any(_DJ_CJK_ARTIST_RE.search(unicodedata.normalize("NFKC", art)) for art in track.artists):
+        if "dj" not in query_variants and not (
+            expected_artist and "dj" in detect_variant_tokens(expected_artist)
+        ):
+            cand_variants.add("dj")
     unexpected_variants = cand_variants - query_variants
     penalized = bool(unexpected_variants)
     if penalized:
@@ -350,13 +738,38 @@ def score_gd_candidate(
 
     if not penalized and normalize_compact(strip_benign_edition(track.name)) == normalize_compact(title_target):
         score += 5.0
+        # Slight tie-breaker when raw script matches user query verbatim (e.g. JP '恋愛' over localized cover '戀愛')
+        if _normalize_compact_raw_script(
+            _strip_benign_edition_core(track.name, fold_cjk=False)
+        ) == _normalize_compact_raw_script(_strip_benign_edition_core(title_target, fold_cjk=False)):
+            score += 0.5
 
     return round(score, 2), penalized
 
 
+def _artist_tokens(artists: list[str]) -> set[str]:
+    tokens: set[str] = set()
+    for raw in artists:
+        full = normalize_compact(raw)
+        if full:
+            tokens.add(full)
+        # Split bracketed aliases such as "周杰伦 (Jay Chou)" or "YOASOBI（ヨアソビ）"
+        norm = normalize_text(raw)
+        for m in _BRACKET_RE.finditer(norm):
+            inner = normalize_compact(m.group(1))
+            if inner:
+                tokens.add(inner)
+        outer = _BRACKET_RE.sub(" ", norm)
+        for part in _ARTIST_SPLIT_RE.split(outer):
+            tok = normalize_compact(part)
+            if tok:
+                tokens.add(tok)
+    return tokens
+
+
 def _artists_overlap(a: GDTrack, b: GDTrack) -> bool:
-    a_set = {normalize_compact(x) for x in a.artists if normalize_compact(x)}
-    b_set = {normalize_compact(x) for x in b.artists if normalize_compact(x)}
+    a_set = _artist_tokens(a.artists)
+    b_set = _artist_tokens(b.artists)
     if not a_set or not b_set:
         return True
     if a_set & b_set:
@@ -368,6 +781,36 @@ def _artists_overlap(a: GDTrack, b: GDTrack) -> bool:
             if _sim_ratio(x, y) >= 0.85:
                 return True
     return False
+
+
+def _is_cross_script_album_match(a: GDTrack, b: GDTrack, title_compact: str) -> bool:
+    """Pair romanized vs native-script artist counterparts (e.g. MIREI vs 當山みれい) sharing a distinct studio album."""
+    a_artists_str = " ".join(a.artists).strip()
+    b_artists_str = " ".join(b.artists).strip()
+    if not a_artists_str or not b_artists_str:
+        return False
+    a_has_cjk = bool(_HAS_CJK_KANA_HANGUL_RE.search(a_artists_str))
+    b_has_cjk = bool(_HAS_CJK_KANA_HANGUL_RE.search(b_artists_str))
+    if a_has_cjk == b_has_cjk:
+        return False
+
+    a_alb_norm = strip_benign_edition(a.album)
+    b_alb_norm = strip_benign_edition(b.album)
+    a_alb = normalize_compact(a_alb_norm)
+    b_alb = normalize_compact(b_alb_norm)
+    if not a_alb or a_alb != b_alb or len(a_alb) < 3:
+        return False
+    if a_alb == title_compact:
+        return False
+    if a_alb in _GENERIC_ALBUM_EXACT:
+        return False
+    if _GENERIC_ALBUM_WORD_RE.search(a_alb_norm):
+        return False
+    if any(tok in a_alb_norm for tok in _GENERIC_ALBUM_CJK):
+        return False
+    if detect_variant_tokens(a.album) or detect_variant_tokens(b.album):
+        return False
+    return True
 
 
 def is_same_song(a: GDTrack, b: GDTrack) -> bool:
@@ -383,7 +826,8 @@ def is_same_song(a: GDTrack, b: GDTrack) -> bool:
         return False
 
     if not _artists_overlap(a, b):
-        return False
+        if a_compact != b_compact or not _is_cross_script_album_match(a, b, a_compact):
+            return False
 
     if detect_variant_tokens(a.name) != detect_variant_tokens(b.name):
         return False
@@ -400,6 +844,21 @@ def is_same_song(a: GDTrack, b: GDTrack) -> bool:
     return True
 
 
+def audio_quality_rank(track: GDTrack) -> tuple[int, int, int, int, int]:
+    """Return comparable quality tuple: (tier 24b>FLAC>lossy, sample_rate, source_priority, bytes, reported_br)."""
+    q = track.quality
+    if not track.audio_url or q is None:
+        return (-1, 0, 0, 0, 0)
+    tier = 2 if q.is_24bit_lossless else (1 if q.is_flac else 0)
+    return (
+        tier,
+        q.sample_rate_hz or 0,
+        source_quality_priority(track.source),
+        q.total_bytes or 0,
+        q.reported_br or 0,
+    )
+
+
 def select_best_audio_candidate(candidates: list[GDTrack], strict_24bit: bool) -> GDTrack | None:
     """Pick the highest-quality, then top-source-priority, then largest-file candidate."""
     valid = [c for c in candidates if c.audio_url and c.quality is not None]
@@ -407,17 +866,4 @@ def select_best_audio_candidate(candidates: list[GDTrack], strict_24bit: bool) -
         valid = [c for c in valid if c.quality is not None and c.quality.is_24bit_lossless]
     if not valid:
         return None
-
-    def _rank_key(track: GDTrack) -> tuple[int, int, int, int, int]:
-        q = track.quality
-        assert q is not None
-        tier = 2 if q.is_24bit_lossless else (1 if q.is_flac else 0)
-        return (
-            tier,
-            q.sample_rate_hz or 0,
-            source_quality_priority(track.source),
-            q.total_bytes or 0,
-            q.reported_br or 0,
-        )
-
-    return max(valid, key=_rank_key)
+    return max(valid, key=audio_quality_rank)

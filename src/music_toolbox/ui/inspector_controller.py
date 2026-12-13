@@ -6,8 +6,8 @@ from pathlib import Path
 import random
 import time
 
-from PySide6.QtCore import QEasingCurve, QRectF, QVariantAnimation, Qt
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QEasingCurve, QVariantAnimation, Qt
+from PySide6.QtGui import QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTextEdit
 
 from ..audio_player import format_mmss_hundredths
@@ -90,11 +90,18 @@ class _InspectorMixin:
                     ext=self._preview_ext,
                 )
 
-    def _format_gd_quality_text(self, track: GDTrack, *, include_strict_hint: bool = True) -> str:
+    def _format_gd_quality_text(
+        self,
+        track: GDTrack,
+        *,
+        include_strict_hint: bool = True,
+        include_album: bool = False,
+    ) -> str:
         q = track.quality
         if q is None:
             return "無法取得音訊串流"
-        src_suffix = f" ({track.source_label})"
+        alb_part = f" · {track.album.strip()}" if (include_album and track.album.strip()) else ""
+        src_suffix = f" ({track.source_label}{alb_part})"
         if q.is_24bit_lossless:
             detail = q.quality_label().replace("24-bit FLAC · ", "")
             return f"24-bit 無損 · {detail}{src_suffix}"
@@ -110,6 +117,8 @@ class _InspectorMixin:
             c for c in bundle.probed_counterparts
             if c.audio_url and c.quality is not None
         ]
+        probed_keys = {(c.source, c.id) for c in bundle.probed_counterparts}
+        probed_keys.add((bundle.selected_track.source, bundle.selected_track.id))
         probed_sources = {c.source for c in bundle.probed_counterparts}
         probed_sources.add(bundle.selected_track.source)
         unprobed_alts: list[GDTrack] = []
@@ -120,6 +129,8 @@ class _InspectorMixin:
             else self._candidates
         )
         for cand in cand_pool:
+            if (cand.source, cand.id) in probed_keys:
+                continue
             if cand.source in probed_sources or cand.source in seen_alt_sources:
                 continue
             if cand.quality is not None or (self.settings.gd_audio_br, cand.source, cand.id) in self._probed_qualities:
@@ -128,12 +139,19 @@ class _InspectorMixin:
                 unprobed_alts.append(cand)
                 seen_alt_sources.add(cand.source)
 
+        source_counts: dict[str, int] = {}
+        for cand in playable:
+            source_counts[cand.source] = source_counts.get(cand.source, 0) + 1
+
         if len(playable) >= 2 or (playable and unprobed_alts):
             selected_idx = 0
             cur_key = (bundle.selected_track.source, bundle.selected_track.id)
             items: list[tuple[str, object]] = []
             for idx, cand in enumerate(playable):
-                items.append((self._format_gd_quality_text(cand, include_strict_hint=False), cand))
+                dup_src = source_counts.get(cand.source, 0) >= 2
+                items.append(
+                    (self._format_gd_quality_text(cand, include_strict_hint=False, include_album=dup_src), cand)
+                )
                 if (cand.source, cand.id) == cur_key:
                     selected_idx = idx
             for alt in unprobed_alts:
@@ -199,6 +217,7 @@ class _InspectorMixin:
 
         if not isinstance(chosen, GDTrack):
             return
+        self._user_locked_audio_source_bundle_id = id(self._current_bundle)
         self._current_bundle.selected_track = chosen
         if chosen.quality is not None and chosen.quality.downgraded_from_br is not None:
             self.toast.show_toast(
@@ -236,9 +255,9 @@ class _InspectorMixin:
             ("歌名", self.title_edit, self._original_meta.get("title", "")),
             ("歌手", self.artist_edit, self._original_meta.get("artist", "")),
             ("專輯", self.album_edit, self._original_meta.get("album", "")),
-            ("曲目", self.track_num_edit, self._original_meta.get("track_number", "")),
+            ("曲號", self.track_num_edit, self._original_meta.get("track_number", "")),
             ("年份", self.year_edit, self._original_meta.get("year", "")),
-            ("專歌", self.album_artist_edit, self._original_meta.get("album_artist", "")),
+            ("專輯歌手", self.album_artist_edit, self._original_meta.get("album_artist", "")),
         )
         diffs: list[str] = []
         for label, widget, old_val in pairs:
@@ -796,12 +815,12 @@ class _InspectorMixin:
             self.preview_slider.blockSignals(False)
             self.preview_elapsed_label.setText(format_mmss_hundredths(pos_sec))
         if self.audio_player.state == "playing" and self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT:
+            lview = getattr(self, "lyrics_view", None)
+            if lview is not None and lview.view_mode == "preview":
+                lview.set_playback_position(pos_sec)
             if self._lyric_ts_cache is None:
                 self._lyric_ts_cache = parse_lyric_timestamps(self.lyrics_edit.toPlainText())
             self._highlight_lyric_line(find_active_lyric_line_from_index(self._lyric_ts_cache, pos_sec))
-            lview = getattr(self, "lyrics_view", None)
-            if lview is not None:
-                lview.set_playback_position(pos_sec)
 
     def _on_lyrics_preview_seek(self, pos_sec: float) -> None:
         if self._preview_source and self._is_preview_showing_playing() and self.audio_player.state in ("playing", "paused"):
@@ -867,37 +886,6 @@ class _InspectorMixin:
             self.toast.show_toast("已複製試聽連結", level="info")
 
     # --- Cover & Lyrics ---
-
-    @staticmethod
-    def _rounded_cover_pixmap(pix: QPixmap, size: int = 128, radius: int = 12) -> QPixmap:
-        dpr = 2
-        scaled = pix.scaled(
-            size * dpr,
-            size * dpr,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        out = QPixmap(scaled.size())
-        out.fill(Qt.GlobalColor.transparent)
-        out.setDevicePixelRatio(float(dpr))
-        w_pt = scaled.width() / dpr
-        h_pt = scaled.height() / dpr
-        painter = QPainter(out)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        path = QPainterPath()
-        path.addRoundedRect(0.0, 0.0, w_pt, h_pt, float(radius), float(radius))
-        painter.setClipPath(path)
-        painter.drawPixmap(
-            QRectF(0.0, 0.0, w_pt, h_pt),
-            scaled,
-            QRectF(0.0, 0.0, float(scaled.width()), float(scaled.height())),
-        )
-        painter.setClipping(False)
-        painter.setPen(QPen(QColor(128, 128, 128, 42), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(QRectF(0.5, 0.5, w_pt - 1.0, h_pt - 1.0), float(radius), float(radius))
-        painter.end()
-        return out
 
     def _on_volume_slider_changed(self, value: int) -> None:
         if value > 0:
@@ -1010,6 +998,7 @@ class _InspectorMixin:
             self._current_bundle.cover = cover
             self._current_bundle.cover_candidates = list(self._cover_candidates)
         self._set_cover(cover, preserve_candidates=True)
+        self._on_editor_field_changed()
 
     def _step_cover_candidate(self, delta: int) -> None:
         """Cycle through available cover sources (NetEase, iTunes, GD fallback, Custom) and sync to export."""
@@ -1025,12 +1014,36 @@ class _InspectorMixin:
         self._set_cover(chosen, preserve_candidates=True)
         self._on_editor_field_changed()
 
+    def _has_selected_track_for_cover(self) -> bool:
+        """Return True when an active song is selected in the inspector and eligible for cover replacement."""
+        if self._current_bundle is not None:
+            return True
+        eff_mode = self._effective_inspector_mode()
+        if eff_mode == "local" and self._local_audio_path is not None:
+            return True
+        if (
+            eff_mode == "batch"
+            and self._active_batch_idx is not None
+            and 0 <= self._active_batch_idx < len(self._batch_items)
+        ):
+            return True
+        return False
+
     def _refresh_cover_controls(self) -> None:
         badge = getattr(self, "cover_source_badge", None)
         prev_btn = getattr(self, "cover_prev_btn", None)
         next_btn = getattr(self, "cover_next_btn", None)
+        replace_btn = getattr(self, "replace_cover_btn", None)
         total = len(self._cover_candidates)
         has_cover = self._current_cover is not None
+        can_replace = self._has_selected_track_for_cover()
+        if replace_btn is not None:
+            replace_btn.setEnabled(can_replace)
+        if hasattr(self, "cover_label"):
+            if has_cover:
+                self.cover_label.setToolTip("點擊放大 · 拖放更換" if can_replace else "點擊放大")
+            else:
+                self.cover_label.setToolTip("拖放圖片更換封面" if can_replace else "")
         if badge is not None:
             if has_cover:
                 src_lbl = (self._current_cover.source_label or "").strip() or "封面"
@@ -1047,10 +1060,10 @@ class _InspectorMixin:
         col = pal.text if can_switch else pal.text_tertiary
         if prev_btn is not None:
             prev_btn.setEnabled(can_switch)
-            prev_btn.setIcon(make_icon("chevron_left", col, size=14))
+            prev_btn.setIcon(make_icon("chevron_left", col, size=13))
         if next_btn is not None:
             next_btn.setEnabled(can_switch)
-            next_btn.setIcon(make_icon("chevron_right", col, size=14))
+            next_btn.setIcon(make_icon("chevron_right", col, size=13))
 
     def _set_cover(self, cover: CoverArt | None, *, preserve_candidates: bool = False) -> None:
         if not preserve_candidates:
@@ -1073,9 +1086,7 @@ class _InspectorMixin:
                     widget=self.cover_label,
                 )
             except Exception:
-                pix = QPixmap()
-                if pix.loadFromData(cover.data):
-                    rendered = self._rounded_cover_pixmap(pix, size=self.cover_label.width(), radius=12)
+                rendered = QPixmap()
             if not rendered.isNull():
                 self.cover_label.setPixmap(rendered)
                 self.cover_label.setText("")
@@ -1155,6 +1166,8 @@ class _InspectorMixin:
         self.toast.show_toast(f"已下載歌詞：{dest.name}", level="success")
 
     def _pick_local_cover(self) -> None:
+        if not self._has_selected_track_for_cover():
+            return
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "選擇封面圖片",
@@ -1297,7 +1310,7 @@ class _InspectorMixin:
 
         self._sync_offset_controls()
         if self._mode == "batch":
-            self._sync_right_pane_to_active_batch_item()
+            self._sync_right_pane_to_active_batch_item(mark_user_edit=True)
 
     def _reformat_bundle_candidates(self, bundle: TrackBundle, title: str, artist: str, album: str) -> None:
         for cand in bundle.lyric_candidates:
@@ -1402,6 +1415,8 @@ class _InspectorMixin:
             if mode == "batch" and target_batch_idx is not None and 0 <= target_batch_idx < len(self._batch_items):
                 it = self._batch_items[target_batch_idx]
                 it.edited_lyrics = best.text if best is not None else ""
+                if it.bundle is None:
+                    it.has_user_edits = True
                 self._refresh_batch_row(target_batch_idx, it)
             elif mode in self._workspace_states:
                 st = self._workspace_states[mode]
@@ -1421,5 +1436,5 @@ class _InspectorMixin:
         self._populate_lyric_candidates(all_cands, best)
         self._suppress_editor_sync = False
         if self._mode == "batch":
-            self._sync_right_pane_to_active_batch_item()
+            self._sync_right_pane_to_active_batch_item(mark_user_edit=True)
         self.status_label.setText(f"已更新歌詞：{best.display_label()}" if best is not None else "找不到可用歌詞")

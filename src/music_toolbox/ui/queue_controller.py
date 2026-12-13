@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 
 from ..formatting import format_bytes, format_eta, format_speed
-from ..models import GDQueueItem, GDTrack
+from ..models import CoverArt, GDQueueItem, GDTrack, TrackBundle
+from ..pipeline import MusicPipeline
 from ..preview_cache import PreviewAudioCache
 from ..task_store import save_task_queue
 from .icons import make_icon
@@ -30,6 +33,8 @@ def _queue_item_state(item: GDQueueItem) -> str:
         return "done"
     if item.status.startswith("已跳過"):
         return "skipped"
+    if item.status.startswith("已暫停"):
+        return "paused"
     if item.status.startswith(("處理中", "下載中", "探測音質", "封面／歌詞封裝")):
         return "active"
     if item.status.startswith("失敗") or item.status == "已取消" or bool(item.error):
@@ -53,7 +58,7 @@ class _QueueMixin:
         )
 
     def _has_pending_queue_items(self) -> bool:
-        return any(_queue_item_state(it) in ("pending", "error", "active") for it in self._gd_queue)
+        return any(_queue_item_state(it) in ("pending", "error", "active", "paused") for it in self._gd_queue)
 
     def _has_failed_queue_items(self) -> bool:
         return any(_queue_item_state(it) == "error" for it in self._gd_queue)
@@ -83,6 +88,60 @@ class _QueueMixin:
             self.queue_view_start_btn.setIcon(make_icon("download", primary_fg, size=15))
             self.queue_view_start_btn.setToolTip("開始佇列下載")
             self.queue_view_start_btn.setEnabled(self._has_pending_queue_items())
+        self._sync_queue_pause_button(busy=q_active)
+
+    def _sync_queue_pause_button(self, *, busy: bool | None = None) -> None:
+        if not hasattr(self, "queue_pause_btn"):
+            return
+        q_active = self._is_active_queue_download(busy)
+        self.queue_pause_btn.setVisible(q_active)
+        self.queue_pause_btn.setEnabled(q_active)
+        if not q_active:
+            return
+        paused = self._workers.is_queue_paused()
+        pal = getattr(self, "_palette", None)
+        icon_col = (pal.accent if paused else pal.text) if pal is not None else "#FFFFFF"
+        if paused:
+            self.queue_pause_btn.setText("繼續下載")
+            self.queue_pause_btn.setIcon(make_icon("play", icon_col, size=14))
+            self.queue_pause_btn.setToolTip("繼續佇列下載")
+        else:
+            self.queue_pause_btn.setText("暫停下載")
+            self.queue_pause_btn.setIcon(make_icon("pause", icon_col, size=14))
+            self.queue_pause_btn.setToolTip("暫停佇列下載")
+
+    def _on_queue_pause_or_resume_clicked(self) -> None:
+        if not self._is_active_queue_download():
+            return
+        paused = self._workers.toggle_queue_pause()
+        self._sync_queue_pause_button(busy=True)
+        if hasattr(self, "_sync_progress_visibility"):
+            self._sync_progress_visibility()
+        for idx, item in enumerate(self._gd_queue):
+            st = _queue_item_state(item)
+            if paused and st == "active":
+                item.status = "已暫停"
+                item.speed_bps = 0.0
+                self._update_queue_row(idx, item)
+                qbar = getattr(self, "queue_stage_bar", None)
+                if qbar is not None and qbar.isVisible():
+                    qbar.set_stage(
+                        "paused",
+                        progress=item.progress,
+                        downloaded_bytes=item.downloaded_bytes,
+                        total_bytes=item.total_bytes,
+                        track_name=item.track.name,
+                    )
+                break
+            if not paused and st == "paused":
+                item.status = "下載中..."
+                self._update_queue_row(idx, item)
+                break
+        if paused:
+            self._on_speed_changed(0.0)
+            self.status_label.setText("佇列下載已暫停")
+        else:
+            self.status_label.setText("已繼續佇列下載")
 
     def _on_queue_start_or_stop_clicked(self) -> None:
         if self._is_active_queue_download():
@@ -104,8 +163,6 @@ class _QueueMixin:
         self.queue_status_label.setText(f"佇列：{count} 首" if pending == count else f"佇列：{pending} 待載 / {count} 筆")
         self.queue_add_btn.setEnabled(bool(self._candidates))
         self.queue_start_btn.setEnabled(not q_busy and pending > 0)
-        self.queue_clear_btn.setEnabled(not q_busy and count > 0)
-        self.queue_clear_btn.setVisible(False)
         # Avoid duplicating queue start/status inside right inspector footer while already on the Queue page
         in_queue_page = self._mode == "queue"
         self.queue_status_label.setVisible(not in_queue_page)
@@ -143,7 +200,7 @@ class _QueueMixin:
         main_item.setData(ROLE_ICON_NAME, "disc" if is_hires else "music")
         main_item.setData(
             ROLE_ICON_COLOR,
-            {"done": "success", "error": "error", "skipped": "warning"}.get(prog_state, "accent"),
+            {"done": "success", "error": "error", "skipped": "warning", "paused": "warning"}.get(prog_state, "accent"),
         )
         self.queue_table.setItem(row, 0, main_item)
 
@@ -177,6 +234,14 @@ class _QueueMixin:
                     else "正在驗證最高無損規格"
                 )
             stat_color = "accent"
+        elif prog_state == "paused":
+            stat_primary = "已暫停"
+            stat_sub = (
+                f"{format_bytes(item.downloaded_bytes)} / {format_bytes(item.total_bytes)}"
+                if (item.downloaded_bytes > 0 and item.total_bytes > 0)
+                else "點擊繼續下載"
+            )
+            stat_color = "warning"
         elif prog_state == "done":
             stat_primary = "已完成"
             stat_sub = item.output_path.name if item.output_path is not None else ""
@@ -218,8 +283,27 @@ class _QueueMixin:
                 continue
             existing_keys.add(key)
             cands = list(candidate_pool) if candidate_pool is not None else [t]
-            chosen_cover = self._current_cover if (cur_bundle_key is not None and key == cur_bundle_key) else None
-            self._gd_queue.append(GDQueueItem(track=t, candidates=cands, selected_cover=chosen_cover))
+            is_inspected = cur_bundle_key is not None and key == cur_bundle_key
+            item_kwargs: dict[str, Any] = {
+                "track": self._current_bundle.selected_track if is_inspected and self._current_bundle is not None else t,
+                "candidates": cands,
+                "selected_cover": self._current_cover if is_inspected else None,
+            }
+            if is_inspected and self._current_bundle is not None:
+                sel_tr = self._current_bundle.selected_track
+                if sel_tr.quality is not None:
+                    item_kwargs["quality_text"] = sel_tr.quality.quality_label()
+                    item_kwargs["total_bytes"] = int(sel_tr.quality.total_bytes or 0)
+                item_kwargs["edited_title"] = self.title_edit.text().strip()
+                item_kwargs["edited_artist"] = self.artist_edit.text().strip()
+                item_kwargs["edited_album"] = self.album_edit.text().strip()
+                item_kwargs["edited_track_number"] = self.track_num_edit.text().strip()
+                item_kwargs["edited_year"] = self.year_edit.text().strip()
+                item_kwargs["edited_album_artist"] = self.album_artist_edit.text().strip()
+                lyr_text = self.lyrics_edit.toPlainText()
+                if self._current_bundle.lyrics is not None or lyr_text.strip():
+                    item_kwargs["edited_lyrics"] = lyr_text
+            self._gd_queue.append(GDQueueItem(**item_kwargs))
             added += 1
         if added == 0:
             self.toast.show_toast("所選曲目已在下載佇列中", level="info")
@@ -250,9 +334,23 @@ class _QueueMixin:
         if ans == QMessageBox.StandardButton.Yes:
             self._clear_gd_queue()
 
+    def _cleanup_queue_item_part_files(self, items: list[GDQueueItem]) -> None:
+        out_dir = Path(self.settings.output_dir)
+        if not out_dir.is_dir():
+            return
+        for it in items:
+            if not it.task_id:
+                continue
+            for p in out_dir.rglob(f".mtb_dl_{it.task_id}*"):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _clear_gd_queue(self) -> None:
         if not self._guard_queue_idle():
             return
+        self._cleanup_queue_item_part_files(self._gd_queue)
         self._gd_queue.clear()
         self._persist_queue()
         self._refresh_queue_table()
@@ -270,11 +368,82 @@ class _QueueMixin:
         if removed:
             self.toast.show_toast(f"已清除 {removed} 筆完成項目", level="info")
 
+    def _upsert_direct_export_queue_item(
+        self,
+        bundle: TrackBundle,
+        *,
+        cover: CoverArt | None = None,
+        candidates: list[GDTrack] | None = None,
+        title: str = "",
+        artist: str = "",
+        album: str = "",
+        track_number: str = "",
+        year: str = "",
+        album_artist: str = "",
+        lyrics: str | None = None,
+    ) -> tuple[int, GDQueueItem]:
+        """Insert or reuse a GDQueueItem so direct single-track exports appear live in the Download Queue."""
+        track = bundle.selected_track
+        key = (track.source, track.id)
+        q_text = track.quality.quality_label() if track.quality is not None else ""
+        tot_bytes = int(track.quality.total_bytes or 0) if track.quality is not None else 0
+        cands = list(candidates) if candidates else list(bundle.probed_counterparts or [track])
+
+        existing_idx = next(
+            (i for i, it in enumerate(self._gd_queue) if (it.track.source, it.track.id) == key),
+            -1,
+        )
+        if existing_idx >= 0:
+            item = self._gd_queue[existing_idx]
+            item.track = track
+            item.candidates = cands
+            item.selected_cover = cover or bundle.cover
+            item.quality_text = q_text or item.quality_text
+            if tot_bytes > 0:
+                item.total_bytes = tot_bytes
+            item.downloaded_bytes = 0
+            item.speed_bps = 0.0
+            item.progress = 5
+            item.error = ""
+            item.output_path = None
+            item.status = "下載中..."
+            item.created_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+            item.edited_title = title
+            item.edited_artist = artist
+            item.edited_album = album
+            item.edited_track_number = track_number
+            item.edited_year = year
+            item.edited_album_artist = album_artist
+            item.edited_lyrics = lyrics
+            idx = existing_idx
+        else:
+            item = GDQueueItem(
+                track=track,
+                candidates=cands,
+                status="下載中...",
+                progress=5,
+                total_bytes=tot_bytes,
+                quality_text=q_text,
+                selected_cover=cover or bundle.cover,
+                edited_title=title,
+                edited_artist=artist,
+                edited_album=album,
+                edited_track_number=track_number,
+                edited_year=year,
+                edited_album_artist=album_artist,
+                edited_lyrics=lyrics,
+            )
+            self._gd_queue.append(item)
+            idx = len(self._gd_queue) - 1
+        self._persist_queue()
+        self._refresh_queue_table()
+        return idx, item
+
     def _handle_queue_cancelled(self) -> None:
         """Reset any in-flight queue item cleanly when user cancels mid-download."""
         changed = False
         for item in self._gd_queue:
-            if _queue_item_state(item) == "active":
+            if _queue_item_state(item) in ("active", "paused"):
                 item.status = "已取消"
                 item.speed_bps = 0.0
                 changed = True
@@ -297,12 +466,15 @@ class _QueueMixin:
         }
         if only_indices is not None:
             kwargs["only_indices"] = only_indices
+        if getattr(self.pipeline.run_gd_queue_export, "__func__", None) is MusicPipeline.run_gd_queue_export:
+            kwargs["preserve_part_event"] = self._closing_preserve_parts
         self._launch_worker(
             self.pipeline.run_gd_queue_export,
             self._gd_queue,
             on_success=self._on_gd_queue_finished,
             status_text=status_text,
             use_worker_callbacks=True,
+            use_pause_callback=True,
             use_item_callback=True,
             use_speed_callback=True,
             is_queue_job=True,
@@ -356,10 +528,11 @@ class _QueueMixin:
         if not (0 <= row < len(self._gd_queue)):
             return
         item = self._gd_queue[row]
-        if self._workers.is_queue_busy and _queue_item_state(item) == "active":
+        if self._workers.is_queue_busy and _queue_item_state(item) in ("active", "paused"):
             self.toast.show_toast("正在下載中的項目無法直接移除，請先取消", level="info")
             return
         del self._gd_queue[row]
+        self._cleanup_queue_item_part_files([item])
         self._persist_queue()
         self._refresh_queue_table()
 
@@ -393,7 +566,7 @@ class _QueueMixin:
         if act_down is not None:
             act_down.setEnabled(not queue_busy)
         act_remove = menu.addAction("從佇列移除")
-        act_remove.setEnabled(not (queue_busy and _queue_item_state(item) == "active"))
+        act_remove.setEnabled(not (queue_busy and _queue_item_state(item) in ("active", "paused")))
 
         chosen = menu.exec(self.queue_table.viewport().mapToGlobal(pos))
         if chosen is None:
@@ -430,17 +603,31 @@ class _QueueMixin:
         self._update_queue_row(idx, item)
         self._refresh_gd_queue_bar()
         total_q = max(1, len(self._gd_queue))
-        self.queue_status_label.setText(f"佇列：{idx + 1}/{total_q} 首")
-        self.status_label.setText(f"佇列 ({idx + 1}/{total_q})：{item.track.name} — {item.status}")
+        is_direct_only = (
+            item is getattr(self, "_direct_export_queue_item", None)
+            and not self._is_active_queue_download()
+        )
+        if not is_direct_only:
+            self.queue_status_label.setText(f"佇列：{idx + 1}/{total_q} 首")
+            self.status_label.setText(f"佇列 ({idx + 1}/{total_q})：{item.track.name} — {item.status}")
+        st_kind = _queue_item_state(item)
         tb = getattr(self, "_taskbar_progress", None)
         if tb is not None:
             completed_pct = int(round(((idx * 100) + max(0, min(100, item.progress))) / total_q))
-            tb.set_state(self, "normal")
+            tb.set_state(self, "paused" if st_kind == "paused" else "normal")
             tb.set_progress(self, completed_pct, 100)
         qbar = getattr(self, "queue_stage_bar", None)
         if qbar is not None:
-            st_kind = _queue_item_state(item)
-            if st_kind == "active":
+            if st_kind == "paused":
+                qbar.setVisible(True)
+                qbar.set_stage(
+                    "paused",
+                    progress=item.progress,
+                    downloaded_bytes=item.downloaded_bytes,
+                    total_bytes=item.total_bytes,
+                    track_name=item.track.name,
+                )
+            elif st_kind == "active":
                 qbar.setVisible(True)
                 if item.status.startswith("封面／歌詞封裝"):
                     qbar.set_stage("packaging", progress=item.progress, track_name=item.track.name)
@@ -457,7 +644,7 @@ class _QueueMixin:
                     qbar.set_stage("probing", track_name=item.track.name)
             elif st_kind == "done":
                 qbar.set_stage("done", progress=100, track_name=item.track.name)
-        if _queue_item_state(item) in ("done", "error", "skipped"):
+        if st_kind in ("done", "error", "skipped"):
             self._persist_queue()
             if self._mode == "queue":
                 self._refresh_filter_bars()
@@ -490,5 +677,3 @@ class _QueueMixin:
             self.status_label.setText(msg)
             self.toast.show_toast(msg, level="success" if failed == 0 else "warning")
         self._notify_tray("佇列下載完成", msg)
-        if ok > 0 and self.settings.auto_open_output_on_complete:
-            self._open_output_dir()

@@ -14,15 +14,6 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 
-def format_mmss(seconds: float | None) -> str:
-    """Format duration or playback position in seconds as MM:SS."""
-    if seconds is None or not math.isfinite(seconds) or seconds < 0:
-        return "00:00"
-    total_sec = int(seconds)
-    mins, secs = divmod(total_sec, 60)
-    return f"{mins:02d}:{secs:02d}"
-
-
 def format_mmss_hundredths(seconds: float | None) -> str:
     """Format duration or playback position in seconds as MM:SS.xx (two decimal places)."""
     if seconds is None or not math.isfinite(seconds) or seconds < 0:
@@ -227,19 +218,6 @@ class AudioPreviewPlayer(QObject):
         self.state_changed.emit("loading")
         self._cmd_queue.put(("load", seq, source, vol, muted, start_pos))
 
-    def replay(self) -> None:
-        """Restart current source from 0.0s in-place when active, or reload cleanly if stopped."""
-        with self._lock:
-            seq = self._load_seq
-            src = self._current_source
-            st = self._state
-        if not src:
-            return
-        if st in ("playing", "paused") and self._worker_thread is not None and self._worker_thread.is_alive():
-            self._cmd_queue.put(("replay", seq))
-        else:
-            self.play(src)
-
     def pause(self) -> None:
         """Pause current playback if active."""
         with self._lock:
@@ -293,14 +271,18 @@ class AudioPreviewPlayer(QObject):
         self.state_changed.emit("stopped")
         self.position_changed.emit(0.0, 0.0)
 
-    def close(self) -> None:
-        """Shut down active playback and join the background STA thread."""
-        if self._worker_thread is None or not self._worker_thread.is_alive():
-            return
+    def close(self) -> bool:
+        """Shut down active playback and join the background STA thread; return True if stopped cleanly."""
+        t = self._worker_thread
+        if t is None or not t.is_alive():
+            self._worker_thread = None
+            return True
         self.stop_sync(timeout=1.5)
         self._cmd_queue.put(("quit",))
-        self._worker_thread.join(timeout=2.0)
+        t.join(timeout=2.0)
+        stopped = not t.is_alive()
         self._worker_thread = None
+        return stopped
 
     @staticmethod
     def _release_player(player: ctypes.c_void_p) -> None:
@@ -486,41 +468,6 @@ class AudioPreviewPlayer(QObject):
                                 if last_emitted_state != "playing":
                                     last_emitted_state = "playing"
                                     self.state_changed.emit("playing")
-
-                    elif op == "replay":
-                        if player.value and cmd[1] == active_seq:
-                            pv = _PROPVARIANT(vt=_VT_I8, hVal=0)
-                            hr_s = _vcall(
-                                player,
-                                _SLOT_SET_POSITION,
-                                ctypes.c_long,
-                                [ctypes.POINTER(_GUID), ctypes.POINTER(_PROPVARIANT)],
-                                ctypes.byref(_GUID_NULL),
-                                ctypes.byref(pv),
-                            )
-                            hr_p = _vcall(player, _SLOT_PLAY, ctypes.c_long, [])
-                            if hr_s < 0 or hr_p < 0:
-                                self._release_player(player)
-                                has_started_playing = False
-                                with self._lock:
-                                    self._state = "stopped"
-                                last_emitted_state = "stopped"
-                                self.state_changed.emit("stopped")
-                                self.stream_stalled.emit(0.0)
-                            else:
-                                pending_seek_origin = last_known_pos
-                                pending_seek_target = 0.0
-                                pending_seek_until = time.monotonic() + 1.5
-                                last_known_pos = 0.0
-                                last_polled_pos = -1.0
-                                last_pos_progress_at = time.monotonic()
-                                with self._lock:
-                                    self._state = "playing"
-                                last_emitted_state = "playing"
-                                last_emitted_pos = 0.0
-                                last_emitted_dur = self._duration_sec
-                                self.state_changed.emit("playing")
-                                self.position_changed.emit(0.0, self._duration_sec)
 
                     elif op == "seek":
                         if player.value and cmd[1] == active_seq:

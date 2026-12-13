@@ -17,13 +17,41 @@ from .models import (
     CloseBehavior,
     FileConflictPolicy,
     LyricsStyle,
-    normalize_gd_source_id,
 )
-from .updater import normalize_github_repo
 
 SETTINGS_SCHEMA_VERSION = 2
-VALID_THEME_PRESETS = ("default", "oled", "graphite", "midnight_blue", "nord", "warm_light")
+VALID_THEME_PRESETS = ("default", "oled", "nord")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_GITHUB_URL_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+TEMP_UI_ICONS_DIR_NAME = "music_toolbox_ui_icons"
+TEMP_UPDATES_DIR_NAME = "music_toolbox_updates"
+TEMP_PREVIEW_DIR_NAME = "music_toolbox_preview_cache"
+TEMP_UPDATE_STAGING_PREFIX = "mtb_update_"
+TEMP_UPDATE_LOG_NAME = "music_toolbox_update.log"
+TEMP_UPDATE_CACHE_NAME = "music_toolbox_update_cache.json"
+TEMP_RATE_LIMIT_NAME = "music_toolbox_rate_limit.json"
+
+
+def get_temp_path(*parts: str, temp_root: Path | None = None) -> Path:
+    """Resolve a unified temporary file or folder path under the system temp directory."""
+    base = temp_root if temp_root is not None else Path(tempfile.gettempdir())
+    return base.joinpath(*parts)
+
+
+def normalize_github_repo(raw: Any) -> str:
+    """Normalize an `owner/repo` slug or GitHub repository URL into `owner/repo`, else `""`."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    m = _GITHUB_URL_RE.search(cleaned)
+    if m:
+        cleaned = m.group(1)
+    cleaned = cleaned.removesuffix(".git").strip("/")
+    return cleaned if _REPO_NAME_RE.fullmatch(cleaned) else ""
 
 
 def get_app_root() -> Path:
@@ -56,7 +84,7 @@ def _parse_lyrics_style(raw: Any) -> LyricsStyle:
         for style in LyricsStyle:
             if style.value == raw or style.name == raw:
                 return style
-    return LyricsStyle.ENHANCED_LRC
+    return LyricsStyle.LINE_LRC
 
 
 def _parse_theme_mode(raw: Any) -> str:
@@ -102,7 +130,7 @@ def _parse_close_behavior(raw: Any) -> CloseBehavior:
 def _parse_filename_template(raw: Any) -> str:
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
-    return "{artist} - {title}"
+    return "{title}"
 
 
 def _parse_ui_font_size(raw: Any) -> int:
@@ -127,24 +155,9 @@ SEARCH_HISTORY_LIMIT = 15
 def _parse_gd_source_mode(raw: Any) -> str:
     if isinstance(raw, str):
         cleaned = raw.strip().lower()
-        if cleaned in ("auto", "joox", "netease", "custom"):
-            return cleaned
-        if normalize_gd_source_id(cleaned):
+        if cleaned in ("auto", "joox", "netease"):
             return cleaned
     return "auto"
-
-
-def _parse_gd_custom_sources(raw: Any) -> list[str]:
-    if not isinstance(raw, list):
-        return ["joox", "netease"]
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        sid = normalize_gd_source_id(str(item)) if isinstance(item, str) else ""
-        if sid and sid not in seen:
-            seen.add(sid)
-            out.append(sid)
-    return out or ["joox", "netease"]
 
 
 def _parse_gd_audio_br(raw: Any) -> int:
@@ -181,8 +194,6 @@ def _parse_search_history(raw: Any) -> list[str]:
 def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> dict[str, Any]:
     """Serialize AppSettings into JSON-compatible primitives."""
     close_behavior = _parse_close_behavior(settings.close_behavior)
-    if close_behavior == CloseBehavior.ASK and settings.minimize_to_tray:
-        close_behavior = CloseBehavior.MINIMIZE_TO_TRAY
 
     out_dir_str = settings.output_dir
     if app_root is not None and out_dir_str:
@@ -200,7 +211,6 @@ def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> 
         "output_dir": out_dir_str,
         "strict_24bit_only": strict_24bit,
         "gd_source_mode": _parse_gd_source_mode(settings.gd_source_mode),
-        "gd_custom_sources": _parse_gd_custom_sources(settings.gd_custom_sources),
         "gd_audio_br": gd_audio_br,
         "gd_probe_mode": _parse_gd_probe_mode(settings.gd_probe_mode),
         "lyrics_style": settings.lyrics_style.value,
@@ -215,12 +225,10 @@ def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> 
         "accent_color": _parse_accent_color(settings.accent_color),
         "file_conflict_policy": _parse_conflict_policy(settings.file_conflict_policy).value,
         "close_behavior": close_behavior.value,
-        "minimize_to_tray": close_behavior == CloseBehavior.MINIMIZE_TO_TRAY,
         "notify_on_complete": bool(settings.notify_on_complete),
         "sidebar_visible": bool(settings.sidebar_visible),
         "export_sidecar_lrc": bool(settings.export_sidecar_lrc),
         "filename_template": _parse_filename_template(settings.filename_template),
-        "auto_open_output_on_complete": bool(settings.auto_open_output_on_complete),
         "ui_font_size": _parse_ui_font_size(settings.ui_font_size),
         "window_width": _parse_int_clamped(settings.window_width, 1280, low=960, high=7680),
         "window_height": _parse_int_clamped(settings.window_height, 820, low=640, high=4320),
@@ -313,7 +321,6 @@ def load_settings(path: Path | None = None) -> AppSettings:
         output_dir=output_dir,
         strict_24bit_only=strict_24bit,
         gd_source_mode=_parse_gd_source_mode(data.get("gd_source_mode")),
-        gd_custom_sources=_parse_gd_custom_sources(data.get("gd_custom_sources")),
         gd_audio_br=gd_audio_br,
         gd_probe_mode=_parse_gd_probe_mode(data.get("gd_probe_mode")),
         lyrics_style=_parse_lyrics_style(data.get("lyrics_style")),
@@ -330,12 +337,10 @@ def load_settings(path: Path | None = None) -> AppSettings:
         accent_color=_parse_accent_color(data.get("accent_color")),
         file_conflict_policy=_parse_conflict_policy(data.get("file_conflict_policy")),
         close_behavior=close_behavior,
-        minimize_to_tray=(close_behavior == CloseBehavior.MINIMIZE_TO_TRAY),
         notify_on_complete=_bool_field("notify_on_complete", defaults.notify_on_complete),
         sidebar_visible=_bool_field("sidebar_visible", defaults.sidebar_visible),
         export_sidecar_lrc=_bool_field("export_sidecar_lrc", defaults.export_sidecar_lrc),
         filename_template=_parse_filename_template(data.get("filename_template")),
-        auto_open_output_on_complete=_bool_field("auto_open_output_on_complete", defaults.auto_open_output_on_complete),
         ui_font_size=_parse_ui_font_size(data.get("ui_font_size")),
         window_width=_parse_int_clamped(data.get("window_width"), defaults.window_width, low=960, high=7680),
         window_height=_parse_int_clamped(data.get("window_height"), defaults.window_height, low=640, high=4320),
@@ -392,13 +397,13 @@ def clear_app_caches(
     removed_total = 0
     freed_total = 0
 
-    for sub in ("music_toolbox_ui_icons", "music_toolbox_updates", "music_toolbox_preview_cache"):
+    for sub in (TEMP_UI_ICONS_DIR_NAME, TEMP_UPDATES_DIR_NAME, TEMP_PREVIEW_DIR_NAME):
         rem, freed = _clear_directory_contents(base_tmp / sub)
         removed_total += rem
         freed_total += freed
 
     if base_tmp.is_dir():
-        for entry in list(base_tmp.glob("mtb_update_*")):
+        for entry in list(base_tmp.glob(f"{TEMP_UPDATE_STAGING_PREFIX}*")):
             if not entry.is_dir():
                 continue
             try:
@@ -409,7 +414,7 @@ def clear_app_caches(
                 freed_total += sub_bytes
             except Exception:
                 continue
-        for stale_name in ("music_toolbox_update.log", "music_toolbox_update_cache.json"):
+        for stale_name in (TEMP_UPDATE_LOG_NAME, TEMP_UPDATE_CACHE_NAME, TEMP_RATE_LIMIT_NAME):
             stale_file = base_tmp / stale_name
             if stale_file.is_file():
                 try:

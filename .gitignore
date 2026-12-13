@@ -4,7 +4,9 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+.ruff_cache/
 output/
+logs/
 settings.json
 tasks.json
 dist/

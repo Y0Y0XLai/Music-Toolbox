@@ -9,8 +9,8 @@ import httpx
 import pytest
 
 from music_toolbox.duplicate_guard import (
+    OutputDirIndex,
     build_local_search_query,
-    find_existing_duplicates,
     is_valid_embedded_tag,
     track_dedupe_key,
 )
@@ -257,12 +257,14 @@ def test_local_tag_first_and_variant_aware_duplicate_guard(tmp_path: Path) -> No
     t_live = _make_track(source="netease", tid="2", name="群青 (Live)", artists=["YOASOBI"])
     t_queued = _make_track(source="qobuz", tid="3", name="Starboy", artists=["The Weeknd"])
 
-    dups = find_existing_duplicates(
+    idx = OutputDirIndex()
+    idx.refresh_sync(out_dir)
+    dups = idx.lookup(
         [t_studio, t_live, t_queued],
         output_dir=out_dir,
         queued_items=[GDQueueItem(track=t_queued, candidates=[t_queued])],
     )
     assert dups == {
-        "netease:1": "資料夾已有同名曲",
-        "qobuz:3": "已在佇列中",
+        "netease:1": "已擁有",
+        "qobuz:3": "已在佇列",
     }

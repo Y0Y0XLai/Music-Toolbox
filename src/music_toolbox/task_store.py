@@ -91,7 +91,7 @@ def _dict_to_track(data: Any) -> GDTrack | None:
 
 def queue_item_to_dict(item: GDQueueItem) -> dict[str, Any]:
     """Serialize a GDQueueItem into a JSON-compatible dictionary."""
-    return {
+    payload: dict[str, Any] = {
         "task_id": item.task_id,
         "track": _track_to_dict(item.track),
         "candidates": [_track_to_dict(c) for c in item.candidates],
@@ -104,6 +104,20 @@ def queue_item_to_dict(item: GDQueueItem) -> dict[str, Any]:
         "created_at": item.created_at,
         "quality_text": item.quality_text,
     }
+    for field_name in (
+        "edited_title",
+        "edited_artist",
+        "edited_album",
+        "edited_track_number",
+        "edited_year",
+        "edited_album_artist",
+    ):
+        val = getattr(item, field_name, "")
+        if val:
+            payload[field_name] = val
+    if item.edited_lyrics is not None:
+        payload["edited_lyrics"] = item.edited_lyrics
+    return payload
 
 
 def _dict_to_queue_item(data: Any) -> GDQueueItem | None:
@@ -125,7 +139,7 @@ def _dict_to_queue_item(data: Any) -> GDQueueItem | None:
     status = str(data.get("status") or "待下載")
     progress = int(data.get("progress") or 0)
     downloaded = int(data.get("downloaded_bytes") or 0)
-    if status.startswith(("處理中", "下載中", "探測音質", "封面／歌詞封裝")):
+    if status.startswith(("處理中", "下載中", "探測音質", "封面／歌詞封裝", "已暫停")):
         status = "待下載"
         progress = 0
         downloaded = 0
@@ -144,6 +158,13 @@ def _dict_to_queue_item(data: Any) -> GDQueueItem | None:
         "total_bytes": max(0, int(data.get("total_bytes") or 0)),
         "speed_bps": 0.0,
         "quality_text": str(data.get("quality_text") or ""),
+        "edited_title": str(data.get("edited_title") or ""),
+        "edited_artist": str(data.get("edited_artist") or ""),
+        "edited_album": str(data.get("edited_album") or ""),
+        "edited_track_number": str(data.get("edited_track_number") or ""),
+        "edited_year": str(data.get("edited_year") or ""),
+        "edited_album_artist": str(data.get("edited_album_artist") or ""),
+        "edited_lyrics": data["edited_lyrics"] if isinstance(data.get("edited_lyrics"), str) else None,
     }
     if isinstance(data.get("task_id"), str) and data["task_id"].strip():
         kwargs["task_id"] = data["task_id"].strip()

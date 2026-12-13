@@ -414,13 +414,6 @@ def find_active_lyric_line_from_index(index: list[tuple[float, int]], position_s
     return index[pos - 1][1]
 
 
-def find_active_lyric_line(text: str, position_sec: float) -> int | None:
-    """Return 0-based line index matching `position_sec` in synced LRC text, or None."""
-    if not text:
-        return None
-    return find_active_lyric_line_from_index(parse_lyric_timestamps(text), position_sec)
-
-
 def parse_line_timestamp_sec(line_text: str) -> float | None:
     """Extract the leading LRC timestamp in seconds from one lyric line, or None."""
     stripped = (line_text or "").strip()

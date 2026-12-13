@@ -10,7 +10,6 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -18,6 +17,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -33,11 +33,9 @@ from ..models import (
     CloseBehavior,
     FileConflictPolicy,
     LyricsStyle,
-    format_gd_sources_summary,
 )
-from ..pipeline import FILENAME_TEMPLATE_PRESETS, format_output_relative_path
+from ..pipeline import FILENAME_TEMPLATE_PRESETS
 from ..updater import APP_VERSION, DEFAULT_GITHUB_REPO
-from .dialogs import GDCustomSourceDialog
 from .icons import load_rounded_icon_pixmap, make_icon
 from .theme import (
     UNIFIED_THEME_OPTIONS,
@@ -49,6 +47,31 @@ from .theme import (
     theme_id_from_settings,
 )
 from .widgets import AccentSwatchRow, SafeComboBox, SafeDoubleSpinBox, ThemedDialog, ToggleSwitch
+
+
+SETTINGS_CONTROL_WIDTH = 240
+
+
+def _build_field_with_actions(
+    field: QWidget,
+    *actions: QWidget,
+    total_width: int = SETTINGS_CONTROL_WIDTH,
+    spacing: int = 8,
+) -> QWidget:
+    """Wrap an input/select box with trailing action button(s) locked to `total_width` so it aligns with sibling controls."""
+    wrap = QWidget()
+    wrap.setObjectName("TransparentWrap")
+    wrap.setFixedWidth(total_width)
+    row = QHBoxLayout(wrap)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(spacing)
+    field.setMinimumWidth(0)
+    field.setSizePolicy(QSizePolicy.Policy.Expanding, field.sizePolicy().verticalPolicy())
+    row.addWidget(field, 1)
+    for act in actions:
+        act.setSizePolicy(QSizePolicy.Policy.Fixed, act.sizePolicy().verticalPolicy())
+        row.addWidget(act, 0)
+    return wrap
 
 
 def _build_setting_row(
@@ -173,19 +196,14 @@ class SettingsDialog(ThemedDialog):
         self._switches: list[ToggleSwitch] = []
 
         # --- Build controls (preserving public attribute names for tests) ---
-        out_wrap = QWidget()
-        out_wrap.setObjectName("TransparentWrap")
-        out_row = QHBoxLayout(out_wrap)
-        out_row.setContentsMargins(0, 0, 0, 0)
-        out_row.setSpacing(8)
         self.output_dir_edit = QLineEdit(settings.output_dir)
-        self.output_dir_edit.setMinimumWidth(260)
         self.output_dir_edit.setAccessibleName("輸出資料夾路徑")
-        browse_btn = QPushButton("瀏覽...")
+        self.output_dir_edit.setToolTip(settings.output_dir)
+        self.output_dir_edit.textChanged.connect(lambda txt: self.output_dir_edit.setToolTip(txt.strip()))
+        browse_btn = QPushButton("瀏覽")
         browse_btn.setAccessibleName("瀏覽輸出資料夾")
         browse_btn.clicked.connect(self._browse_output_dir)
-        out_row.addWidget(self.output_dir_edit)
-        out_row.addWidget(browse_btn)
+        out_wrap = _build_field_with_actions(self.output_dir_edit, browse_btn)
 
         self.local_overwrite_cb = ToggleSwitch()
         self.local_overwrite_cb.setAccessibleName("本地補全直接覆寫原檔")
@@ -193,7 +211,7 @@ class SettingsDialog(ThemedDialog):
         self._switches.append(self.local_overwrite_cb)
 
         self.conflict_policy_combo = SafeComboBox()
-        self.conflict_policy_combo.setFixedWidth(240)
+        self.conflict_policy_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.conflict_policy_combo.setAccessibleName("同名檔案處理方式")
         for pol in FileConflictPolicy:
             self.conflict_policy_combo.addItem(pol.label, pol)
@@ -202,14 +220,11 @@ class SettingsDialog(ThemedDialog):
             self.conflict_policy_combo.setCurrentIndex(pol_idx)
 
         self.close_behavior_combo = SafeComboBox()
-        self.close_behavior_combo.setFixedWidth(240)
+        self.close_behavior_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.close_behavior_combo.setAccessibleName("關閉視窗行為")
         for cb in CloseBehavior:
             self.close_behavior_combo.addItem(cb.label, cb)
-        effective_cb = settings.close_behavior
-        if effective_cb == CloseBehavior.ASK and settings.minimize_to_tray:
-            effective_cb = CloseBehavior.MINIMIZE_TO_TRAY
-        cb_idx = self.close_behavior_combo.findData(effective_cb)
+        cb_idx = self.close_behavior_combo.findData(settings.close_behavior)
         if cb_idx >= 0:
             self.close_behavior_combo.setCurrentIndex(cb_idx)
 
@@ -218,66 +233,26 @@ class SettingsDialog(ThemedDialog):
         self.notify_on_complete_cb.setChecked(settings.notify_on_complete)
         self._switches.append(self.notify_on_complete_cb)
 
-        self.auto_open_output_cb = ToggleSwitch()
-        self.auto_open_output_cb.setAccessibleName("完成輸出後自動開啟資料夾")
-        self.auto_open_output_cb.setChecked(settings.auto_open_output_on_complete)
-        self._switches.append(self.auto_open_output_cb)
-
-        tmpl_wrap = QWidget()
-        tmpl_wrap.setObjectName("TransparentWrap")
-        tmpl_col = QVBoxLayout(tmpl_wrap)
-        tmpl_col.setContentsMargins(0, 0, 0, 0)
-        tmpl_col.setSpacing(4)
         self.filename_template_combo = SafeComboBox()
         self.filename_template_combo.setEditable(True)
-        self.filename_template_combo.setMinimumWidth(260)
+        self.filename_template_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.filename_template_combo.setAccessibleName("輸出檔名範本")
         for pat, _lbl in FILENAME_TEMPLATE_PRESETS:
             self.filename_template_combo.addItem(pat, pat)
         self.filename_template_combo.setEditText(settings.filename_template)
-        self.filename_preview_label = QLabel("")
-        self.filename_preview_label.setObjectName("SettingDesc")
-        self.filename_template_combo.editTextChanged.connect(self._update_filename_preview)
-        tmpl_col.addWidget(self.filename_template_combo)
-        tmpl_col.addWidget(self.filename_preview_label)
-        self._update_filename_preview(settings.filename_template)
 
-        self._gd_custom_sources: list[str] = list(settings.gd_custom_sources)
-
-        gd_src_wrap = QWidget()
-        gd_src_wrap.setObjectName("TransparentWrap")
-        gd_src_col = QVBoxLayout(gd_src_wrap)
-        gd_src_col.setContentsMargins(0, 0, 0, 0)
-        gd_src_col.setSpacing(4)
-        gd_src_row = QHBoxLayout()
-        gd_src_row.setContentsMargins(0, 0, 0, 0)
-        gd_src_row.setSpacing(8)
         self.gd_source_mode_combo = SafeComboBox()
-        self.gd_source_mode_combo.setMinimumWidth(190)
+        self.gd_source_mode_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.gd_source_mode_combo.setAccessibleName("預設 GD 搜尋音源")
-        self.gd_source_mode_combo.addItem("雙源擇優 (JOOX + 網易雲)", "auto")
-        self.gd_source_mode_combo.addItem("僅 JOOX", "joox")
-        self.gd_source_mode_combo.addItem("僅網易雲", "netease")
-        self.gd_source_mode_combo.addItem("自訂音源", "custom")
-        src_mode = settings.gd_source_mode if settings.gd_source_mode in ("auto", "joox", "netease", "custom") else "custom"
-        if settings.gd_source_mode not in ("auto", "joox", "netease", "custom"):
-            self._gd_custom_sources = [settings.gd_source_mode]
+        self.gd_source_mode_combo.addItem("智慧擇優", "auto")
+        self.gd_source_mode_combo.addItem("JOOX", "joox")
+        self.gd_source_mode_combo.addItem("網易雲", "netease")
+        src_mode = settings.gd_source_mode if settings.gd_source_mode in ("auto", "joox", "netease") else "auto"
         src_idx = self.gd_source_mode_combo.findData(src_mode)
         self.gd_source_mode_combo.setCurrentIndex(src_idx if src_idx >= 0 else 0)
-        self.gd_source_mode_combo.currentIndexChanged.connect(self._sync_gd_custom_summary)
-
-        self.gd_custom_sources_btn = QPushButton("自訂...")
-        self.gd_custom_sources_btn.setAccessibleName("選擇自訂 GD 搜尋音源")
-        self.gd_custom_sources_btn.clicked.connect(self._open_gd_custom_dialog)
-        gd_src_row.addWidget(self.gd_source_mode_combo)
-        gd_src_row.addWidget(self.gd_custom_sources_btn)
-        self.gd_custom_sources_label = QLabel("")
-        self.gd_custom_sources_label.setObjectName("SettingDesc")
-        gd_src_col.addLayout(gd_src_row)
-        gd_src_col.addWidget(self.gd_custom_sources_label)
 
         self.gd_quality_combo = SafeComboBox()
-        self.gd_quality_combo.setFixedWidth(240)
+        self.gd_quality_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.gd_quality_combo.setAccessibleName("GD 目標音質")
         for br_val, full_lbl, _short_lbl in GD_QUALITY_OPTIONS:
             self.gd_quality_combo.addItem(full_lbl, br_val)
@@ -292,16 +267,15 @@ class SettingsDialog(ThemedDialog):
         self._switches.append(self.strict_24bit_cb)
 
         self.gd_probe_mode_combo = SafeComboBox()
-        self.gd_probe_mode_combo.setFixedWidth(240)
+        self.gd_probe_mode_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.gd_probe_mode_combo.setAccessibleName("GD 音質探測策略")
         for mode_id, mode_lbl in GD_PROBE_MODES:
             self.gd_probe_mode_combo.addItem(mode_lbl, mode_id)
         pm_idx = self.gd_probe_mode_combo.findData(settings.gd_probe_mode)
         self.gd_probe_mode_combo.setCurrentIndex(pm_idx if pm_idx >= 0 else 0)
-        self._sync_gd_custom_summary()
 
         self.interval_spin = SafeDoubleSpinBox()
-        self.interval_spin.setMinimumWidth(120)
+        self.interval_spin.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.interval_spin.setAccessibleName("GD API 最小請求間隔")
         self.interval_spin.setRange(0.5, 5.0)
         self.interval_spin.setSingleStep(0.1)
@@ -310,8 +284,8 @@ class SettingsDialog(ThemedDialog):
         self.interval_spin.setValue(settings.gd_min_interval_sec)
 
         self.lyrics_style_combo = SafeComboBox()
-        self.lyrics_style_combo.setAccessibleName("歌詞格式與相容度")
-        self.lyrics_style_combo.setMinimumWidth(290)
+        self.lyrics_style_combo.setAccessibleName("預設歌詞格式")
+        self.lyrics_style_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.lyrics_style_combo.view().setTextElideMode(Qt.TextElideMode.ElideNone)
         for style in LyricsStyle:
             self.lyrics_style_combo.addItem(style.label, style)
@@ -321,10 +295,10 @@ class SettingsDialog(ThemedDialog):
         self.lyrics_style_combo.currentIndexChanged.connect(self._sync_ms_digits_enabled)
 
         self.ms_digits_combo = SafeComboBox()
-        self.ms_digits_combo.setFixedWidth(240)
-        self.ms_digits_combo.setAccessibleName("歌詞毫秒位數")
-        self.ms_digits_combo.addItem("3 位數 (mm:ss.xxx)", 3)
-        self.ms_digits_combo.addItem("2 位數 (mm:ss.xx)", 2)
+        self.ms_digits_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
+        self.ms_digits_combo.setAccessibleName("時間精度")
+        self.ms_digits_combo.addItem("1.00", 2)
+        self.ms_digits_combo.addItem("1.000", 3)
         ms_idx = self.ms_digits_combo.findData(settings.lrc_ms_digits)
         if ms_idx >= 0:
             self.ms_digits_combo.setCurrentIndex(ms_idx)
@@ -346,7 +320,7 @@ class SettingsDialog(ThemedDialog):
         self._switches.append(self.include_translation_cb)
 
         self.theme_combo = SafeComboBox()
-        self.theme_combo.setFixedWidth(240)
+        self.theme_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.theme_combo.setAccessibleName("外觀主題")
         for tid, label, _m, _p in UNIFIED_THEME_OPTIONS:
             self.theme_combo.addItem(label, tid)
@@ -367,16 +341,16 @@ class SettingsDialog(ThemedDialog):
         self._switches.append(self.adaptive_accent_cb)
 
         self.font_size_combo = SafeComboBox()
-        self.font_size_combo.setFixedWidth(240)
-        self.font_size_combo.setAccessibleName("介面字級")
-        self.font_size_combo.addItem("標準（12px）", 12)
-        self.font_size_combo.addItem("舒適（14px）", 14)
+        self.font_size_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
+        self.font_size_combo.setAccessibleName("文字大小")
+        self.font_size_combo.addItem("標準 (12px)", 12)
+        self.font_size_combo.addItem("放大 (14px)", 14)
         fs_idx = self.font_size_combo.findData(14 if settings.ui_font_size == 14 else 12)
         if fs_idx >= 0:
             self.font_size_combo.setCurrentIndex(fs_idx)
 
         self.github_repo_edit = QLineEdit(settings.github_repo)
-        self.github_repo_edit.setFixedWidth(240)
+        self.github_repo_edit.setFixedWidth(SETTINGS_CONTROL_WIDTH)
         self.github_repo_edit.setPlaceholderText(DEFAULT_GITHUB_REPO)
         self.github_repo_edit.setAccessibleName("GitHub 更新來源儲存庫")
 
@@ -388,65 +362,55 @@ class SettingsDialog(ThemedDialog):
         for sw in self._switches:
             sw.set_theme_colors(accent_hex=pal.accent, is_dark=pal.is_dark)
 
-        # --- Build Pages ---
-        p0_r1 = _build_setting_row("預設輸出資料夾", out_wrap)
-        p0_r2 = _build_setting_row(
-            "輸出檔名範本",
-            tmpl_wrap,
-            description="{artist} {title} {album} {track} {year}",
-        )
-        p0_r3 = _build_setting_row(
-            "本地補全直接覆寫原檔",
-            self.local_overwrite_cb,
-            description="關閉時另存至輸出資料夾",
-        )
-        p0_r4 = _build_setting_row("同名檔案處理策略", self.conflict_policy_combo, is_last=True)
-        p0_r5 = _build_setting_row("關閉視窗", self.close_behavior_combo)
-        p0_r6 = _build_setting_row("完成任務時通知提醒", self.notify_on_complete_cb)
-        p0_r7 = _build_setting_row("完成後自動開啟輸出資料夾", self.auto_open_output_cb, is_last=True)
+        # --- Build Pages (uniform 2-char nav tabs, 4-char groups, 4-char row titles) ---
+        p0_r1 = _build_setting_row("輸出目錄", out_wrap)
+        p0_r2 = _build_setting_row("檔名範本", self.filename_template_combo)
+        p0_r3 = _build_setting_row("覆寫原檔", self.local_overwrite_cb)
+        p0_r4 = _build_setting_row("同名處理", self.conflict_policy_combo, is_last=True)
+        p0_r5 = _build_setting_row("關閉行為", self.close_behavior_combo)
+        p0_r6 = _build_setting_row("完成通知", self.notify_on_complete_cb, is_last=True)
         self._add_category(
             0,
-            "通用",
+            "一般",
             "settings",
             pal.text,
             [
                 (
-                    "檔案與輸出",
+                    "輸出設定",
                     [
-                        (p0_r1, "輸出 資料夾 路徑 output"),
+                        (p0_r1, "輸出 目錄 資料夾 路徑 output"),
                         (p0_r2, "檔名 範本 命名 資料夾 artist title album track template"),
                         (p0_r3, "本地 覆寫 原檔"),
                         (p0_r4, "同名 檔案 衝突 覆寫 跳過 自動編號"),
                     ],
                 ),
                 (
-                    "視窗與系統匣",
+                    "視窗行為",
                     [
-                        (p0_r5, "關閉 視窗 系統匣 托盤 最小化 退出 詢問 提示"),
+                        (p0_r5, "關閉 視窗 系統匣 托盤 最小化 退出 詢問 縮小常駐"),
                         (p0_r6, "通知 完成 提示"),
-                        (p0_r7, "開啟 資料夾 完成 自動"),
                     ],
                 ),
             ],
         )
 
-        p1_r0 = _build_setting_row("預設搜尋音源", gd_src_wrap)
+        p1_r0 = _build_setting_row("預設音源", self.gd_source_mode_combo)
         p1_r_q = _build_setting_row("目標音質", self.gd_quality_combo)
-        p1_r_probe = _build_setting_row("音質探測策略", self.gd_probe_mode_combo)
-        p1_r1 = _build_setting_row("僅限下載 24-bit 無損 FLAC", self.strict_24bit_cb, is_last=True)
-        p1_r2 = _build_setting_row("GD API 最小請求間隔", self.interval_spin, is_last=True)
+        p1_r_probe = _build_setting_row("探測策略", self.gd_probe_mode_combo)
+        p1_r1 = _build_setting_row("僅 24-bit", self.strict_24bit_cb, is_last=True)
+        p1_r2 = _build_setting_row("請求間隔", self.interval_spin, is_last=True)
         self._add_category(
             1,
-            "下載與音質",
+            "音源",
             "download",
             pal.text,
             [
                 (
-                    "GD 音源與音質",
+                    "音源音質",
                     [
-                        (p1_r0, "GD 音源 來源 自訂 joox netease bilibili tencent kuwo tidal qobuz apple ytmusic spotify 網易雲 B站 QQ 酷我"),
-                        (p1_r_q, "GD 音質 位元率 128 192 320 740 999 16-bit 24-bit 高品 無損"),
-                        (p1_r_probe, "探測 策略 省額度 按需 全音源 自動 比對"),
+                        (p1_r0, "GD 音源 來源 智慧擇優 joox netease 網易雲"),
+                        (p1_r_q, "GD 音質 位元率 128 192 320 740 999 16-bit 24-bit 無損"),
+                        (p1_r_probe, "探測 策略 智慧擇優 全源比對 所選音源"),
                         (p1_r1, "24-bit 無損 FLAC 音質 限制 鎖定"),
                     ],
                 ),
@@ -454,31 +418,27 @@ class SettingsDialog(ThemedDialog):
             ],
         )
 
-        p2_r1 = _build_setting_row("預設歌詞格式", self.lyrics_style_combo)
-        p2_r2 = _build_setting_row("時間戳毫秒精度", self.ms_digits_combo)
-        p2_r_tr = _build_setting_row(
-            "包含雙語／翻譯歌詞",
-            self.include_translation_cb,
-            description="來源支援時附帶譯文",
-        )
-        p2_r3 = _build_setting_row("同步產生同名 .lrc 歌詞檔", self.export_sidecar_lrc_cb, is_last=True)
+        p2_r1 = _build_setting_row("預設格式", self.lyrics_style_combo)
+        p2_r2 = _build_setting_row("時間精度", self.ms_digits_combo)
+        p2_r_tr = _build_setting_row("附帶譯文", self.include_translation_cb)
+        p2_r3 = _build_setting_row("輸出 .lrc", self.export_sidecar_lrc_cb, is_last=True)
         p2_r4 = _build_setting_row(
-            "保留封面原圖不壓縮",
+            "保留原圖",
             self.preserve_cover_cb,
             description="超過 3.8 MB 可能影響部分播放器",
             is_last=True,
         )
         self._add_category(
             2,
-            "歌詞與封面",
+            "歌詞",
             "disc",
             pal.text,
             [
                 (
-                    "歌詞引擎",
+                    "歌詞格式",
                     [
-                        (p2_r1, "歌詞 格式 相容度 逐字 逐行 純文字"),
-                        (p2_r2, "毫秒 時間戳 精度"),
+                        (p2_r1, "歌詞 格式 逐字 逐行 純文字 LRC"),
+                        (p2_r2, "1.00 1.000 毫秒 時間戳 精度"),
                         (p2_r_tr, "雙語 翻譯 譯文 原文 歌詞"),
                         (p2_r3, "lrc 側載 外掛 同步 輸出"),
                     ],
@@ -487,10 +447,10 @@ class SettingsDialog(ThemedDialog):
             ],
         )
 
-        p3_r1 = _build_setting_row("主題", self.theme_combo)
-        p3_r2 = _build_setting_row("主題色", self.accent_swatch_row)
-        p3_r3 = _build_setting_row("依封面主色動態點綴", self.adaptive_accent_cb)
-        p3_r4 = _build_setting_row("介面字級", self.font_size_combo, is_last=True)
+        p3_r1 = _build_setting_row("介面主題", self.theme_combo)
+        p3_r2 = _build_setting_row("主題色彩", self.accent_swatch_row)
+        p3_r3 = _build_setting_row("封面取色", self.adaptive_accent_cb)
+        p3_r4 = _build_setting_row("文字大小", self.font_size_combo, is_last=True)
         self._add_category(
             3,
             "外觀",
@@ -498,25 +458,25 @@ class SettingsDialog(ThemedDialog):
             pal.text,
             [
                 (
-                    "主題與視覺",
+                    "主題視覺",
                     [
-                        (p3_r1, "主題 淺色 深色 system light dark oled nord 外觀"),
-                        (p3_r2, "主題色 點綴色 顏色 accent color default blue purple pink red orange green teal graphite 自訂"),
-                        (p3_r3, "封面 主色 點綴色 動態"),
-                        (p3_r4, "字級 字體 大小 標準 舒適"),
+                        (p3_r1, "主題 系統 淺色 深色 system light dark oled nord 外觀"),
+                        (p3_r2, "主題色 點綴色 顏色 預設 藍色 紫色 粉紅 紅色 橙色 綠色 青色 石墨 自訂"),
+                        (p3_r3, "封面 取色 主色 點綴色 動態"),
+                        (p3_r4, "文字 字級 字體 大小 標準 放大"),
                     ],
                 ),
             ],
         )
 
         shortcut_specs = [
-            ("搜尋", "Ctrl + F"),
-            ("收合側邊欄", "Ctrl + B"),
-            ("輸出 / 執行", "Ctrl + Enter"),
-            ("試聽 / 暫停", "Space"),
-            ("倒轉 / 快轉 10 秒", "← / →"),
-            ("切換分頁", "Ctrl + 1 / 2 / 3 / 4"),
-            ("設定", "Ctrl + ,"),
+            ("搜尋篩選", "Ctrl + F"),
+            ("收合側欄", "Ctrl + B"),
+            ("執行輸出", "Ctrl + Enter"),
+            ("播放暫停", "Space"),
+            ("快轉倒轉", "← / →"),
+            ("切換頁面", "Ctrl + 1 / 2 / 3 / 4"),
+            ("開啟設定", "Ctrl + ,"),
         ]
         sc_rows = []
         for i, (action, keys) in enumerate(shortcut_specs):
@@ -525,10 +485,10 @@ class SettingsDialog(ThemedDialog):
             sc_rows.append(_build_setting_row(action, badge, is_last=(i == len(shortcut_specs) - 1)))
         self._add_category(
             4,
-            "快捷鍵",
+            "熱鍵",
             "keyboard",
             pal.text,
-            [("鍵盤快捷鍵", [(r, f"{act} {k}") for r, (act, k) in zip(sc_rows, shortcut_specs)])],
+            [("鍵盤熱鍵", [(r, f"{act} {k}") for r, (act, k) in zip(sc_rows, shortcut_specs)])],
         )
 
         icon_preview = QLabel()
@@ -557,8 +517,10 @@ class SettingsDialog(ThemedDialog):
         p5_r2_hbox.addWidget(self.check_update_btn)
 
         p5_r1 = _build_setting_row(f"Music Toolbox v{APP_VERSION}", icon_preview)
-        p5_r2 = _build_setting_row("檢查最新版本", p5_r2_ctrl)
-        p5_r3 = _build_setting_row("啟動時自動檢查更新", self.check_update_startup_cb)
+        p5_r2 = _build_setting_row("版本檢查", p5_r2_ctrl)
+        p5_r3 = _build_setting_row("自動檢查", self.check_update_startup_cb)
+        p5_r4 = _build_setting_row("更新來源", self.github_repo_edit, is_last=True)
+
         self.cache_status_label = QLabel("")
         self.cache_status_label.setObjectName("SettingDesc")
         self.cache_status_label.setVisible(False)
@@ -575,27 +537,12 @@ class SettingsDialog(ThemedDialog):
         p5_cache_hbox.addWidget(self.cache_status_label)
         p5_cache_hbox.addWidget(self.clear_cache_btn)
 
-        p5_r4 = _build_setting_row(
-            "GitHub 更新來源",
-            self.github_repo_edit,
-            description="留空使用預設",
-        )
-        p5_r_cache = _build_setting_row(
-            "清理暫存與快取",
-            p5_cache_ctrl,
-            description="不影響設定與音檔",
-            is_last=False,
-        )
-        self.open_logs_btn = QPushButton("開啟日誌資料夾")
+        p5_r_cache = _build_setting_row("快取清理", p5_cache_ctrl)
+        self.open_logs_btn = QPushButton("開啟目錄")
         self.open_logs_btn.setAccessibleName("開啟應用程式日誌資料夾")
         self.open_logs_btn.clicked.connect(self._handle_open_logs_dir)
-        p5_r_logs = _build_setting_row("錯誤日誌", self.open_logs_btn, is_last=True)
-        p5_r5 = _build_setting_row(
-            "資料來源與授權",
-            QLabel("GPL-3.0"),
-            description="GD Studio API · LDDC · mutagen",
-            is_last=True,
-        )
+        p5_r_logs = _build_setting_row("診斷日誌", self.open_logs_btn)
+        p5_r5 = _build_setting_row("開源授權", QLabel("GPL-3.0"), is_last=True)
         self._add_category(
             5,
             "關於",
@@ -603,20 +550,20 @@ class SettingsDialog(ThemedDialog):
             pal.text,
             [
                 (
-                    "應用程式與更新",
+                    "版本更新",
                     [
                         (p5_r1, "版本 Music Toolbox about 關於"),
                         (p5_r2, "更新 update 檢查 下載 版本"),
                         (p5_r3, "自動 檢查 更新 啟動"),
                         (p5_r4, "GitHub repo 儲存庫 更新"),
-                        (p5_r_cache, "清理快取 清理暫存 清理 快取 暫存 cache 移除 空間"),
-                        (p5_r_logs, "日誌 log logs 診斷 錯誤 排錯 資料夾"),
                     ],
                 ),
                 (
-                    "授權資訊",
+                    "系統維護",
                     [
-                        (p5_r5, "授權 GPL-3.0 LDDC GD音樂台 MusicTag"),
+                        (p5_r_cache, "清理快取 清理暫存 清理 快取 暫存 cache 空間"),
+                        (p5_r_logs, "日誌 log logs 診斷 錯誤 排錯 目錄"),
+                        (p5_r5, "授權 GPL-3.0 LDDC GD音樂台 mutagen"),
                     ],
                 ),
             ],
@@ -642,7 +589,7 @@ class SettingsDialog(ThemedDialog):
         f_row.setSpacing(8)
         self.cancel_btn = QPushButton("取消")
         self.cancel_btn.clicked.connect(self.reject)
-        self.save_btn = QPushButton("儲存設定")
+        self.save_btn = QPushButton("儲存")
         self.save_btn.setObjectName("PrimaryButton")
         self.save_btn.setDefault(True)
         self.save_btn.clicked.connect(self.accept)
@@ -658,18 +605,6 @@ class SettingsDialog(ThemedDialog):
         self.accent_swatch_row.color_changed.connect(self._on_accent_swatch_changed)
         self.adaptive_accent_cb.toggled.connect(self._on_appearance_changed)
         self.font_size_combo.currentIndexChanged.connect(self._on_appearance_changed)
-
-    def _update_filename_preview(self, tmpl: str) -> None:
-        rel = format_output_relative_path(
-            tmpl,
-            title="群青",
-            artist="YOASOBI",
-            album="THE BOOK",
-            track_number="1",
-            year="2021",
-            ext=".flac",
-        )
-        self.filename_preview_label.setText(f"範例：{rel.as_posix()}")
 
     def _handle_check_updates(self) -> None:
         if self._check_updates_cb is None:
@@ -795,7 +730,8 @@ class SettingsDialog(ThemedDialog):
             vbox.addWidget(card_wrap)
             self._group_cards.append((card_wrap, row_widgets))
             for rw, kw in row_pairs:
-                self._searchable_rows.append((index, f"{title} {grp_title} {kw}".lower(), rw))
+                row_texts = " ".join(lbl.text() for lbl in rw.findChildren(QLabel))
+                self._searchable_rows.append((index, f"{title} {grp_title} {row_texts} {kw}".lower(), rw))
 
         vbox.addStretch(1)
         scroll.setWidget(container)
@@ -841,34 +777,6 @@ class SettingsDialog(ThemedDialog):
         if matched_pages and self.page_stack.currentIndex() not in matched_pages:
             self.select_category(min(matched_pages))
 
-    def _sync_gd_custom_summary(self) -> None:
-        mode = str(self.gd_source_mode_combo.currentData() or "auto")
-        if mode == "custom":
-            summary = format_gd_sources_summary(self._gd_custom_sources, compact=False)
-            self.gd_custom_sources_label.setText(f"目前自訂：{summary}")
-            self.gd_custom_sources_label.setVisible(True)
-        else:
-            self.gd_custom_sources_label.setText("")
-            self.gd_custom_sources_label.setVisible(False)
-
-    def _open_gd_custom_dialog(self) -> None:
-        cur_br = int(self.gd_quality_combo.currentData() or 999)
-        dlg = GDCustomSourceDialog(
-            self._gd_custom_sources,
-            cur_br,
-            self._pal,
-            parent=self,
-        )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._gd_custom_sources = dlg.selected_sources()
-            custom_idx = self.gd_source_mode_combo.findData("custom")
-            if custom_idx >= 0:
-                self.gd_source_mode_combo.setCurrentIndex(custom_idx)
-            q_idx = self.gd_quality_combo.findData(dlg.selected_br())
-            if q_idx >= 0:
-                self.gd_quality_combo.setCurrentIndex(q_idx)
-            self._sync_gd_custom_summary()
-
     def _on_gd_quality_changed(self, _index: int) -> None:
         br = int(self.gd_quality_combo.currentData() or 999)
         if br != 999 and self.strict_24bit_cb.isChecked():
@@ -896,13 +804,13 @@ class SettingsDialog(ThemedDialog):
     def result_settings(self) -> AppSettings:
         """Build updated AppSettings from current form inputs."""
         out_dir = self.output_dir_edit.text().strip() or self._base_settings.output_dir
-        style = self.lyrics_style_combo.currentData() or LyricsStyle.ENHANCED_LRC
+        style = self.lyrics_style_combo.currentData() or LyricsStyle.LINE_LRC
         ms_digits = int(self.ms_digits_combo.currentData() or 3)
         conflict = self.conflict_policy_combo.currentData() or FileConflictPolicy.OVERWRITE
         close_behavior = self.close_behavior_combo.currentData() or CloseBehavior.ASK
         theme_id = str(self.theme_combo.currentData() or "system")
         mode, preset = settings_from_theme_id(theme_id)
-        tmpl = self.filename_template_combo.currentText().strip() or "{artist} - {title}"
+        tmpl = self.filename_template_combo.currentText().strip() or "{title}"
         gd_source_mode = str(self.gd_source_mode_combo.currentData() or "auto")
         gd_audio_br = int(self.gd_quality_combo.currentData() or 999)
         gd_probe_mode = str(self.gd_probe_mode_combo.currentData() or "smart")
@@ -912,7 +820,6 @@ class SettingsDialog(ThemedDialog):
             output_dir=out_dir,
             strict_24bit_only=strict_24bit,
             gd_source_mode=gd_source_mode,
-            gd_custom_sources=list(self._gd_custom_sources),
             gd_audio_br=gd_audio_br,
             gd_probe_mode=gd_probe_mode,
             lyrics_style=style,
@@ -923,7 +830,6 @@ class SettingsDialog(ThemedDialog):
             preserve_original_cover=self.preserve_cover_cb.isChecked(),
             export_sidecar_lrc=self.export_sidecar_lrc_cb.isChecked(),
             filename_template=tmpl,
-            auto_open_output_on_complete=self.auto_open_output_cb.isChecked(),
             theme_mode=mode,
             adaptive_accent=self.adaptive_accent_cb.isChecked(),
             theme_preset=preset,
@@ -931,7 +837,6 @@ class SettingsDialog(ThemedDialog):
             ui_font_size=int(self.font_size_combo.currentData() or 12),
             file_conflict_policy=conflict,
             close_behavior=close_behavior,
-            minimize_to_tray=(close_behavior == CloseBehavior.MINIMIZE_TO_TRAY),
             notify_on_complete=self.notify_on_complete_cb.isChecked(),
             github_repo=self.github_repo_edit.text().strip(),
             check_update_on_startup=self.check_update_startup_cb.isChecked(),

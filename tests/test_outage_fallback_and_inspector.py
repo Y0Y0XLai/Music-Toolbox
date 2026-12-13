@@ -1,4 +1,4 @@
-"""Comprehensive tests for v0.4.1 resilience, auto-update migration, inspector redesign, scrollbars & per-tab retries."""
+"""Tests for service outage fast-fail, local LDDC fallback, lyric source cooldown, inspector controls, and transport player."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import httpx
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -25,7 +25,6 @@ from music_toolbox.gd_client import GDClient, GDServiceUnavailableError, RateLim
 from music_toolbox.image_ops import make_solid_image_bytes
 from music_toolbox.models import (
     AppSettings,
-    AudioQualityInfo,
     CloseBehavior,
     CoverArt,
     GDQueueItem,
@@ -63,7 +62,6 @@ def _make_minimal_wav(path: Path) -> None:
 def test_legacy_v1_auto_update_migration_enables_once_and_respects_v2_opt_out(tmp_path: Path) -> None:
     assert SETTINGS_SCHEMA_VERSION >= 2
 
-    # Legacy v1 payload from <= v0.2.4 with check_update_on_startup=False upgrades once to True
     cfg_path = tmp_path / "settings.json"
     cfg_path.write_text(
         json.dumps({"schema_version": 1, "check_update_on_startup": False}),
@@ -72,7 +70,6 @@ def test_legacy_v1_auto_update_migration_enables_once_and_respects_v2_opt_out(tm
     loaded = load_settings(path=cfg_path)
     assert loaded.check_update_on_startup is True
 
-    # Explicit opt-out saved at schema v2 is permanently respected on reload
     save_settings(AppSettings(output_dir=str(tmp_path / "out"), check_update_on_startup=False), path=cfg_path)
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert raw["schema_version"] == SETTINGS_SCHEMA_VERSION
@@ -80,7 +77,6 @@ def test_legacy_v1_auto_update_migration_enables_once_and_respects_v2_opt_out(tm
     reloaded = load_settings(path=cfg_path)
     assert reloaded.check_update_on_startup is False
 
-    # Direct migrate_settings_dict check
     v2_kept = migrate_settings_dict({"schema_version": 2, "check_update_on_startup": False})
     assert v2_kept["check_update_on_startup"] is False
 
@@ -130,13 +126,11 @@ def test_gd_outage_fast_fail_partial_source_rescue_and_queue_pause(monkeypatch) 
             assert "developer.mozilla.org" not in str(exc)
             assert "api.php" not in str(exc)
 
-        # joox retried once (2 calls), netease tried once (1 call), kuwo skipped by short-circuit!
         assert "kuwo" not in seen_sources
         assert len(seen_sources) == 3
         assert client2.get_service_health()[0] == "offline"
         assert any(st == "offline" for st, _ in health_events)
 
-        # Queue pauses after 2 consecutive outages leaving 3rd item untouched
         pipe = MusicPipeline(settings=AppSettings(), gd_client=client2)
         items = [
             GDQueueItem(track=GDTrack(id=str(i), name=f"Song {i}", artists=["A"], album="B", pic_id="", lyric_id="", source="netease"), candidates=[])
@@ -184,7 +178,6 @@ def test_local_fallback_loads_lddc_lyrics_and_embedded_cover_when_gd_fails(tmp_p
     client = GDClient(min_interval_sec=0.0, api_client=api, cdn_client=api)
     pipe = MusicPipeline(settings=AppSettings(output_dir=str(tmp_path / "out")), gd_client=client)
     try:
-        # Batch auto-match falls back to LDDC lyrics + embedded cover instead of failing when GD is 503
         bundle = pipe.prepare_local_file_auto(wav_path)
         assert bundle.local_audio_path == wav_path
         assert bundle.lyrics is not None
@@ -205,14 +198,12 @@ def test_lyric_source_cooldown_skips_broken_source_and_resets_on_force_refresh(m
         return []
 
     monkeypatch.setattr(lyr_svc, "search", fake_search)
-    # 2 consecutive QM exceptions trigger cooldown
     for _ in range(2):
         lyr_svc._search_and_fetch_source(
             lyr_svc.Source.QM, "Song", ["Artist"], "", None, LyricsStyle.LINE_LRC, 3, "Song", "Artist", ""
         )
     assert lyr_svc._is_lyric_source_cooled_down(lyr_svc.Source.QM) is True
 
-    # force_refresh resets cooldown cleanly
     lyr_svc.reset_lyric_source_health()
     assert lyr_svc._is_lyric_source_cooled_down(lyr_svc.Source.QM) is False
 
@@ -244,12 +235,11 @@ def test_inspector_redesign_scrollbars_progress_bars_settings_copy_and_tab_retri
         # 1. Inspector section divider sits between preview_bar and lyric controls
         assert win.preview_bar.y() < win.inspector_section_divider.y() < win.lyric_combo.y()
 
-        # 2. Redesigned lyrics control rows align flush on the right edge (refetch+save == offset_spin)
+        # 2. Tier-3 compact 28x28 icon-only lyrics buttons align flush on the right edge with lyric_offset_spin
         assert win.lyric_offset_spin.width() == 110
-        assert win.refetch_lyrics_btn.width() == 52
-        assert win.save_lyrics_btn.width() == 52
+        assert win.refetch_lyrics_btn.size() == QSize(28, 28)
+        assert win.save_lyrics_btn.size() == QSize(28, 28)
         assert abs(win.save_lyrics_btn.geometry().right() - win.lyric_offset_spin.geometry().right()) <= 1
-        assert abs(win.refetch_lyrics_btn.geometry().left() - win.lyric_offset_spin.geometry().left()) <= 1
 
         # 3. Mode switcher sits inside LyricsCard at top-right above preview/editor content
         assert win.lyrics_view.card_frame.isAncestorOf(win.lyrics_view.preview_btn)
@@ -295,18 +285,20 @@ def test_inspector_redesign_scrollbars_progress_bars_settings_copy_and_tab_retri
         assert hasattr(win, "batch_retry_failed_btn")
         assert hasattr(win, "queue_retry_failed_btn")
 
-        # 7. SettingsDialog removes redundant descriptions and uses SettingTitle/SettingDesc hierarchy
+        # 7. SettingsDialog removes redundant descriptions & filename example while keeping risk warning
         dlg = SettingsDialog(win.settings, parent=win)
         desc_texts = [lbl.text() for lbl in dlg.findChildren(type(win.status_label)) if lbl.objectName() == "SettingDesc"]
         assert "預設查詢 JOOX 與網易雲，亦可自訂其他音源" not in desc_texts
         assert "輸出音訊時一併儲存外掛 .lrc 檔" not in desc_texts
         assert "桌面音訊下載與標籤歌詞整合工具" not in desc_texts
+        assert not any("範例：" in t for t in desc_texts)
+        assert any("3.8 MB" in t for t in desc_texts)
         dlg.close()
     finally:
         win._quit_completely()
 
 
-def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_status_seps(tmp_path: Path, monkeypatch) -> None:
+def test_rounded_bars_transport_player_seek_guard_footer_progress_and_status_seps(tmp_path: Path, monkeypatch) -> None:
     app = _get_app()
     assert format_mmss_hundredths(0.0) == "00:00.00"
     assert format_mmss_hundredths(248.05) == "04:08.05"
@@ -335,7 +327,6 @@ def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_statu
         assert isinstance(win.preview_slider, RoundedSlider)
         assert isinstance(win.preview_volume_slider, RoundedSlider)
 
-        # Paint sanity across determinate & indeterminate states
         for val in (0, 1, 50, 100):
             win.progress_bar.setRange(0, 100)
             win.progress_bar.setValue(val)
@@ -348,7 +339,7 @@ def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_statu
         win.preview_slider.grab()
         win.preview_volume_slider.grab()
 
-        # 2. Progress bar + percentage sits inside inspector_footer to the left of export_btn, with status fallback in Queue mode
+        # 2. Progress bar + percentage sits inside inspector_footer to the left of export_btn
         assert win.inspector_footer.isAncestorOf(win.progress_bar)
         assert win.inspector_footer.isAncestorOf(win.progress_pct_label)
         win._sync_progress_widgets(42, 100)
@@ -365,7 +356,6 @@ def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_statu
         exp_left = win.export_btn.mapTo(win.inspector_footer, win.export_btn.rect().topLeft()).x()
         assert pbar_right < pct_right < exp_left
 
-        # Queue mode preserves right inspector; collapsing inspector falls back to status_progress_wrap
         win.set_mode("queue")
         app.processEvents()
         assert win.inspector_pane.isVisible() is True
@@ -395,24 +385,22 @@ def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_statu
         tot_left = win.preview_total_label.geometry().left()
         assert el_right <= sl_left and sl_right <= tot_left
 
-        # 4. Anti-bounce seek protection: stale poll after release cannot pull slider backward
+        # 4. Anti-bounce seek protection
         sought: list[float] = []
         monkeypatch.setattr(win.audio_player, "seek", lambda sec: sought.append(sec))
         win.audio_player._state = "playing"
         win._update_preview_source("https://example.com/a.flac", 200.0)
         win.audio_player._state = "playing"
         win._on_preview_slider_pressed()
-        win.preview_slider.setValue(600)  # 120.00s
+        win.preview_slider.setValue(600)
         win._on_preview_slider_moved(600)
         assert win.preview_elapsed_label.text() == "02:00.00"
         win._on_preview_slider_released()
         assert sought == [120.0]
         assert win.preview_slider.value() == 600
-        # Stale pre-seek position arrives from backend -> suppressed!
         win._on_preview_position_changed(15.0, 200.0)
         assert win.preview_slider.value() == 600
         assert win.preview_elapsed_label.text() == "02:00.00"
-        # Real position near target arrives -> clears lock and resumes tracking!
         win._on_preview_position_changed(120.4, 200.0)
         assert abs(win.preview_slider.value() - 602) <= 1
         assert win.preview_elapsed_label.text() == "02:00.40"
@@ -432,7 +420,7 @@ def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_statu
         win._step_preview_track(1, autoplay=True)
         assert loaded_ids == ["1"]
         assert win._autoplay_after_bundle_load is True
-        win._on_preview_playback_ended()  # album mode auto-advances to Track 2
+        win._on_preview_playback_ended()
         assert loaded_ids == ["1", "2"]
 
         win._cycle_preview_repeat()
@@ -444,7 +432,6 @@ def test_v041_rounded_bars_transport_player_seek_guard_footer_progress_and_statu
         win._on_preview_playback_ended()
         assert played_urls == ["https://example.com/a.flac"]
 
-        # 6. StatusBar vertical separators exist between status items
         visible_seps = [s for s in win._status_separators if s.isVisible()]
         assert len(visible_seps) >= 6
     finally:
@@ -455,7 +442,6 @@ def test_gd_retry_failure_preserves_offline_and_degraded_states(monkeypatch) -> 
     _get_app()
     monkeypatch.setattr(RateLimiter, "_sleep_cancellable", staticmethod(lambda _d, _c=None: None))
 
-    # 1. Repeated timeout / 503 failure keeps offline status and re-emits health notifications
     events: list[tuple[str, str]] = []
 
     def timeout_handler(request: httpx.Request) -> httpx.Response:
@@ -472,13 +458,11 @@ def test_gd_retry_failure_preserves_offline_and_degraded_states(monkeypatch) -> 
             pass
         assert client.get_service_health()[0] == "offline"
 
-        # clear_retry_cooldowns must NOT reset visible health to "ok"
         events.clear()
         client.clear_retry_cooldowns()
         assert client.get_service_health()[0] == "offline"
         assert events == []
 
-        # Retrying check_connection while still timing out MUST return False and keep/re-notify "offline"
         ok, msg = client.check_connection()
         assert ok is False
         assert "逾時" in msg
@@ -487,7 +471,6 @@ def test_gd_retry_failure_preserves_offline_and_degraded_states(monkeypatch) -> 
     finally:
         client.close()
 
-    # 2. ApiQuotaCapsule displays explicit "部分異常" on degraded and "重測中..." while checking
     cap = ApiQuotaCapsule()
     cap.set_service_health("degraded", "joox 異常")
     assert cap.visual_state == "degraded"

@@ -2,24 +2,32 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from .audio_probe import parse_filename_query, read_local_audio_info
+from .config import TEMP_RATE_LIMIT_NAME, get_temp_path
 from .duplicate_guard import build_local_search_query
 from .formatting import SpeedTracker
 from .gd_client import DownloadCancelledError, GDClient, GDServiceUnavailableError
 from .io_utils import atomic_write_text
 from .lyrics_service import fetch_best_lyrics
-from .matcher import is_same_song, score_gd_candidate, select_best_audio_candidate
+from .matcher import (
+    is_same_song,
+    score_gd_candidate,
+    select_best_audio_candidate,
+    source_quality_priority,
+    strip_benign_edition,
+)
 from .models import (
     GD_VALID_BRS,
     AppSettings,
@@ -31,13 +39,15 @@ from .models import (
     LyricResult,
     TrackBundle,
     gd_quality_label,
-    normalize_gd_source_id,
 )
 from .tagger import embed_all_metadata, extract_embedded_cover, sanitize_filename
 
 SUPPORTED_AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".wav", ".ogg", ".opus"}
 
+DEFAULT_FILENAME_TEMPLATE = "{title}"
+
 FILENAME_TEMPLATE_PRESETS: tuple[tuple[str, str], ...] = (
+    ("{title}", "歌名"),
     ("{artist} - {title}", "歌手 - 歌名"),
     ("{title} - {artist}", "歌名 - 歌手"),
     ("{artist}/{album}/{title}", "歌手 / 專輯 / 歌名"),
@@ -66,7 +76,7 @@ def format_output_relative_path(
     fallback_stem: str = "output",
 ) -> Path:
     """Render a safe relative output path (supporting `/` folders) from metadata and template tokens."""
-    tmpl = (template or "").strip() or "{artist} - {title}"
+    tmpl = (template or "").strip() or DEFAULT_FILENAME_TEMPLATE
     replacements = {
         "artist": artist.strip(),
         "title": title.strip(),
@@ -177,7 +187,7 @@ class MusicPipeline:
         self.settings = settings or AppSettings()
         self.gd_client = gd_client or GDClient(
             min_interval_sec=self.settings.gd_min_interval_sec,
-            rate_limit_state_path=Path(tempfile.gettempdir()) / "music_toolbox_rate_limit.json",
+            rate_limit_state_path=get_temp_path(TEMP_RATE_LIMIT_NAME),
         )
         self._bundle_cache_lock = threading.Lock()
         self._bundle_cache: OrderedDict[tuple[object, ...], tuple[float, TrackBundle]] = OrderedDict()
@@ -237,24 +247,12 @@ class MusicPipeline:
     def resolve_search_sources(
         self,
         source_mode: str = "auto",
-        custom_sources: Sequence[str] | None = None,
     ) -> list[str]:
-        """Expand a toolbar/settings source mode into a deduplicated list of GD API source IDs."""
+        """Expand a toolbar/settings source mode into an ordered list of GD API source IDs."""
         mode = str(source_mode or "auto").strip().lower()
-        if mode == "auto":
-            return list(self.gd_client.SUPPORTED_SOURCES)
-        if mode == "custom":
-            raw_list = custom_sources if custom_sources is not None else self.settings.gd_custom_sources
-            clean: list[str] = []
-            seen: set[str] = set()
-            for item in raw_list:
-                sid = normalize_gd_source_id(item)
-                if sid and sid not in seen:
-                    seen.add(sid)
-                    clean.append(sid)
-            return clean or list(self.gd_client.SUPPORTED_SOURCES)
-        sid = normalize_gd_source_id(mode)
-        return [sid] if sid else list(self.gd_client.SUPPORTED_SOURCES)
+        if mode in ("joox", "netease"):
+            return [mode]
+        return list(self.gd_client.SUPPORTED_SOURCES)
 
     def search_gd(
         self,
@@ -263,12 +261,11 @@ class MusicPipeline:
         expected_artist: str | None = None,
         expected_title: str | None = None,
         *,
-        custom_sources: Sequence[str] | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> list[GDTrack]:
-        """Search GD Studio public API across default, single, or custom sources and rank matches."""
-        sources = self.resolve_search_sources(source_mode, custom_sources=custom_sources)
+        """Search GD Studio public API across default or single source and rank matches."""
+        sources = self.resolve_search_sources(source_mode)
         if len(sources) > 1:
             if tuple(sources) == tuple(self.gd_client.SUPPORTED_SOURCES):
                 return self.gd_client.search_both(
@@ -309,6 +306,358 @@ class MusicPipeline:
         tracks.sort(key=lambda t: (-t.match_score, 1 if t.is_variant_penalized else 0))
         return tracks
 
+    def _bundle_cache_key(
+        self,
+        cfg: AppSettings,
+        eff_probe: str,
+        selected: GDTrack,
+    ) -> tuple[object, ...]:
+        return (
+            cfg.gd_audio_br,
+            cfg.effective_strict_24bit,
+            eff_probe,
+            selected.source,
+            selected.id,
+            cfg.lyrics_style.value,
+            cfg.lrc_ms_digits,
+            cfg.include_translation_lyrics,
+        )
+
+    def update_cached_bundle(
+        self,
+        anchor_track: GDTrack,
+        bundle: TrackBundle,
+        *,
+        probe_mode: str | None = None,
+    ) -> None:
+        """Refresh the 15-minute bundle cache after background progressive probing upgrades quality."""
+        best = bundle.selected_track
+        if not best.audio_url or best.quality is None:
+            return
+        cfg = replace(self.settings)
+        if cfg.effective_strict_24bit and not best.quality.is_24bit_lossless:
+            return
+        eff_probe = str(probe_mode if probe_mode is not None else cfg.gd_probe_mode).strip().lower()
+        if eff_probe not in ("smart", "all", "selected_only"):
+            eff_probe = "smart"
+        self._bundle_cache_set(self._bundle_cache_key(cfg, eff_probe, anchor_track), bundle)
+        if (best.source, best.id) != (anchor_track.source, anchor_track.id):
+            self._bundle_cache_set(self._bundle_cache_key(cfg, eff_probe, best), bundle)
+
+    def _safe_probe_track(
+        self,
+        target: GDTrack,
+        *,
+        br: int,
+        allow_downgrade: bool = True,
+        reserve_slots: int = 0,
+        max_rate_limit_retries: int | None = None,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+    ) -> tuple[GDTrack, bool]:
+        """Probe one track safely, propagating cancellation and reporting whether a transient error occurred."""
+        import httpx
+
+        probe_fn = self.gd_client.probe_track_audio
+        is_native = getattr(probe_fn, "__func__", None) is GDClient.probe_track_audio
+        kwargs: dict[str, Any] = {
+            "br": br,
+            "cancel_event": cancel_event,
+            "wait_cb": wait_cb,
+        }
+        if is_native:
+            if not allow_downgrade:
+                kwargs["allow_downgrade"] = False
+            if reserve_slots > 0:
+                kwargs["reserve_slots"] = reserve_slots
+            if max_rate_limit_retries is not None:
+                kwargs["max_rate_limit_retries"] = max_rate_limit_retries
+
+        try:
+            probed = probe_fn(target, **kwargs)
+            had_transient = (
+                bool(self.gd_client.last_probe_had_transient_error())
+                if hasattr(self.gd_client, "last_probe_had_transient_error")
+                else False
+            )
+            return probed, had_transient
+        except DownloadCancelledError:
+            raise
+        except (httpx.HTTPError, GDServiceUnavailableError):
+            return replace(target, audio_url="", quality=None), True
+        except ValueError:
+            return replace(target, audio_url="", quality=None), False
+
+    @staticmethod
+    def _collect_same_song_probe_targets(
+        selected: GDTrack,
+        all_candidates: Sequence[GDTrack],
+        *,
+        exclude_keys: set[tuple[str, str]] | None = None,
+        max_per_source: int = 2,
+    ) -> list[GDTrack]:
+        """Collect same-song counterparts (cross-source first, then alternate editions on same source)."""
+        excluded = set(exclude_keys) if exclude_keys is not None else set()
+        excluded.add((selected.source, selected.id))
+
+        by_source: dict[str, list[GDTrack]] = {}
+        seen_keys: set[tuple[str, str]] = set(excluded)
+        for cand in all_candidates:
+            key = (cand.source, cand.id)
+            if key in seen_keys:
+                continue
+            if not is_same_song(selected, cand):
+                continue
+            seen_keys.add(key)
+            by_source.setdefault(cand.source, []).append(cand)
+
+        if not by_source:
+            return []
+
+        cap = max(1, int(max_per_source))
+        for src, items in by_source.items():
+            items.sort(key=lambda t: (1 if t.is_variant_penalized else 0, -t.match_score))
+            by_source[src] = items[:cap]
+
+        # Prioritize counterpart sources (ordered by hi-res priority) ahead of alternate releases on selected.source
+        other_sources = sorted(
+            (s for s in by_source if s != selected.source),
+            key=lambda s: (-source_quality_priority(s), s),
+        )
+        source_order = other_sources + ([selected.source] if selected.source in by_source else [])
+
+        ordered: list[GDTrack] = []
+        for depth in range(cap):
+            for src in source_order:
+                bucket = by_source[src]
+                if depth < len(bucket):
+                    ordered.append(bucket[depth])
+        return ordered
+
+    def _missing_rescue_sources(
+        self,
+        selected: GDTrack,
+        all_candidates: Sequence[GDTrack],
+    ) -> list[str]:
+        """Return configured counterpart sources absent from same-song candidates (for playlists/albums/imports)."""
+        configured = self.resolve_search_sources(self.settings.gd_source_mode)
+        present = {selected.source}
+        for cand in all_candidates:
+            if cand.source in present:
+                continue
+            if is_same_song(selected, cand):
+                present.add(cand.source)
+        missing = [s for s in configured if s not in present]
+        missing.sort(key=lambda s: (-source_quality_priority(s), s))
+        return missing[:2]
+
+    def _rescue_counterpart_sources(
+        self,
+        selected: GDTrack,
+        existing_candidates: Sequence[GDTrack],
+        *,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+        reserve_slots: int = 0,
+        max_rate_limit_retries: int | None = None,
+        skip_cooled_sources: bool = False,
+    ) -> tuple[list[GDTrack], bool]:
+        """Actively search missing counterpart source(s) by 'artist title' when candidate pool is single-sourced."""
+        import httpx
+
+        missing = self._missing_rescue_sources(selected, existing_candidates)
+        if not missing:
+            return [], False
+        core_title = strip_benign_edition(selected.name) or selected.name.strip()
+        if not core_title:
+            return [], False
+        primary_artist = selected.artists[0].strip() if selected.artists else ""
+        query = f"{primary_artist} {core_title}".strip()
+
+        rescued: list[GDTrack] = []
+        seen_keys: set[tuple[str, str]] = {(c.source, c.id) for c in existing_candidates}
+        seen_keys.add((selected.source, selected.id))
+        had_transient = False
+
+        search_fn = self.gd_client.search
+        is_native = getattr(search_fn, "__func__", None) is GDClient.search
+
+        for src in missing:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+            if (
+                skip_cooled_sources
+                and hasattr(self.gd_client, "_is_source_cooled_down")
+                and self.gd_client._is_source_cooled_down(src)
+            ):
+                continue
+            search_kwargs: dict[str, Any] = {
+                "source": src,
+                "count": 6,
+                "page": 1,
+                "cancel_event": cancel_event,
+                "wait_cb": wait_cb,
+            }
+            if is_native:
+                if reserve_slots > 0:
+                    search_kwargs["reserve_slots"] = reserve_slots
+                if max_rate_limit_retries is not None:
+                    search_kwargs["max_rate_limit_retries"] = max_rate_limit_retries
+            try:
+                hits = search_fn(query, **search_kwargs)
+            except DownloadCancelledError:
+                raise
+            except (httpx.HTTPError, GDServiceUnavailableError):
+                had_transient = True
+                if reserve_slots > 0:
+                    break
+                continue
+            except Exception:
+                continue
+
+            matched: list[GDTrack] = []
+            for cand in hits:
+                key = (cand.source, cand.id)
+                if key in seen_keys:
+                    continue
+                if not is_same_song(selected, cand):
+                    continue
+                score, penalized = score_gd_candidate(
+                    query,
+                    cand,
+                    expected_artist=primary_artist or None,
+                    expected_title=core_title,
+                )
+                cand.match_score = score
+                cand.is_variant_penalized = penalized
+                if penalized and not selected.is_variant_penalized:
+                    continue
+                seen_keys.add(key)
+                matched.append(cand)
+            matched.sort(key=lambda t: (1 if t.is_variant_penalized else 0, -t.match_score))
+            rescued.extend(matched[:2])
+
+        return rescued, had_transient
+
+    def has_progressive_probe_work(
+        self,
+        bundle: TrackBundle,
+        all_candidates: Sequence[GDTrack],
+    ) -> bool:
+        """Fast in-memory check whether Layer-1 background progressive quality probing has work to do."""
+        if bundle.local_audio_path is not None:
+            return False
+        cfg = self.settings
+        mode = str(cfg.gd_probe_mode or "smart").strip().lower()
+        if mode == "selected_only":
+            return False
+        br = cfg.gd_audio_br if cfg.gd_audio_br in GD_VALID_BRS else 999
+        if br != 999 and mode != "all":
+            return False
+
+        anchor = bundle.selected_track
+        probed_keys = {(c.source, c.id) for c in bundle.probed_counterparts}
+        probed_keys.add((anchor.source, anchor.id))
+        if self._collect_same_song_probe_targets(anchor, all_candidates, exclude_keys=probed_keys, max_per_source=2):
+            return True
+        if br == 999 and self._missing_rescue_sources(anchor, all_candidates):
+            return True
+        return False
+
+    def probe_same_song_progressive(
+        self,
+        bundle: TrackBundle,
+        all_candidates: Sequence[GDTrack],
+        *,
+        item_cb: Callable[[int, Any], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        reserve_slots: int = 3,
+    ) -> tuple[list[GDTrack], bool]:
+        """Layer-1 background progressive probe for same-song editions & cross-source rescue under quota reserve."""
+        if bundle.local_audio_path is not None:
+            return [], False
+        cfg = replace(self.settings)
+        mode = str(cfg.gd_probe_mode or "smart").strip().lower()
+        if mode == "selected_only":
+            return [], False
+        br = cfg.gd_audio_br if cfg.gd_audio_br in GD_VALID_BRS else 999
+        if br != 999 and mode != "all":
+            return [], False
+
+        anchor = bundle.selected_track
+        probed_keys = {(c.source, c.id) for c in bundle.probed_counterparts}
+        probed_keys.add((anchor.source, anchor.id))
+        newly_probed: list[GDTrack] = []
+        had_transient = False
+        emit_idx = 0
+
+        # Step 1: Probe remaining same-song candidates in current list (cross-source + alternate releases on same source)
+        targets = self._collect_same_song_probe_targets(
+            anchor,
+            all_candidates,
+            exclude_keys=probed_keys,
+            max_per_source=2,
+        )
+        for cand in targets:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+            probed, transient = self._safe_probe_track(
+                cand,
+                br=br,
+                allow_downgrade=False,
+                reserve_slots=reserve_slots,
+                max_rate_limit_retries=1,
+                cancel_event=cancel_event,
+            )
+            if transient:
+                had_transient = True
+                break
+            probed_keys.add((probed.source, probed.id))
+            if not probed.audio_url or is_same_song(anchor, probed):
+                newly_probed.append(probed)
+                if item_cb is not None:
+                    item_cb(emit_idx, (probed, False))
+                    emit_idx += 1
+
+        # Step 2 (P1): Cross-source rescue when candidate pool lacks a configured counterpart source (playlists/albums/JSON)
+        if not had_transient and br == 999:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+            rescued_cands, rescue_transient = self._rescue_counterpart_sources(
+                anchor,
+                all_candidates,
+                cancel_event=cancel_event,
+                reserve_slots=reserve_slots,
+                max_rate_limit_retries=1,
+                skip_cooled_sources=True,
+            )
+            if rescue_transient:
+                had_transient = True
+            for rc in rescued_cands:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelledError("已取消")
+                if (rc.source, rc.id) in probed_keys:
+                    continue
+                probed, transient = self._safe_probe_track(
+                    rc,
+                    br=br,
+                    allow_downgrade=False,
+                    reserve_slots=reserve_slots,
+                    max_rate_limit_retries=1,
+                    cancel_event=cancel_event,
+                )
+                if transient:
+                    had_transient = True
+                    break
+                probed_keys.add((probed.source, probed.id))
+                if probed.audio_url and probed.quality is not None and is_same_song(anchor, probed):
+                    newly_probed.append(probed)
+                    if item_cb is not None:
+                        item_cb(emit_idx, (probed, True))
+                        emit_idx += 1
+
+        return newly_probed, had_transient
+
     def resolve_best_version(
         self,
         selected: GDTrack,
@@ -317,56 +666,128 @@ class MusicPipeline:
         *,
         target_br: int | None = None,
         probe_mode: str | None = None,
+        allow_cross_source_rescue: bool | None = None,
+        out_meta: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> tuple[GDTrack, list[GDTrack], str]:
-        """Probe selected track and optionally counterparts according to `probe_mode` (`smart` / `all` / `selected_only`)."""
+        """Probe selected track and counterparts (including same-source editions and optional cross-source rescue)."""
         br = target_br if target_br in GD_VALID_BRS else (
             self.settings.gd_audio_br if self.settings.gd_audio_br in GD_VALID_BRS else 999
         )
         effective_strict = bool(strict_24bit and br == 999)
         raw_mode = str(probe_mode if probe_mode is not None else self.settings.gd_probe_mode).strip().lower()
         mode = raw_mode if raw_mode in ("smart", "all", "selected_only") else "smart"
+        allow_downgrade = not effective_strict
+        had_transient = False
+        rescued_tracks: list[GDTrack] = []
 
-        def _safe_probe(target: GDTrack) -> GDTrack:
-            import httpx
-
-            try:
-                return self.gd_client.probe_track_audio(
-                    target,
-                    br=br,
-                    cancel_event=cancel_event,
-                    wait_cb=wait_cb,
-                )
-            except DownloadCancelledError:
-                raise
-            except (httpx.HTTPError, ValueError, GDServiceUnavailableError):
-                return replace(target, audio_url="", quality=None)
-
-        probed_selected = _safe_probe(selected)
+        probed_selected, sel_transient = self._safe_probe_track(
+            selected,
+            br=br,
+            allow_downgrade=allow_downgrade,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
+        had_transient = had_transient or sel_transient
         probed_list: list[GDTrack] = [probed_selected]
+        probed_keys: set[tuple[str, str]] = {(selected.source, selected.id)}
 
+        configured_sources = self.resolve_search_sources(self.settings.gd_source_mode)
+        source_mismatch = bool(configured_sources and selected.source not in configured_sources)
         selected_hit = bool(
-            probed_selected.audio_url
+            not source_mismatch
+            and probed_selected.audio_url
             and probed_selected.quality is not None
             and probed_selected.quality.downgraded_from_br is None
             and (not effective_strict or probed_selected.quality.is_24bit_lossless)
         )
-        should_probe_counterparts = (mode == "all") or (mode == "smart" and not selected_hit)
+        force_queue_rescue = bool(
+            allow_cross_source_rescue
+            and mode != "selected_only"
+            and (source_mismatch or (br == 999 and not (probed_selected.quality and probed_selected.quality.is_24bit_lossless)))
+            and self._missing_rescue_sources(selected, all_candidates)
+        )
+        should_probe_counterparts = (mode == "all") or (mode == "smart" and not selected_hit) or force_queue_rescue
+
+        def _has_verified_24bit() -> bool:
+            return any(
+                c.audio_url and c.quality is not None and c.quality.is_24bit_lossless
+                for c in probed_list
+            )
+
+        def _has_clean_target_hit() -> bool:
+            return any(
+                c.audio_url
+                and c.quality is not None
+                and c.quality.downgraded_from_br is None
+                and (not effective_strict or c.quality.is_24bit_lossless)
+                for c in probed_list
+            )
 
         if should_probe_counterparts:
-            seen_sources = {selected.source}
-            for cand in all_candidates:
+            targets = self._collect_same_song_probe_targets(
+                selected,
+                all_candidates,
+                exclude_keys=probed_keys,
+                max_per_source=2,
+            )
+            for cand in targets:
                 if cancel_event is not None and cancel_event.is_set():
                     raise DownloadCancelledError("已取消")
-                if cand.source in seen_sources:
-                    continue
-                if not is_same_song(selected, cand):
-                    continue
-                probed_cand = _safe_probe(cand)
+                probed_cand, cand_transient = self._safe_probe_track(
+                    cand,
+                    br=br,
+                    allow_downgrade=allow_downgrade,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
+                had_transient = had_transient or cand_transient
+                probed_keys.add((cand.source, cand.id))
                 if probed_cand.audio_url and is_same_song(probed_selected, probed_cand):
                     probed_list.append(probed_cand)
-                    seen_sources.add(cand.source)
+                    if mode == "smart":
+                        if effective_strict and _has_verified_24bit():
+                            break
+                        if not effective_strict and _has_clean_target_hit():
+                            break
+
+            do_rescue = (
+                (mode != "selected_only" and (source_mismatch or (br == 999 and (effective_strict or mode == "all"))))
+                if allow_cross_source_rescue is None
+                else bool(allow_cross_source_rescue and mode != "selected_only" and (source_mismatch or br == 999))
+            )
+            if do_rescue and (mode == "all" or source_mismatch or not _has_verified_24bit()):
+                rescued_cands, rescue_transient = self._rescue_counterpart_sources(
+                    selected,
+                    all_candidates,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
+                had_transient = had_transient or rescue_transient
+                for rc in rescued_cands:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadCancelledError("已取消")
+                    if (rc.source, rc.id) in probed_keys:
+                        continue
+                    probed_rc, rc_transient = self._safe_probe_track(
+                        rc,
+                        br=br,
+                        allow_downgrade=allow_downgrade,
+                        cancel_event=cancel_event,
+                        wait_cb=wait_cb,
+                    )
+                    had_transient = had_transient or rc_transient
+                    probed_keys.add((rc.source, rc.id))
+                    if probed_rc.audio_url and is_same_song(probed_selected, probed_rc):
+                        probed_list.append(probed_rc)
+                        rescued_tracks.append(probed_rc)
+                        if mode == "smart" and effective_strict and _has_verified_24bit():
+                            break
+
+        if out_meta is not None:
+            out_meta["had_transient_error"] = had_transient
+            out_meta["rescued_tracks"] = rescued_tracks
 
         best = select_best_audio_candidate(probed_list, strict_24bit=effective_strict)
         if best is None:
@@ -432,22 +853,14 @@ class MusicPipeline:
         *,
         force_refresh: bool = False,
         probe_mode: str | None = None,
+        cross_source_rescue: bool | None = None,
     ) -> TrackBundle:
         """Resolve best GD audio version, high-res cover, and LDDC verbatim original lyrics with 15m caching."""
         cfg = replace(self.settings)
         eff_probe = str(probe_mode if probe_mode is not None else cfg.gd_probe_mode).strip().lower()
         if eff_probe not in ("smart", "all", "selected_only"):
             eff_probe = "smart"
-        bundle_key = (
-            cfg.gd_audio_br,
-            cfg.effective_strict_24bit,
-            eff_probe,
-            selected.source,
-            selected.id,
-            cfg.lyrics_style.value,
-            cfg.lrc_ms_digits,
-            cfg.include_translation_lyrics,
-        )
+        bundle_key = self._bundle_cache_key(cfg, eff_probe, selected)
         if not force_refresh:
             cached_bundle = self._bundle_cache_get(bundle_key)
             if cached_bundle is not None:
@@ -455,45 +868,51 @@ class MusicPipeline:
 
         if status_cb:
             status_cb("正在探測音質與串流...")
+        resolve_meta: dict[str, Any] = {}
         best_track, counterparts, note = self.resolve_best_version(
             selected,
             all_candidates,
             strict_24bit=cfg.effective_strict_24bit,
             target_br=cfg.gd_audio_br,
             probe_mode=eff_probe,
+            allow_cross_source_rescue=cross_source_rescue,
+            out_meta=resolve_meta,
             cancel_event=cancel_event,
             wait_cb=wait_cb,
         )
 
         if status_cb:
-            status_cb("正在取得高解析封面...")
-        cover_candidates = self.gd_client.fetch_cover_candidates(
-            best_track,
-            counterparts,
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
-        cover = cover_candidates[0] if cover_candidates else None
-
-        if status_cb:
-            status_cb("正在抓取逐字原文歌詞...")
+            status_cb("正在取得封面與逐字歌詞...")
         duration_sec = best_track.quality.duration_sec if best_track.quality else None
-        best_lyric, lyric_candidates = fetch_best_lyrics(
-            title=best_track.name,
-            artists=best_track.artists,
-            album=best_track.album,
-            duration_sec=duration_sec,
-            style=cfg.lyrics_style,
-            ms_digits=cfg.lrc_ms_digits,
-            gd_fallback_fn=self._gd_lyric_fallback_factory(
+        gd_fallback = self._gd_lyric_fallback_factory(
+            best_track,
+            selected,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cov_fut = pool.submit(
+                self.gd_client.fetch_cover_candidates,
                 best_track,
-                selected,
+                counterparts,
                 cancel_event=cancel_event,
                 wait_cb=wait_cb,
-            ),
-            cancel_event=cancel_event,
-            include_translation=cfg.include_translation_lyrics,
-        )
+            )
+            lyr_fut = pool.submit(
+                fetch_best_lyrics,
+                title=best_track.name,
+                artists=best_track.artists,
+                album=best_track.album,
+                duration_sec=duration_sec,
+                style=cfg.lyrics_style,
+                ms_digits=cfg.lrc_ms_digits,
+                gd_fallback_fn=gd_fallback,
+                cancel_event=cancel_event,
+                include_translation=cfg.include_translation_lyrics,
+            )
+            cover_candidates = cov_fut.result()
+            best_lyric, lyric_candidates = lyr_fut.result()
+        cover = cover_candidates[0] if cover_candidates else None
 
         result = TrackBundle(
             selected_track=best_track,
@@ -504,7 +923,14 @@ class MusicPipeline:
             lyric_candidates=lyric_candidates,
             selection_note=note,
         )
-        if best_track.audio_url and best_track.quality is not None:
+        # Never lock transient probe failures or unmet strict-24bit results into the 15-minute cache
+        cacheable = (
+            bool(best_track.audio_url)
+            and best_track.quality is not None
+            and not resolve_meta.get("had_transient_error")
+            and (not cfg.effective_strict_24bit or best_track.quality.is_24bit_lossless)
+        )
+        if cacheable:
             self._bundle_cache_set(bundle_key, result)
         return result
 
@@ -515,48 +941,56 @@ class MusicPipeline:
         status_cb: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
+        *,
+        pre_read_info: tuple[Any, dict[str, str]] | None = None,
     ) -> TrackBundle:
-        """Read local audio technical specs and fetch GD metadata/cover + LDDC verbatim lyrics."""
+        """Read local audio technical specs and fetch GD metadata/cover + LDDC verbatim lyrics concurrently."""
         cfg = replace(self.settings)
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("已取消")
-        if status_cb:
-            status_cb("正在讀取本地音訊資訊...")
-        local_quality, existing_meta = read_local_audio_info(local_path)
+        if pre_read_info is not None:
+            local_quality, existing_meta = pre_read_info
+        else:
+            if status_cb:
+                status_cb("正在讀取本地音訊資訊...")
+            local_quality, existing_meta = read_local_audio_info(local_path)
 
         if status_cb:
-            status_cb("正在取得高解析封面...")
-        cover_candidates = self.gd_client.fetch_cover_candidates(
+            status_cb("正在取得封面與逐字歌詞...")
+        title = selected.name or existing_meta.get("title", "")
+        artists = selected.artists or ([existing_meta["artist"]] if existing_meta.get("artist") else [])
+        album = selected.album or existing_meta.get("album", "")
+        gd_fallback = self._gd_lyric_fallback_factory(
             selected,
-            (),
             cancel_event=cancel_event,
             wait_cb=wait_cb,
         )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cov_fut = pool.submit(
+                self.gd_client.fetch_cover_candidates,
+                selected,
+                (),
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
+            )
+            lyr_fut = pool.submit(
+                fetch_best_lyrics,
+                title=title,
+                artists=artists,
+                album=album,
+                duration_sec=local_quality.duration_sec,
+                style=cfg.lyrics_style,
+                ms_digits=cfg.lrc_ms_digits,
+                gd_fallback_fn=gd_fallback,
+                cancel_event=cancel_event,
+                include_translation=cfg.include_translation_lyrics,
+            )
+            cover_candidates = cov_fut.result()
+            best_lyric, lyric_candidates = lyr_fut.result()
         embedded_cover = extract_embedded_cover(local_path)
         if embedded_cover is not None and all(c.data != embedded_cover.data for c in cover_candidates):
             cover_candidates.append(embedded_cover)
         cover = cover_candidates[0] if cover_candidates else None
-
-        if status_cb:
-            status_cb("正在抓取逐字原文歌詞...")
-        title = selected.name or existing_meta.get("title", "")
-        artists = selected.artists or ([existing_meta["artist"]] if existing_meta.get("artist") else [])
-        album = selected.album or existing_meta.get("album", "")
-        best_lyric, lyric_candidates = fetch_best_lyrics(
-            title=title,
-            artists=artists,
-            album=album,
-            duration_sec=local_quality.duration_sec,
-            style=cfg.lyrics_style,
-            ms_digits=cfg.lrc_ms_digits,
-            gd_fallback_fn=self._gd_lyric_fallback_factory(
-                selected,
-                cancel_event=cancel_event,
-                wait_cb=wait_cb,
-            ),
-            cancel_event=cancel_event,
-            include_translation=cfg.include_translation_lyrics,
-        )
 
         return TrackBundle(
             selected_track=selected,
@@ -653,8 +1087,10 @@ class MusicPipeline:
     ) -> TrackBundle:
         """Auto-search GD prioritizing clean embedded tags, falling back to local+LDDC lyrics if GD is unavailable."""
         existing_meta: dict[str, str] = {}
+        pre_info: tuple[Any, dict[str, str]] | None = None
         try:
-            _, existing_meta = read_local_audio_info(local_path)
+            q_info, existing_meta = read_local_audio_info(local_path)
+            pre_info = (q_info, existing_meta)
         except Exception:
             existing_meta = {}
         query, exp_artist, exp_title, _origin = build_local_search_query(
@@ -673,14 +1109,25 @@ class MusicPipeline:
         if status_cb:
             status_cb(f"正在搜尋 GD：{local_path.name}")
         try:
-            cands = self.gd_client.search_fast_for_local(
-                query,
-                count=8,
-                expected_artist=exp_artist,
-                expected_title=exp_title,
-                cancel_event=cancel_event,
-                wait_cb=wait_cb,
-            )
+            src_mode = str(self.settings.gd_source_mode or "auto").strip().lower()
+            if src_mode == "auto":
+                cands = self.gd_client.search_fast_for_local(
+                    query,
+                    count=8,
+                    expected_artist=exp_artist,
+                    expected_title=exp_title,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
+            else:
+                cands = self.search_gd(
+                    query,
+                    source_mode=src_mode,
+                    expected_artist=exp_artist,
+                    expected_title=exp_title,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
         except GDServiceUnavailableError as exc:
             fallback = self.prepare_local_fallback_bundle(
                 local_path,
@@ -697,12 +1144,17 @@ class MusicPipeline:
         if not cands or cands[0].match_score < 45.0:
             raise ValueError(f"找不到足夠匹配的歌曲 ({local_path.name})")
 
+        prep_local_kw: dict[str, Any] = {
+            "status_cb": status_cb,
+            "cancel_event": cancel_event,
+            "wait_cb": wait_cb,
+        }
+        if pre_info is not None and getattr(self.prepare_local_bundle, "__func__", None) is MusicPipeline.prepare_local_bundle:
+            prep_local_kw["pre_read_info"] = pre_info
         return self.prepare_local_bundle(
             local_path,
             cands[0],
-            status_cb=status_cb,
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
+            **prep_local_kw,
         )
 
     def prepare_local_file_with_query(
@@ -737,9 +1189,9 @@ class MusicPipeline:
         )
         if status_cb:
             status_cb(f"正在手動搜尋 GD「{search_kw}」...")
-        cands = self.gd_client.search_both(
+        cands = self.search_gd(
             search_kw,
-            count=8,
+            source_mode=self.settings.gd_source_mode,
             expected_artist=exp_artist,
             expected_title=exp_title,
             cancel_event=cancel_event,
@@ -819,6 +1271,8 @@ class MusicPipeline:
         progress_cb: Callable[[int, int | None], None] | None = None,
         speed_cb: Callable[[float], None] | None = None,
         cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        preserve_part_event: threading.Event | None = None,
         only_indices: set[int] | None = None,
         preview_cache_lookup: Callable[[GDTrack, int], Path | None] | None = None,
     ) -> tuple[int, int]:
@@ -834,6 +1288,31 @@ class MusicPipeline:
         pos = -1
         consecutive_outages = 0
         tracker = SpeedTracker()
+        active_prefixes = ("處理中", "下載中", "探測音質", "封面／歌詞封裝")
+
+        def _wait_if_paused(active_idx: int | None = None, active_item: GDQueueItem | None = None) -> None:
+            if pause_event is None or not pause_event.is_set():
+                return
+            prev_status = active_item.status if active_item is not None else ""
+            if active_item is not None and active_idx is not None:
+                active_item.status = "已暫停"
+                active_item.speed_bps = 0.0
+                if item_cb:
+                    item_cb(active_idx, active_item)
+            if speed_cb:
+                speed_cb(0.0)
+            if status_cb:
+                status_cb("佇列下載已暫停")
+            while pause_event.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelledError("已取消")
+                time.sleep(0.15)
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+            if active_item is not None and active_idx is not None:
+                active_item.status = prev_status or "處理中..."
+                if item_cb:
+                    item_cb(active_idx, active_item)
 
         def _next_target() -> tuple[int, GDQueueItem] | None:
             for cur_idx, cur_item in enumerate(list(queue_items)):
@@ -842,13 +1321,21 @@ class MusicPipeline:
                 if allowed_ids is not None:
                     if cur_item.task_id in allowed_ids:
                         return cur_idx, cur_item
-                elif not cur_item.status.startswith("已完成") and not cur_item.status.startswith("已跳過"):
+                elif (
+                    not cur_item.status.startswith("已完成")
+                    and not cur_item.status.startswith("已跳過")
+                    and not cur_item.status.startswith(active_prefixes)
+                ):
                     return cur_idx, cur_item
             return None
 
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
+                    break
+                try:
+                    _wait_if_paused()
+                except DownloadCancelledError:
                     break
                 nxt = _next_target()
                 if nxt is None:
@@ -863,7 +1350,11 @@ class MusicPipeline:
                     and (
                         (it.task_id in allowed_ids)
                         if allowed_ids is not None
-                        else (not it.status.startswith("已完成") and not it.status.startswith("已跳過"))
+                        else (
+                            not it.status.startswith("已完成")
+                            and not it.status.startswith("已跳過")
+                            and not it.status.startswith(active_prefixes)
+                        )
                     )
                 )
                 total = pos + 1 + remaining
@@ -877,9 +1368,12 @@ class MusicPipeline:
                     item_cb(idx, item)
 
                 try:
+                    _wait_if_paused(idx, item)
                     prep_kwargs: dict[str, object] = {"status_cb": status_cb}
                     if cancel_event is not None:
                         prep_kwargs["cancel_event"] = cancel_event
+                    if getattr(self.prepare_gd_bundle, "__func__", None) is MusicPipeline.prepare_gd_bundle:
+                        prep_kwargs["cross_source_rescue"] = True
                     bundle = self.prepare_gd_bundle(
                         item.track,
                         item.candidates or [item.track],
@@ -928,27 +1422,55 @@ class MusicPipeline:
                             if item_cb:
                                 item_cb(idx, item)
 
-                    title = bundle.selected_track.name
-                    artist = bundle.selected_track.artist_str
-                    album = bundle.selected_track.album
-                    lyrics_txt = bundle.lyrics.text if bundle.lyrics else ""
+                    def _on_dl_pause(paused: bool) -> None:
+                        if paused:
+                            item.status = "已暫停"
+                            item.speed_bps = 0.0
+                            tracker.reset()
+                            if speed_cb:
+                                speed_cb(0.0)
+                            if status_cb:
+                                status_cb(f"已暫停：{item.track.name}")
+                        else:
+                            item.status = "下載中..."
+                            if status_cb:
+                                status_cb(f"繼續下載：{item.track.name}")
+                        if item_cb:
+                            item_cb(idx, item)
+
+                    title = item.edited_title or bundle.selected_track.name
+                    artist = item.edited_artist or bundle.selected_track.artist_str
+                    album = item.edited_album or bundle.selected_track.album
+                    lyrics_txt = (
+                        item.edited_lyrics
+                        if item.edited_lyrics is not None
+                        else (bundle.lyrics.text if bundle.lyrics else "")
+                    )
                     cached_preview = (
                         preview_cache_lookup(bundle.selected_track, self.settings.gd_audio_br)
                         if preview_cache_lookup is not None
                         else None
                     )
-                    out_path = self.export_bundle(
-                        bundle,
-                        title=title,
-                        artist=artist,
-                        album=album,
-                        lyrics=lyrics_txt,
-                        cover=(item.selected_cover or bundle.cover),
-                        progress_cb=_dl_prog,
-                        status_cb=_queue_status,
-                        cancel_event=cancel_event,
-                        pre_downloaded_path=cached_preview,
-                    )
+                    export_kwargs: dict[str, Any] = {
+                        "title": title,
+                        "artist": artist,
+                        "album": album,
+                        "track_number": item.edited_track_number,
+                        "year": item.edited_year,
+                        "album_artist": item.edited_album_artist,
+                        "lyrics": lyrics_txt,
+                        "cover": (item.selected_cover or bundle.cover),
+                        "progress_cb": _dl_prog,
+                        "status_cb": _queue_status,
+                        "cancel_event": cancel_event,
+                        "pre_downloaded_path": cached_preview,
+                    }
+                    if getattr(self.export_bundle, "__func__", None) is MusicPipeline.export_bundle:
+                        export_kwargs["pause_event"] = pause_event
+                        export_kwargs["on_pause_change"] = _on_dl_pause
+                        export_kwargs["resume_key"] = item.task_id
+                        export_kwargs["preserve_part_event"] = preserve_part_event
+                    out_path = self.export_bundle(bundle, **export_kwargs)
                     item.output_path = out_path
                     item.progress = 100
                     item.speed_bps = 0.0
@@ -965,7 +1487,8 @@ class MusicPipeline:
                     ok += 1
                 except DownloadCancelledError:
                     item.speed_bps = 0.0
-                    item.status = "已取消"
+                    preserving = preserve_part_event is not None and preserve_part_event.is_set()
+                    item.status = "待下載" if preserving else "已取消"
                     if item_cb:
                         item_cb(idx, item)
                     break
@@ -1097,15 +1620,62 @@ class MusicPipeline:
                 break
             try:
                 if item.bundle is None:
+                    saved_edits = (
+                        (
+                            item.edited_title,
+                            item.edited_artist,
+                            item.edited_album,
+                            item.edited_track_number,
+                            item.edited_year,
+                            item.edited_album_artist,
+                            item.edited_lyrics,
+                            item.edited_cover,
+                        )
+                        if item.has_user_edits
+                        else None
+                    )
                     item.status = "匹配中..."
                     if item_cb:
                         item_cb(idx, item)
-                    bundle = self.prepare_local_file_auto(
-                        item.audio_path,
-                        status_cb=status_cb,
-                        cancel_event=cancel_event,
-                    )
-                    self._populate_batch_item_from_bundle(item, bundle)
+                    try:
+                        bundle = self.prepare_local_file_auto(
+                            item.audio_path,
+                            status_cb=status_cb,
+                            cancel_event=cancel_event,
+                        )
+                        self._populate_batch_item_from_bundle(item, bundle)
+                        if saved_edits is not None:
+                            (
+                                u_title,
+                                u_artist,
+                                u_album,
+                                u_trk,
+                                u_yr,
+                                u_aa,
+                                u_lyr,
+                                u_cov,
+                            ) = saved_edits
+                            if u_title:
+                                item.edited_title = u_title
+                            if u_artist:
+                                item.edited_artist = u_artist
+                            if u_album:
+                                item.edited_album = u_album
+                            if u_trk:
+                                item.edited_track_number = u_trk
+                            if u_yr:
+                                item.edited_year = u_yr
+                            if u_aa:
+                                item.edited_album_artist = u_aa
+                            if u_lyr:
+                                item.edited_lyrics = u_lyr
+                            if u_cov is not None:
+                                item.edited_cover = u_cov
+                    except DownloadCancelledError:
+                        raise
+                    except Exception:
+                        if not item.has_user_edits:
+                            raise
                     if item_cb:
                         item_cb(idx, item)
 
@@ -1115,9 +1685,10 @@ class MusicPipeline:
                 if status_cb:
                     status_cb(f"正在內嵌輸出 ({pos + 1}/{total})：{item.audio_path.name}")
 
-                title = item.edited_title or item.bundle.selected_track.name
-                artist = item.edited_artist or item.bundle.selected_track.artist_str
-                album = item.edited_album or item.bundle.selected_track.album
+                sel_tr = item.bundle.selected_track if item.bundle is not None else None
+                title = item.edited_title or (sel_tr.name if sel_tr is not None else item.audio_path.stem)
+                artist = item.edited_artist or (sel_tr.artist_str if sel_tr is not None else "")
+                album = item.edited_album or (sel_tr.album if sel_tr is not None else "")
                 track_number = item.edited_track_number
                 year = item.edited_year
                 album_artist = item.edited_album_artist
@@ -1263,7 +1834,11 @@ class MusicPipeline:
         status_cb: Callable[[str], None] | None = None,
         speed_cb: Callable[[float], None] | None = None,
         cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        on_pause_change: Callable[[bool], None] | None = None,
         pre_downloaded_path: Path | None = None,
+        resume_key: str = "",
+        preserve_part_event: threading.Event | None = None,
     ) -> Path:
         """Download (if GD mode) and atomically embed metadata, cover, and lyrics into one output file."""
         cfg = replace(self.settings)
@@ -1330,13 +1905,17 @@ class MusicPipeline:
         dest_path = resolved_dest
         dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-        fd, raw_tmp = tempfile.mkstemp(
-            prefix=".mtb_dl_",
-            suffix=ext,
-            dir=dest_path.parent,
-        )
-        os.close(fd)
-        raw_tmp_path = Path(raw_tmp)
+        clean_resume_key = re.sub(r"[^A-Za-z0-9_-]", "", str(resume_key or ""))
+        if clean_resume_key:
+            raw_tmp_path = dest_path.parent / f".mtb_dl_{clean_resume_key}{ext}"
+        else:
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=".mtb_dl_",
+                suffix=ext,
+                dir=dest_path.parent,
+            )
+            os.close(fd)
+            raw_tmp_path = Path(raw_tmp)
 
         tracker = SpeedTracker()
         last_emit = [0.0]
@@ -1354,6 +1933,7 @@ class MusicPipeline:
 
         try:
             used_cached_file = False
+            embed_src_path = raw_tmp_path
             if pre_downloaded_path is not None and pre_downloaded_path.is_file():
                 try:
                     cached_sz = pre_downloaded_path.stat().st_size
@@ -1362,7 +1942,7 @@ class MusicPipeline:
                 if cached_sz > 0:
                     if status_cb:
                         status_cb(f"正在使用本機試聽快取 ({track.quality.quality_label()})...")
-                    shutil.copy2(pre_downloaded_path, raw_tmp_path)
+                    embed_src_path = pre_downloaded_path
                     if progress_cb:
                         progress_cb(cached_sz, cached_sz)
                     used_cached_file = True
@@ -1370,48 +1950,75 @@ class MusicPipeline:
             if not used_cached_file:
                 import httpx
 
-                if status_cb:
-                    status_cb(f"正在從 {track.source_label} 下載音訊 ({track.quality.quality_label()})...")
-                try:
-                    self.gd_client.download_audio(
-                        track.audio_url,
-                        raw_tmp_path,
-                        progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
-                        cancel_event=cancel_event,
-                    )
-                except httpx.HTTPStatusError as exc:
-                    status_code = exc.response.status_code
-                    if status_code not in (403, 404, 410):
-                        raise
-                    # Signed CDN link may have expired between probing and download; refresh once and retry
+                def _handle_pause(paused: bool) -> None:
+                    if paused:
+                        tracker.reset()
+                        if speed_cb:
+                            speed_cb(0.0)
+                        if status_cb:
+                            status_cb("下載已暫停")
+                    else:
+                        if status_cb:
+                            status_cb(f"正在從 {track.source_label} 繼續下載 ({track.quality.quality_label()})...")
+                    if on_pause_change is not None:
+                        on_pause_change(paused)
+
+                def _refresh_expired_url(status_code: int) -> str:
+                    nonlocal track, ext, dest_path
+                    if status_cb:
+                        status_cb(f"串流連結已過期（HTTP {status_code}），正在向 GD 重新取得連結...")
                     self.gd_client.invalidate_track_audio_cache(track.source, track.id)
                     self.invalidate_bundle_cache(source=track.source, track_id=track.id)
-                    refreshed = self.gd_client.probe_track_audio(
+                    refreshed, had_transient = self._safe_probe_track(
                         track,
                         br=cfg.gd_audio_br,
+                        allow_downgrade=not cfg.effective_strict_24bit,
                         cancel_event=cancel_event,
                     )
-                    if (
-                        not refreshed.audio_url
-                        or refreshed.quality is None
-                        or refreshed.audio_url == track.audio_url
-                    ):
+                    if not refreshed.audio_url or refreshed.quality is None:
+                        gd_state, gd_reason = (
+                            self.gd_client.get_service_health()
+                            if hasattr(self.gd_client, "get_service_health")
+                            else ("ok", "")
+                        )
+                        if gd_state == "offline" or had_transient:
+                            suffix = f"（{gd_reason}）" if gd_reason else ""
+                            raise GDServiceUnavailableError(
+                                f"下載連結已過期（HTTP {status_code}），但 GD API 暫時無法連線{suffix}，請稍後重試",
+                                status_code=status_code,
+                                source=track.source,
+                                reason=gd_reason or "服務暫時中斷",
+                                host_wide=(gd_state == "offline"),
+                            )
                         raise RuntimeError(
                             f"{track.source_label} 音訊串流連結已失效或找不到檔案（HTTP {status_code}），請重新選取曲目或切換其他音源"
-                        ) from exc
+                        )
+                    if refreshed.audio_url == track.audio_url:
+                        raise RuntimeError(
+                            f"{track.source_label} 音訊串流連結已失效（HTTP {status_code}），請重新選取曲目或切換其他音源"
+                        )
                     if cfg.effective_strict_24bit and not refreshed.quality.is_24bit_lossless:
                         raise ValueError(
                             f"已啟用「僅限 24-bit 無損」，重新取得連結後僅提供 {refreshed.quality.quality_label()}。"
-                        ) from exc
-                    bundle.selected_track = refreshed
-                    track = refreshed
+                        )
+
+                    old_ext = ext
+                    old_bytes = track.quality.total_bytes if track.quality else None
                     new_ext = refreshed.quality.extension or ext
+                    new_bytes = refreshed.quality.total_bytes
+                    spec_changed = (new_ext != old_ext) or (
+                        old_bytes is not None and new_bytes is not None and old_bytes != new_bytes
+                    )
+                    part_file = raw_tmp_path.with_name(raw_tmp_path.name + ".part")
+                    if spec_changed and part_file.exists():
+                        part_file.unlink(missing_ok=True)
                     if new_ext != ext:
+                        ext = new_ext
                         alt_raw = self._build_output_path(
                             title,
                             artist,
                             new_ext,
-                            track.name,
+                            refreshed.name,
                             album=album,
                             track_number=track_number,
                             year=year,
@@ -1421,16 +2028,63 @@ class MusicPipeline:
                         if alt_skipped or alt_resolved is None:
                             raise OutputSkippedError(alt_raw)
                         dest_path = alt_resolved
+
+                    bundle.selected_track = refreshed
+                    track = refreshed
+                    resuming = part_file.is_file() and part_file.stat().st_size > 0
                     if status_cb:
+                        verb = "從斷點繼續下載" if resuming else "下載音訊"
                         status_cb(
-                            f"串流連結已重新取得，正從 {track.source_label} 下載音訊 ({track.quality.quality_label()})..."
+                            f"串流連結已重新取得，正從 {track.source_label} {verb} ({track.quality.quality_label()})..."
                         )
+                    return refreshed.audio_url
+
+                dl_fn = self.gd_client.download_audio
+                is_native_dl = getattr(dl_fn, "__func__", None) is GDClient.download_audio
+                dl_params: Any = None
+                if not is_native_dl:
                     try:
-                        self.gd_client.download_audio(
-                            track.audio_url,
+                        dl_params = inspect.signature(dl_fn).parameters
+                    except (TypeError, ValueError):
+                        dl_params = {}
+                dl_extra: dict[str, Any] = {}
+                if pause_event is not None and (is_native_dl or "pause_event" in dl_params):
+                    dl_extra["pause_event"] = pause_event
+                    dl_extra["on_pause_change"] = _handle_pause
+                supports_refresher = is_native_dl or (dl_params is not None and "url_refresher" in dl_params)
+                if supports_refresher:
+                    dl_extra["url_refresher"] = _refresh_expired_url
+                if clean_resume_key and (is_native_dl or (dl_params is not None and "keep_part_on_error" in dl_params)):
+                    dl_extra["keep_part_on_error"] = True
+                if (
+                    clean_resume_key
+                    and preserve_part_event is not None
+                    and (is_native_dl or (dl_params is not None and "preserve_part_event" in dl_params))
+                ):
+                    dl_extra["preserve_part_event"] = preserve_part_event
+
+                if status_cb:
+                    status_cb(f"正在從 {track.source_label} 下載音訊 ({track.quality.quality_label()})...")
+                try:
+                    dl_fn(
+                        track.audio_url,
+                        raw_tmp_path,
+                        progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
+                        cancel_event=cancel_event,
+                        **dl_extra,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    if supports_refresher or status_code not in (401, 403, 404, 410):
+                        raise
+                    refreshed_url = _refresh_expired_url(status_code)
+                    try:
+                        dl_fn(
+                            refreshed_url,
                             raw_tmp_path,
                             progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
                             cancel_event=cancel_event,
+                            **dl_extra,
                         )
                     except httpx.HTTPStatusError as exc2:
                         raise RuntimeError(
@@ -1441,7 +2095,7 @@ class MusicPipeline:
             if status_cb:
                 status_cb("正在內嵌歌名、歌手、專輯、封面與逐字歌詞...")
             out = embed_all_metadata(
-                raw_tmp_path,
+                embed_src_path,
                 dest_path,
                 title=title,
                 artist=artist,
@@ -1452,10 +2106,18 @@ class MusicPipeline:
                 year=year,
                 album_artist=album_artist,
                 preserve_original_cover=cfg.preserve_original_cover,
+                consume_source=not used_cached_file,
             )
+            if clean_resume_key:
+                raw_tmp_path.with_name(raw_tmp_path.name + ".part").unlink(missing_ok=True)
             if cfg.export_sidecar_lrc:
                 write_sidecar_lrc(out, lyrics)
             return out
+        except DownloadCancelledError:
+            preserve = preserve_part_event is not None and preserve_part_event.is_set()
+            if clean_resume_key and not preserve:
+                raw_tmp_path.with_name(raw_tmp_path.name + ".part").unlink(missing_ok=True)
+            raise
         finally:
             if speed_cb:
                 speed_cb(0.0)

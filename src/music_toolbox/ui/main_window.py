@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -16,13 +17,14 @@ from .. import __version__ as APP_VERSION
 from ..audio_player import AudioPreviewPlayer
 from ..config import get_app_root
 from ..duplicate_guard import OutputDirIndex
-from ..formatting import format_eta, format_speed
+from ..formatting import SpeedTracker, format_eta, format_speed
 from ..models import (
     AppSettings,
     AudioQualityInfo,
     BatchItem,
     CloseBehavior,
     CoverArt,
+    DownloadCancelledError,
     GDQueueItem,
     GDTrack,
     TrackBundle,
@@ -43,7 +45,7 @@ from .main_window_builders import (
 from .queue_controller import _QueueMixin, _queue_item_state
 from .taskbar_progress import WindowsTaskbarProgress
 from .theme import resolve_effective_accent, resolve_is_dark, resolve_theme_palette
-from .widgets import DropOverlay, ToastManager
+from .widgets import DropOverlay, GlobalToolTipStyler, ToastManager
 from .win_chrome import bring_window_to_front, trim_process_working_set
 from .worker_manager import WorkerManager
 from .workspace_controller import _ModeWorkspaceState, _WorkspaceMixin
@@ -85,7 +87,6 @@ class MainWindow(
         tasks_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
-        self._persisted_settings = settings
         self.settings = settings
         self._settings_path = settings_path
         self._tasks_path = (
@@ -122,6 +123,9 @@ class MainWindow(
         self._gd_queue: list[GDQueueItem] = load_task_queue(path=self._tasks_path)
         self._original_meta: dict[str, str] = {}
         self._probed_qualities: dict[tuple[int, str, str], AudioQualityInfo | None] = {}
+        self._probing_track_keys: set[tuple[int, str, str]] = set()
+        self._user_locked_audio_source_bundle_id: int | None = None
+        self._direct_export_queue_item: GDQueueItem | None = None
 
         self._source_filter = "all"
         self._batch_filter = "all"
@@ -142,6 +146,7 @@ class MainWindow(
         self._suppress_history_popup = False
         self._force_quit = False
         self._is_closing = False
+        self._closing_preserve_parts = threading.Event()
         self._had_lingering_workers = False
         self._tray_notified_once = False
         self._tray_icon: QSystemTrayIcon | None = None
@@ -220,6 +225,10 @@ class MainWindow(
         self.setAcceptDrops(True)
 
         self._build_ui()
+        self._tooltip_styler = GlobalToolTipStyler(self)
+        app_inst = QApplication.instance()
+        if isinstance(app_inst, QApplication):
+            app_inst.installEventFilter(self._tooltip_styler)
         self.toast = ToastManager(self)
         self.drop_overlay = DropOverlay(self)
         self._setup_search_history_popup()
@@ -331,6 +340,38 @@ class MainWindow(
             return bool(self._queue_job_active or self._active_job_kind == "queue" or self._workers.is_active_queue_job)
         return bool(self._queue_job_active or self._workers.is_active_queue_job)
 
+    def _sync_active_pause_controls(self) -> None:
+        paused = self._workers.is_active_paused()
+        pal = getattr(self, "_palette", None)
+        col = (pal.accent if paused else pal.muted) if pal is not None else "#98989F"
+        icon = make_icon("play" if paused else "pause", col, size=13)
+        tip = "繼續下載" if paused else "暫停下載"
+        if hasattr(self, "footer_pause_btn"):
+            self.footer_pause_btn.setIcon(icon)
+            self.footer_pause_btn.setToolTip(tip)
+        if hasattr(self, "status_pause_btn"):
+            self.status_pause_btn.setIcon(icon)
+            self.status_pause_btn.setToolTip(tip)
+
+    def _toggle_active_download_pause(self) -> None:
+        if self._active_job_kind != "gd_export" or not self._workers.is_foreground_busy():
+            return
+        paused = self._workers.toggle_active_pause()
+        self._sync_active_pause_controls()
+        q_item = self._direct_export_queue_item
+        if q_item is not None:
+            q_item.status = "已暫停" if paused else "下載中..."
+            if paused:
+                q_item.speed_bps = 0.0
+            q_idx = next((i for i, it in enumerate(self._gd_queue) if it.task_id == q_item.task_id), -1)
+            if q_idx >= 0:
+                self._on_gd_queue_item_updated(q_idx, q_item)
+        if paused:
+            self._on_speed_changed(0.0)
+            self.status_label.setText("下載已暫停")
+        else:
+            self.status_label.setText("已繼續下載")
+
     def _sync_progress_visibility(self, busy: bool | None = None) -> None:
         fg_busy = self._foreground_busy if busy is None else bool(busy and not (self._active_job_kind == "queue" and not self._workers.is_foreground_busy()))
         q_busy = self._is_active_queue_download()
@@ -341,12 +382,21 @@ class MainWindow(
             (fg_busy and not show_in_footer)
             or (q_busy and not fg_busy and self._mode != "queue")
         )
+        can_pause_fg = bool(fg_busy and self._active_job_kind == "gd_export")
+        show_footer_pause = bool(show_in_footer and can_pause_fg)
+        show_status_pause = bool(show_status_cancel and can_pause_fg and not show_in_footer)
         self.footer_progress_wrap.setVisible(show_in_footer)
         self.progress_bar.setVisible(show_in_footer)
+        if hasattr(self, "footer_pause_btn"):
+            self.footer_pause_btn.setVisible(show_footer_pause)
+            self.footer_pause_btn.setEnabled(show_footer_pause)
         if hasattr(self, "footer_cancel_btn"):
             self.footer_cancel_btn.setVisible(show_in_footer)
             self.footer_cancel_btn.setEnabled(show_in_footer)
         self.status_progress_wrap.setVisible(show_in_status)
+        if hasattr(self, "status_pause_btn"):
+            self.status_pause_btn.setVisible(show_status_pause)
+            self.status_pause_btn.setEnabled(show_status_pause)
         self.cancel_btn.setVisible(show_status_cancel)
         self.cancel_btn.setEnabled(show_status_cancel)
         if hasattr(self, "_status_prog_sep"):
@@ -355,10 +405,11 @@ class MainWindow(
             self._status_cancel_sep.setVisible(show_status_cancel)
         if hasattr(self, "gd_queue_bar"):
             self.gd_queue_bar.setVisible(self._effective_inspector_mode() == "gd" and not show_in_footer)
+        if can_pause_fg:
+            self._sync_active_pause_controls()
 
     def _sync_queue_controls_enabled(self, q_busy: bool) -> None:
         self.queue_start_btn.setEnabled(not q_busy and self._has_pending_queue_items())
-        self.queue_clear_btn.setEnabled(not q_busy and bool(self._gd_queue))
         self._sync_queue_start_button(busy=q_busy)
         self.queue_retry_failed_btn.setEnabled(not q_busy and self._has_failed_queue_items())
         self.queue_clear_done_btn.setEnabled(not q_busy and self._has_done_queue_items())
@@ -420,6 +471,7 @@ class MainWindow(
 
     def _cancel_active_task(self) -> None:
         if self._workers.cancel_active():
+            self._clear_probing_track_keys()
             job_kind = self._active_job_kind
             self._active_job_kind = None
             self._on_search_aborted(self._searching_mode)
@@ -427,9 +479,27 @@ class MainWindow(
             self._set_busy(False, "已取消")
             if job_kind in ("batch_match", "batch_retry", "batch_export", "batch_rematch"):
                 self._handle_batch_cancelled(job_kind)
+            elif job_kind == "gd_export" and self._direct_export_queue_item is not None:
+                q_item = self._direct_export_queue_item
+                self._direct_export_queue_item = None
+                q_item.status = "已取消"
+                q_item.speed_bps = 0.0
+                self._persist_queue()
+                self._refresh_queue_table()
+                self._finalize_direct_export_indicators()
             return
         if self._is_active_queue_download():
             self._cancel_queue_task()
+
+    def _finalize_direct_export_indicators(self) -> None:
+        if not self._is_active_queue_download():
+            tb = getattr(self, "_taskbar_progress", None)
+            if tb is not None:
+                tb.clear(self)
+            qbar = getattr(self, "queue_stage_bar", None)
+            if qbar is not None:
+                qbar.reset()
+                qbar.setVisible(False)
 
     def _schedule_tray_sleep_if_idle(self) -> None:
         if not self.isVisible() and not self._is_closing and not self._workers.is_busy():
@@ -445,6 +515,7 @@ class MainWindow(
         use_worker_callbacks: bool = False,
         use_status_callback: bool = False,
         use_cancel_callback: bool = False,
+        use_pause_callback: bool = False,
         use_item_callback: bool = False,
         use_speed_callback: bool = False,
         is_queue_job: bool = False,
@@ -452,6 +523,8 @@ class MainWindow(
         suppress_error_dialog: bool = False,
         **extra_kwargs: Any,
     ) -> None:
+        self._clear_probing_track_keys()
+
         def _target() -> str:
             if is_queue_job:
                 return "status"
@@ -477,6 +550,7 @@ class MainWindow(
             self._schedule_tray_sleep_if_idle()
 
         def _err(msg: str) -> None:
+            prev_kind = self._active_job_kind
             if not is_queue_job:
                 self._active_job_kind = None
             self._sync_progress_widgets(0, 100, target=_target())
@@ -484,6 +558,18 @@ class MainWindow(
                 self._set_queue_busy(False, f"失敗：{msg}")
             else:
                 self._set_busy(False, f"失敗：{msg}")
+                if prev_kind == "gd_export" and self._direct_export_queue_item is not None:
+                    q_item = self._direct_export_queue_item
+                    self._direct_export_queue_item = None
+                    q_item.speed_bps = 0.0
+                    if "已取消" in msg:
+                        q_item.status = "待下載" if self._closing_preserve_parts.is_set() else "已取消"
+                    else:
+                        q_item.error = msg
+                        q_item.status = f"失敗：{msg}"
+                    self._persist_queue()
+                    self._refresh_queue_table()
+                    self._finalize_direct_export_indicators()
             if on_error is not None:
                 on_error(msg)
             if "已取消" not in msg and not suppress_error_dialog:
@@ -499,11 +585,18 @@ class MainWindow(
                 and cur > 0
                 and cur < tot
                 and self._last_speed_bps > 1.0
+                and not self._workers.is_active_paused()
             ):
                 eta = format_eta(tot - cur, self._last_speed_bps)
                 if eta:
                     pct = int(round((cur / tot) * 100))
                     self.status_label.setText(f"下載中 {pct}% · {eta}")
+
+        def _dispatch_item(row: int, item: Any) -> None:
+            if isinstance(item, GDQueueItem):
+                self._on_gd_queue_item_updated(row, item)
+            else:
+                self._on_batch_item_updated(row, item)
 
         self._workers.launch(
             fn,
@@ -512,11 +605,12 @@ class MainWindow(
             on_error=_err,
             on_status=self.status_label.setText,
             on_progress=_on_prog,
-            on_item=self._on_batch_item_updated if use_item_callback else None,
+            on_item=_dispatch_item if use_item_callback else None,
             on_speed=self._on_speed_changed if use_speed_callback else None,
             bind_status=(use_worker_callbacks or use_status_callback),
             bind_progress=use_worker_callbacks,
             bind_cancel=(use_worker_callbacks or use_cancel_callback),
+            bind_pause=use_pause_callback,
             bind_item=use_item_callback,
             bind_speed=use_speed_callback,
             is_queue_job=is_queue_job,
@@ -579,36 +673,125 @@ class MainWindow(
         album_artist = self.album_artist_edit.text().strip()
         lyrics = self.lyrics_edit.toPlainText()
         cached_preview_file: Path | None = None
-        if bundle.local_audio_path is None:
+        is_gd_download = bundle.local_audio_path is None
+        q_idx = -1
+        q_item: GDQueueItem | None = None
+        if is_gd_download:
             tr = bundle.selected_track
             key = PreviewAudioCache.make_key(tr.source, tr.id, self.settings.gd_audio_br)
             cached_preview_file = self.preview_cache.get(key)
+            cand_pool = (
+                list(self._workspace_states["gd"].candidates)
+                if (self._mode != "gd" and self._workspace_states["gd"].candidates)
+                else list(self._candidates)
+            )
+            q_idx, q_item = self._upsert_direct_export_queue_item(
+                bundle,
+                cover=cover,
+                candidates=cand_pool,
+                title=title,
+                artist=artist,
+                album=album,
+                track_number=track_number,
+                year=year,
+                album_artist=album_artist,
+                lyrics=lyrics if (bundle.lyrics is not None or lyrics.strip()) else None,
+            )
+            self._direct_export_queue_item = q_item
+        else:
+            self._direct_export_queue_item = None
 
         def _run_export(
             status_cb: Any = None,
             progress_cb: Any = None,
             speed_cb: Any = None,
             cancel_event: Any = None,
+            pause_event: Any = None,
+            item_cb: Any = None,
         ) -> Path | None:
+            q_tracker = SpeedTracker()
+
+            def _sync_prog(done_bytes: int, total_bytes: int | None) -> None:
+                if progress_cb:
+                    progress_cb(done_bytes, total_bytes)
+                if q_item is not None:
+                    q_item.downloaded_bytes = done_bytes
+                    if total_bytes and total_bytes > 0:
+                        q_item.total_bytes = total_bytes
+                        q_item.progress = max(5, min(90, int(done_bytes * 90 / total_bytes)))
+                    q_item.speed_bps = q_tracker.update(done_bytes)
+                    q_item.status = "下載中..."
+                    if item_cb is not None:
+                        item_cb(q_idx, q_item)
+
+            def _sync_status(msg: str) -> None:
+                if status_cb:
+                    status_cb(msg)
+                if q_item is not None and ("內嵌" in msg or "封裝" in msg):
+                    q_item.status = "封面／歌詞封裝..."
+                    q_item.speed_bps = 0.0
+                    q_item.progress = max(q_item.progress, 92)
+                    if item_cb is not None:
+                        item_cb(q_idx, q_item)
+
+            def _on_pause_change(paused: bool) -> None:
+                if q_item is not None:
+                    q_tracker.reset()
+                    q_item.status = "已暫停" if paused else "下載中..."
+                    if paused:
+                        q_item.speed_bps = 0.0
+                    if item_cb is not None:
+                        item_cb(q_idx, q_item)
+
             try:
-                return self.pipeline.export_bundle(
-                    bundle,
-                    title=title,
-                    artist=artist,
-                    album=album,
-                    lyrics=lyrics,
-                    cover=cover,
-                    track_number=track_number,
-                    year=year,
-                    album_artist=album_artist,
-                    progress_cb=progress_cb,
-                    status_cb=status_cb,
-                    speed_cb=speed_cb,
-                    cancel_event=cancel_event,
-                    pre_downloaded_path=cached_preview_file,
-                )
-            except OutputSkippedError:
+                export_kwargs: dict[str, Any] = {
+                    "title": title,
+                    "artist": artist,
+                    "album": album,
+                    "lyrics": lyrics,
+                    "cover": cover,
+                    "track_number": track_number,
+                    "year": year,
+                    "album_artist": album_artist,
+                    "progress_cb": _sync_prog if (progress_cb or q_item is not None) else None,
+                    "status_cb": _sync_status if (status_cb or q_item is not None) else None,
+                    "speed_cb": speed_cb,
+                    "cancel_event": cancel_event,
+                    "pre_downloaded_path": cached_preview_file,
+                }
+                if is_gd_download and getattr(self.pipeline.export_bundle, "__func__", None) is MusicPipeline.export_bundle:
+                    export_kwargs["pause_event"] = pause_event
+                    export_kwargs["on_pause_change"] = _on_pause_change
+                    if q_item is not None and q_item.task_id:
+                        export_kwargs["resume_key"] = q_item.task_id
+                        export_kwargs["preserve_part_event"] = self._closing_preserve_parts
+                out = self.pipeline.export_bundle(bundle, **export_kwargs)
+                if q_item is not None:
+                    q_item.output_path = out
+                    q_item.progress = 100
+                    q_item.speed_bps = 0.0
+                    q_item.error = ""
+                    q_item.status = "已完成"
+                    if item_cb is not None:
+                        item_cb(q_idx, q_item)
+                return out
+            except OutputSkippedError as exc:
+                if q_item is not None:
+                    q_item.output_path = exc.existing_path
+                    q_item.progress = 100
+                    q_item.speed_bps = 0.0
+                    q_item.error = ""
+                    q_item.status = "已跳過（檔案已存在）"
+                    if item_cb is not None:
+                        item_cb(q_idx, q_item)
                 return None
+            except DownloadCancelledError:
+                if q_item is not None:
+                    q_item.speed_bps = 0.0
+                    q_item.status = "待下載" if self._closing_preserve_parts.is_set() else "已取消"
+                    if item_cb is not None:
+                        item_cb(q_idx, q_item)
+                raise
 
         # Only stop preview when overwriting a local audio file that Windows may currently hold open
         if bundle.local_audio_path is not None and self.settings.local_overwrite_in_place:
@@ -618,10 +801,19 @@ class MainWindow(
             on_success=self._on_export_finished,
             status_text="準備下載並內嵌輸出...",
             use_worker_callbacks=True,
+            use_pause_callback=is_gd_download,
+            use_item_callback=is_gd_download,
             use_speed_callback=True,
+            job_kind="gd_export" if is_gd_download else "local_export",
         )
 
     def _on_export_finished(self, out_path: Path | None) -> None:
+        had_q = self._direct_export_queue_item is not None
+        self._direct_export_queue_item = None
+        if had_q:
+            self._persist_queue()
+            self._refresh_queue_table()
+            self._finalize_direct_export_indicators()
         if out_path is None:
             self.status_label.setText("已跳過：輸出位置已有同名檔案")
             self.toast.show_toast("同名檔案已存在，依設定跳過輸出", level="warning")
@@ -630,8 +822,6 @@ class MainWindow(
         self.toast.show_toast(f"輸出完成：{out_path.name}", level="success")
         self._notify_tray("輸出完成", out_path.name)
         self._schedule_output_dir_refresh(force=True)
-        if self.settings.auto_open_output_on_complete:
-            self._open_output_dir()
 
     def _on_batch_export_finished(self, result: tuple[int, int, Path]) -> None:
         ok, failed, _ = result
@@ -647,8 +837,6 @@ class MainWindow(
         self.status_label.setText(msg)
         self.toast.show_toast(msg, level="success" if failed == 0 else "warning")
         self._notify_tray("批次輸出完成", msg)
-        if ok > 0 and self.settings.auto_open_output_on_complete:
-            self._open_output_dir()
 
     # --- Software Updates & Window Lifecycle ---
 
@@ -771,8 +959,6 @@ class MainWindow(
         if not self._force_quit and tray_ready:
             has_active = self._workers.is_busy()
             behavior = self.settings.close_behavior
-            if behavior == CloseBehavior.ASK and self.settings.minimize_to_tray:
-                behavior = CloseBehavior.MINIMIZE_TO_TRAY
 
             if behavior == CloseBehavior.ASK or (behavior == CloseBehavior.EXIT and has_active):
                 chosen, remember = self._prompt_close_behavior(
@@ -783,10 +969,7 @@ class MainWindow(
                     event.ignore()
                     return
                 if remember and behavior == CloseBehavior.ASK:
-                    self._save_persisted_settings(
-                        close_behavior=chosen,
-                        minimize_to_tray=(chosen == CloseBehavior.MINIMIZE_TO_TRAY),
-                    )
+                    self._save_persisted_settings(close_behavior=chosen)
                 behavior = chosen
 
             if behavior == CloseBehavior.MINIMIZE_TO_TRAY:
@@ -809,8 +992,14 @@ class MainWindow(
         self._is_closing = True
         app_inst = QApplication.instance()
         click_filter = getattr(self, "_click_outside_filter", None)
-        if app_inst is not None and click_filter is not None:
-            app_inst.removeEventFilter(click_filter)
+        if isinstance(app_inst, QApplication) and click_filter is not None:
+            if hasattr(click_filter, "uninstall_from"):
+                click_filter.uninstall_from(app_inst)
+            else:
+                app_inst.removeEventFilter(click_filter)
+        tip_styler = getattr(self, "_tooltip_styler", None)
+        if app_inst is not None and tip_styler is not None:
+            app_inst.removeEventFilter(tip_styler)
         if hasattr(self, "now_playing_label_btn"):
             self.now_playing_label_btn.set_running(False)
 
@@ -819,6 +1008,13 @@ class MainWindow(
         self._quota_decay_timer.stop()
         self._hide_search_history_popup()
         self._adaptive_theme_timer.stop()
+        if hasattr(self, "toast") and hasattr(self.toast, "_timer"):
+            self.toast._timer.stop()
+        if hasattr(self, "api_quota_capsule") and hasattr(self.api_quota_capsule, "_tick_timer"):
+            self.api_quota_capsule._tick_timer.stop()
+        for pbar in (getattr(self, "progress_bar", None), getattr(self, "status_progress_bar", None)):
+            if pbar is not None and hasattr(pbar, "_indet_timer"):
+                pbar._indet_timer.stop()
         is_max = bool(self.isMaximized())
         geo = self.normalGeometry() if is_max else self.geometry()
         insp_w = (
@@ -832,15 +1028,17 @@ class MainWindow(
             window_maximized=is_max,
             inspector_width=max(420, min(900, int(insp_w))),
         )
-        self._persist_queue()
+        self._closing_preserve_parts.set()
         for anim_attr in ("_sidebar_anim", "_inspector_anim", "_more_tags_anim"):
             anim = getattr(self, anim_attr, None)
             if anim is not None:
                 anim.stop()
                 setattr(self, anim_attr, None)
-        self.audio_player.close()
+        audio_closed = bool(self.audio_player.close())
         self.preview_cache.cancel_inflight()
-        self._had_lingering_workers = not self._workers.shutdown()
+        workers_closed = bool(self._workers.shutdown())
+        self._persist_queue()
+        self._had_lingering_workers = not (audio_closed and workers_closed)
         if self._tray_icon is not None:
             self._tray_icon.hide()
             if hasattr(self._tray_icon, "setContextMenu"):
@@ -1005,6 +1203,8 @@ class MainWindow(
             return {"skipped": True}
 
         self._in_tray_sleep = True
+        self._workers.cancel_background_probe()
+        self._clear_probing_track_keys()
         self._quota_decay_timer.stop()
         self._adaptive_theme_timer.stop()
         self._hide_search_history_popup()

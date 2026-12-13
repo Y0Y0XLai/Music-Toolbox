@@ -11,12 +11,13 @@ from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QTableWidgetItem
 
 from ..audio_probe import parse_filename_query, read_local_audio_info
+from ..duplicate_guard import build_local_search_query
 from ..lyrics_service import reset_lyric_source_health
-from ..models import BatchItem, GDQueueItem, TrackBundle
+from ..models import BatchItem, TrackBundle
 from ..pipeline import scan_audio_folder
 from ..tagger import extract_embedded_cover
 from .icons import make_icon
-from .theme import ThemePalette, accent_fg_hex
+from .theme import ThemePalette
 from .widgets import ROLE_ICON_COLOR, ROLE_ICON_NAME, ROLE_PRIMARY, ROLE_SUBTITLE, StyledMenu
 
 
@@ -115,7 +116,7 @@ class _BatchMixin:
             chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             chk.setCheckState(Qt.CheckState.Checked if item.checked else Qt.CheckState.Unchecked)
             self.batch_table.setItem(row, 0, chk)
-            self._refresh_batch_row(row, item)
+            self._refresh_batch_row(row, item, refit=False)
         self._suppress_batch_events = False
         self._batch_col_layout.refit()
         self.batch_table_wrap.set_empty(len(self._batch_items) == 0)
@@ -126,6 +127,8 @@ class _BatchMixin:
     @staticmethod
     def _batch_match_summary(item: BatchItem) -> str:
         if item.bundle is None:
+            if item.has_user_edits and (item.edited_artist or item.edited_title):
+                return f"{item.edited_artist} - {item.edited_title}".strip(" -")
             return "尚未匹配"
         artist = item.edited_artist or item.bundle.selected_track.artist_str
         title = item.edited_title or item.bundle.selected_track.name
@@ -134,7 +137,7 @@ class _BatchMixin:
     @staticmethod
     def _batch_lyric_summary(item: BatchItem) -> str:
         if item.bundle is None or item.bundle.lyrics is None:
-            return "-"
+            return "手動" if (item.has_user_edits and item.edited_lyrics.strip()) else "-"
         lyr = item.bundle.lyrics
         if not lyr.is_verbatim:
             return "逐行"
@@ -144,7 +147,7 @@ class _BatchMixin:
             return "逐字 (已還原*)"
         return "逐字"
 
-    def _refresh_batch_row(self, row: int, item: BatchItem) -> None:
+    def _refresh_batch_row(self, row: int, item: BatchItem, *, refit: bool = True) -> None:
         if not (0 <= row < self.batch_table.rowCount()):
             return
         pal = self._palette
@@ -172,7 +175,8 @@ class _BatchMixin:
             status_item.setForeground(QColor(status_color))
         self.batch_table.setItem(row, 3, status_item)
         self._suppress_batch_events = False
-        self._batch_col_layout.refit()
+        if refit:
+            self._batch_col_layout.refit()
 
     def _retheme_batch_status_colors(self) -> None:
         pal = self._palette
@@ -209,21 +213,8 @@ class _BatchMixin:
         self._update_batch_counts()
         self._update_export_enabled()
 
-    def _refresh_batch_cta_icons(self, pal: ThemePalette) -> None:
-        primary_fg = accent_fg_hex(pal.accent)
-        folder_role = str(self.pick_folder_btn.property("ctaRole") or "primary")
-        match_role = str(self.batch_match_btn.property("ctaRole") or "soft")
-        folder_color = primary_fg if folder_role == "primary" else pal.text
-        match_color = (
-            primary_fg
-            if match_role == "primary"
-            else (pal.accent if self.batch_match_btn.isEnabled() else pal.muted)
-        )
-        self.pick_folder_btn.setIcon(make_icon("folder_plus", folder_color, size=16))
-        self.batch_match_btn.setIcon(make_icon("sparkles", match_color, size=16))
-
     def _refresh_batch_action_buttons(self) -> None:
-        """Sync batch toolbar buttons (自動匹配/繼續匹配, 全選/取消全選), CTA prominence, and export button output count."""
+        """Sync batch toolbar button states and Inspector export output count without shifting button widths."""
         total = len(self._batch_items)
         checked = sum(1 for it in self._batch_items if it.checked)
         states = [_batch_item_state(it) for it in self._batch_items]
@@ -242,19 +233,21 @@ class _BatchMixin:
         )
         self.batch_match_btn.setEnabled(not busy and total > 0)
         self.batch_retry_failed_btn.setEnabled(not busy and failed_cnt > 0)
-        self.batch_select_all_btn.setText("取消全選" if (total > 0 and checked == total) else "全選")
+        all_checked = total > 0 and checked == total
+        self.batch_select_all_btn.setChecked(all_checked)
         self.batch_select_all_btn.setEnabled(not busy and total > 0)
-
-        # Promote 自動匹配 / 繼續匹配 to the hero primary CTA once a folder with pending items is loaded
-        folder_role = "primary" if total == 0 else "secondary"
-        match_role = "primary" if (total > 0 and pending_cnt > 0) else "soft"
-        self._set_widget_prop(self.pick_folder_btn, "ctaRole", folder_role)
-        self._set_widget_prop(self.batch_match_btn, "ctaRole", match_role)
-        self._refresh_batch_cta_icons(self._palette)
+        pal = getattr(self, "_palette", None)
+        if pal is not None:
+            self.batch_match_btn.setIcon(
+                make_icon("sparkles", pal.accent if self.batch_match_btn.isEnabled() else pal.muted, size=16)
+            )
+            self.batch_select_all_btn.setIcon(
+                make_icon("check_all", pal.accent if all_checked else pal.muted, size=16)
+            )
 
         if self._mode == "batch":
-            prefix = "批次覆寫原檔" if self.settings.local_overwrite_in_place else "批次內嵌輸出"
-            self.export_btn.setText(f"{prefix}（{checked}）")
+            prefix = "批次覆寫" if self.settings.local_overwrite_in_place else "批次輸出"
+            self.export_btn.setText(f"{prefix} ({checked})")
 
     def _update_batch_counts(self) -> None:
         checked = sum(1 for it in self._batch_items if it.checked)
@@ -289,27 +282,20 @@ class _BatchMixin:
 
         pending_rem = sum(1 for it in self._batch_items if _batch_item_state(it) == "pending")
         if job_kind == "batch_export":
-            msg = (
-                f"已暫停輸出：已完成 {done_cnt} 首，剩餘 {ready_kept} 首已備妥"
-                + (f"（已自動取消勾選 {unchecked_unfinished} 首未完成項目）" if unchecked_unfinished else "")
-            )
+            msg = f"已中止輸出：完成 {done_cnt} 首，待輸出 {ready_kept} 首"
         else:
-            resume_hint = f"，可點「繼續匹配」接續剩餘 {pending_rem} 首" if pending_rem > 0 else ""
-            msg = (
-                f"已暫停匹配：保留 {ready_kept} 首已備妥項目"
-                + (f"，已自動取消勾選 {unchecked_unfinished} 首未完成項目" if unchecked_unfinished else "")
-                + resume_hint
-            )
+            resume_hint = f"，剩餘 {pending_rem} 首可繼續匹配" if pending_rem > 0 else ""
+            msg = f"已中止匹配：備妥 {ready_kept} 首{resume_hint}"
         self.status_label.setText(msg)
         self.toast.show_toast(msg, level="info")
 
-    def _sync_right_pane_to_active_batch_item(self) -> None:
+    def _sync_right_pane_to_active_batch_item(self, *, mark_user_edit: bool = False) -> None:
         if self._suppress_editor_sync or self._active_batch_idx is None:
             return
         if not (0 <= self._active_batch_idx < len(self._batch_items)):
             return
         item = self._batch_items[self._active_batch_idx]
-        if item.bundle is None:
+        if item.bundle is None and not mark_user_edit and not item.has_user_edits:
             return
         item.edited_title = self.title_edit.text().strip()
         item.edited_artist = self.artist_edit.text().strip()
@@ -319,13 +305,15 @@ class _BatchMixin:
         item.edited_album_artist = self.album_artist_edit.text().strip()
         item.edited_lyrics = self.lyrics_edit.toPlainText()
         item.edited_cover = self._current_cover
+        if mark_user_edit:
+            item.has_user_edits = True
         self._refresh_batch_row(self._active_batch_idx, item)
 
     def _on_editor_field_changed(self) -> None:
         self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
         self._refresh_tag_diff()
         if self._effective_inspector_mode() == "batch" and not self._suppress_editor_sync:
-            self._sync_right_pane_to_active_batch_item()
+            self._sync_right_pane_to_active_batch_item(mark_user_edit=True)
 
     def _apply_batch_item_to_right_pane(self, item: BatchItem) -> None:
         if item.bundle is None:
@@ -370,42 +358,52 @@ class _BatchMixin:
         self._current_bundle = None
         self._suppress_editor_sync = True
         _, exp_artist, exp_title = parse_filename_query(item.audio_path)
-        self.title_edit.setText(exp_title or item.audio_path.stem)
-        self.artist_edit.setText(exp_artist or "")
-        self.album_edit.setText("")
-        self.track_num_edit.setText("")
-        self.year_edit.setText("")
-        self.album_artist_edit.setText("")
-        self.quality_badge.set_options([])
-        self._set_cover(extract_embedded_cover(item.audio_path))
-        self._populate_lyric_candidates([], None)
         local_dur: float | None = None
-        self._original_meta = {}
+        meta: dict[str, str] = {}
         try:
             q, meta = read_local_audio_info(item.audio_path)
             local_dur = q.duration_sec
             self._original_meta = dict(meta)
-            self.track_num_edit.setText(meta.get("track_number", ""))
-            self.year_edit.setText(meta.get("year", ""))
-            self.album_artist_edit.setText(meta.get("album_artist", ""))
             self.quality_badge.setText(f"本地音質：{q.quality_label()}")
             self._set_widget_prop(self.quality_badge, "qualityState", "hi_res" if q.is_24bit_lossless else "standard")
         except Exception:
+            self._original_meta = {}
             self.quality_badge.setText(f"本地音檔：{item.audio_path.name}")
             self._set_widget_prop(self.quality_badge, "qualityState", "neutral")
+
+        self.title_edit.setText(
+            item.edited_title if item.has_user_edits else (meta.get("title") or exp_title or item.audio_path.stem)
+        )
+        self.artist_edit.setText(
+            item.edited_artist if item.has_user_edits else (meta.get("artist") or exp_artist or "")
+        )
+        self.album_edit.setText(item.edited_album if item.has_user_edits else meta.get("album", ""))
+        self.track_num_edit.setText(
+            item.edited_track_number if item.has_user_edits else meta.get("track_number", "")
+        )
+        self.year_edit.setText(item.edited_year if item.has_user_edits else meta.get("year", ""))
+        self.album_artist_edit.setText(
+            item.edited_album_artist if item.has_user_edits else meta.get("album_artist", "")
+        )
+        self.quality_badge.set_options([])
+        embedded_cover = item.edited_cover if (item.has_user_edits and item.edited_cover is not None) else extract_embedded_cover(item.audio_path)
+        self._set_cover(embedded_cover)
+        self._populate_lyric_candidates([], None)
+        if item.has_user_edits and item.edited_lyrics:
+            self.lyrics_edit.setPlainText(item.edited_lyrics)
+        elif meta.get("lyrics"):
+            self.lyrics_edit.setPlainText(meta["lyrics"])
         self.quality_badge.setToolTip("")
         if item.error:
             self.toast.show_toast(item.error, level="warning")
         self._update_preview_source(str(item.audio_path), local_dur)
         self._suppress_editor_sync = False
         self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
+        self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
         self._refresh_tag_diff()
         self._update_export_enabled()
 
     def _on_batch_item_updated(self, row: int, item: Any) -> None:
-        if isinstance(item, GDQueueItem):
-            self._on_gd_queue_item_updated(row, item)
-            return
         self._refresh_batch_row(row, item)
         self._update_batch_counts()
         # Only populate right pane when the active row transitions to a newly matched bundle
@@ -491,10 +489,20 @@ class _BatchMixin:
         elif chosen == act_reveal:
             self._reveal_in_explorer(item.audio_path)
         elif chosen == act_retry:
-            query, _, _ = parse_filename_query(item.audio_path)
+            meta: dict[str, str] = {}
+            try:
+                _, meta = read_local_audio_info(item.audio_path)
+            except Exception:
+                meta = {}
+            query, _, _, _ = build_local_search_query(item.audio_path, meta, parse_filename_query)
             self._run_single_batch_rematch(row, query or item.audio_path.stem)
         elif chosen == act_custom:
-            default_q, _, _ = parse_filename_query(item.audio_path)
+            meta = {}
+            try:
+                _, meta = read_local_audio_info(item.audio_path)
+            except Exception:
+                meta = {}
+            default_q, _, _, _ = build_local_search_query(item.audio_path, meta, parse_filename_query)
             text, ok = QInputDialog.getText(
                 self,
                 "自訂關鍵字重搜",

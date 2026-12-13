@@ -30,13 +30,26 @@ class TaskWorker(QThread):
         self._args = args
         self._kwargs = kwargs
         self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
 
     def set_kwarg(self, key: str, value: Any) -> None:
         """Bind an additional keyword argument (such as a progress callback) before starting."""
         self._kwargs[key] = value
 
+    @property
+    def is_paused(self) -> bool:
+        return self.pause_event.is_set()
+
+    def pause(self) -> None:
+        if not self.cancel_event.is_set():
+            self.pause_event.set()
+
+    def resume(self) -> None:
+        self.pause_event.clear()
+
     def cancel(self) -> None:
         self.cancel_event.set()
+        self.pause_event.clear()
 
     def emit_status(self, message: str) -> None:
         self.status_changed.emit(message)

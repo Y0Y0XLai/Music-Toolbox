@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -16,16 +17,30 @@ SPEC_PATH = REPO_ROOT / "packaging" / "MusicToolbox.spec"
 DIST_ROOT = REPO_ROOT / "dist"
 BUNDLE_DIR = DIST_ROOT / "MusicToolbox"
 NOTICE_FILES = ("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md")
+EXCLUDED_BUNDLE_TOPLEVEL = frozenset({"settings.json", "tasks.json", "logs", "output"})
+
+
+def _is_excluded_bundle_file(file_path: Path) -> bool:
+    rel = file_path.relative_to(BUNDLE_DIR)
+    return bool(rel.parts) and rel.parts[0].lower() in EXCLUDED_BUNDLE_TOPLEVEL
 
 
 def read_pyproject_version() -> str:
+    init_text = (REPO_ROOT / "src" / "music_toolbox" / "__init__.py").read_text(encoding="utf-8")
+    m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_text, re.MULTILINE)
+    if m:
+        return m.group(1).strip().lstrip("v")
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     ver = str(data.get("project", {}).get("version") or "0.1.0").strip()
     return ver.lstrip("v")
 
 
 def dir_size_bytes(path: Path) -> int:
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    return sum(
+        p.stat().st_size
+        for p in path.rglob("*")
+        if p.is_file() and (path != BUNDLE_DIR or not _is_excluded_bundle_file(p))
+    )
 
 
 def build_portable(
@@ -67,7 +82,7 @@ def build_portable(
 
     with ZipFile(zip_path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path in sorted(BUNDLE_DIR.rglob("*")):
-            if not file_path.is_file():
+            if not file_path.is_file() or _is_excluded_bundle_file(file_path):
                 continue
             arcname = Path("MusicToolbox") / file_path.relative_to(BUNDLE_DIR)
             zf.write(file_path, arcname=arcname.as_posix())

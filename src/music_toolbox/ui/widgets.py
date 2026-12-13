@@ -7,7 +7,7 @@ import os
 import re
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QModelIndex, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -26,6 +26,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractItemView,
+    QAbstractSpinBox,
+    QApplication,
     QBoxLayout,
     QButtonGroup,
     QColorDialog,
@@ -40,6 +43,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -50,12 +54,13 @@ from PySide6.QtWidgets import (
     QStyleOptionComboBox,
     QStyleOptionViewItem,
     QTableWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from .icons import make_color_dot_icon, make_icon, make_pixmap
-from .theme import ACCENT_COLOR_OPTIONS, ThemePalette
+from .theme import ACCENT_COLOR_OPTIONS, ThemePalette, build_tooltip_qss
 from .win_chrome import apply_windows_titlebar_theme
 
 
@@ -707,8 +712,8 @@ class AutoFitTableColumns(QObject):
         return super().eventFilter(watched, event)
 
 
-class FluxSearchBox(QFrame):
-    """Top search bar with left search icon and auto-hiding shortcut chip."""
+class SearchBox(QFrame):
+    """Top search or filter bar with left icon and auto-hiding shortcut chip."""
 
     def __init__(
         self,
@@ -716,11 +721,13 @@ class FluxSearchBox(QFrame):
         *,
         shortcut_hint: str = "Ctrl+F",
         accessible_name: str = "搜尋框",
+        filter_mode: bool = False,
         min_width: int = 220,
         max_width: int = 440,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._filter_mode = bool(filter_mode)
         self.setObjectName("ToolbarSearchBox")
         self.setProperty("focused", "false")
         self.setFixedHeight(32)
@@ -734,8 +741,14 @@ class FluxSearchBox(QFrame):
         self.icon_btn = QPushButton(self)
         self.icon_btn.setObjectName("SearchBoxIconBtn")
         self.icon_btn.setFixedSize(20, 20)
-        self.icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.icon_btn.setAccessibleName("執行搜尋")
+        if self._filter_mode:
+            self.icon_btn.setCursor(Qt.CursorShape.ArrowCursor)
+            self.icon_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.icon_btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.icon_btn.setAccessibleName("")
+        else:
+            self.icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.icon_btn.setAccessibleName("執行搜尋")
 
         self.edit = QLineEdit(self)
         self.edit.setObjectName("SearchBoxInput")
@@ -1388,6 +1401,7 @@ class ThemedDialog(QDialog):
     def __init__(self, palette: ThemePalette | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette: ThemePalette | None = palette
+        self._standalone_click_filter: GlobalFocusClickOutsideFilter | None = None
         if parent is None and palette is not None:
             from PySide6.QtWidgets import QApplication
             from .theme import build_app_qss
@@ -1412,6 +1426,27 @@ class ThemedDialog(QDialog):
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         self.apply_titlebar_theme()
+        if self._standalone_click_filter is None and not GlobalFocusClickOutsideFilter.has_active_instance():
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                self._standalone_click_filter = GlobalFocusClickOutsideFilter(None, parent=self)
+                self._standalone_click_filter.install_on(app)
+
+    def _uninstall_standalone_click_filter(self) -> None:
+        flt = self._standalone_click_filter
+        if flt is not None:
+            self._standalone_click_filter = None
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                flt.uninstall_from(app)
+
+    def hideEvent(self, event: Any) -> None:
+        self._uninstall_standalone_click_filter()
+        super().hideEvent(event)
+
+    def closeEvent(self, event: Any) -> None:
+        self._uninstall_standalone_click_filter()
+        super().closeEvent(event)
 
 
 class AccentSwatchButton(QAbstractButton):
@@ -1510,7 +1545,7 @@ class AccentSwatchRow(QWidget):
 
         row.addSpacing(4)
         self.custom_btn = QPushButton("自訂")
-        self.custom_btn.setObjectName("InlineBtn")
+        self.custom_btn.setFixedHeight(26)
         self.custom_btn.setCheckable(True)
         self.custom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.custom_btn.setAccessibleName("選擇自訂主題色")
@@ -1733,8 +1768,47 @@ class SafeComboBox(QComboBox):
                     lay.setSpacing(0)
                 self._popup_configured = True
 
+    def _sync_popup_selection_to_current(self) -> None:
+        """Reset popup view selection and current index strictly to the combo's active item."""
+        view = self.view()
+        if view is None:
+            return
+        cur = self.currentIndex()
+        if self.isEditable():
+            cur_txt = self.currentText()
+            if not (0 <= cur < self.count() and self.itemText(cur) == cur_txt):
+                cur = self.findText(cur_txt)
+        sel = view.selectionModel()
+        if 0 <= cur < self.count():
+            idx = self.model().index(cur, self.modelColumn(), self.rootModelIndex())
+            if sel is not None:
+                sel.setCurrentIndex(
+                    idx,
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                )
+            view.setCurrentIndex(idx)
+            view.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+        else:
+            if sel is not None:
+                sel.clearSelection()
+            view.setCurrentIndex(QModelIndex())
+        vp = view.viewport()
+        if vp is not None:
+            vp.update()
+
+    def _clear_popup_hover(self) -> None:
+        view = self.view()
+        if view is None:
+            return
+        vp = view.viewport()
+        if vp is not None:
+            QApplication.sendEvent(vp, QEvent(QEvent.Type.Leave))
+        QApplication.sendEvent(view, QEvent(QEvent.Type.Leave))
+
     def showPopup(self) -> None:
         self._configure_popup_frame()
+        self._clear_popup_hover()
+        self._sync_popup_selection_to_current()
         super().showPopup()
         view = self.view()
         if view is None:
@@ -1788,6 +1862,17 @@ class SafeComboBox(QComboBox):
                     new_x = max(screen.availableGeometry().left() + 8, new_x)
         if new_x != container.x() or new_y != container.y():
             container.move(new_x, new_y)
+        self._sync_popup_selection_to_current()
+
+    def hidePopup(self) -> None:
+        super().hidePopup()
+        self._clear_popup_hover()
+        # Do NOT reset view.currentIndex() here: Qt6 emits itemSelected(view.currentIndex()) right after hidePopup().
+        if self.hasFocus():
+            self.clearFocus()
+        le = self.lineEdit()
+        if le is not None and le.hasFocus():
+            le.clearFocus()
 
 
 class SafeDoubleSpinBox(QDoubleSpinBox):
@@ -2266,3 +2351,144 @@ class MarqueeTitleButton(QAbstractButton):
             if x2 < inner.right():
                 painter.drawText(x2, baseline_y, txt)
         painter.end()
+
+
+class GlobalToolTipStyler(QObject):
+    """Ensure Qt's native QTipLabel renders with translucent rounded corners and uniform borders across all windows."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._qss = ""
+
+    def set_theme(self, pal: ThemePalette, *, base_font_px: int = 12) -> None:
+        self._qss = build_tooltip_qss(pal, base_font_px=base_font_px)
+        app = QApplication.instance()
+        if not isinstance(app, QApplication):
+            return
+        for tl in app.topLevelWidgets():
+            if self._is_tooltip_label(tl):
+                self._apply_to_label(tl, update_flags=False)
+
+    @staticmethod
+    def _is_tooltip_label(obj: QObject) -> bool:
+        if not isinstance(obj, QLabel):
+            return False
+        if obj.objectName() == "qtooltip_label":
+            return True
+        return (obj.windowFlags() & Qt.WindowType.ToolTip) == Qt.WindowType.ToolTip
+
+    def _apply_to_label(self, lbl: QLabel, *, update_flags: bool) -> None:
+        if update_flags and not lbl.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground):
+            lbl.setWindowFlags(
+                lbl.windowFlags()
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.NoDropShadowWindowHint
+            )
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            lbl.setAutoFillBackground(False)
+        if self._qss and lbl.styleSheet() != self._qss:
+            lbl.setStyleSheet(self._qss)
+
+    def eventFilter(
+        self,
+        obj: QObject,
+        event: QEvent,
+        _triggers: tuple[QEvent.Type, QEvent.Type] = (QEvent.Type.Polish, QEvent.Type.Show),
+    ) -> bool:  # noqa: N802
+        ev_type = event.type()
+        if ev_type in _triggers and self._is_tooltip_label(obj):
+            assert isinstance(obj, QLabel)
+            if ev_type == QEvent.Type.Polish:
+                self._apply_to_label(obj, update_flags=True)
+            else:
+                if self._qss and obj.styleSheet() != self._qss:
+                    obj.setStyleSheet(self._qss)
+                    obj.adjustSize()
+        return False
+
+
+class GlobalFocusClickOutsideFilter(QObject):
+    """App-level mouse-press filter clearing focus from any input/select widget when clicking elsewhere."""
+
+    _FOCUS_BLUR_TYPES = (QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QAbstractSpinBox)
+    _OWNER_CONTAINER_TYPES = (SearchBox, QComboBox, QAbstractSpinBox)
+    _active_count = 0
+
+    def __init__(self, host: Any = None, parent: QObject | None = None) -> None:
+        super().__init__(parent if parent is not None else host)
+        self._host = host
+        self._installed = False
+
+    @classmethod
+    def has_active_instance(cls) -> bool:
+        return cls._active_count > 0
+
+    def install_on(self, app: QApplication) -> None:
+        if not self._installed:
+            app.installEventFilter(self)
+            self._installed = True
+            type(self)._active_count += 1
+
+    def uninstall_from(self, app: QApplication) -> None:
+        if self._installed:
+            app.removeEventFilter(self)
+            self._installed = False
+            type(self)._active_count = max(0, type(self)._active_count - 1)
+
+    @staticmethod
+    def _is_inside_menu(widget: QWidget) -> bool:
+        cur: QWidget | None = widget
+        while cur is not None:
+            if isinstance(cur, QMenu):
+                return True
+            cur = cur.parentWidget()
+        return False
+
+    @classmethod
+    def _focus_owner(cls, focus: QWidget) -> QWidget:
+        parent = focus.parentWidget()
+        if isinstance(parent, cls._OWNER_CONTAINER_TYPES):
+            return parent
+        return focus
+
+    @staticmethod
+    def _is_inside_combo_popup(combo: QComboBox, target: QWidget) -> bool:
+        view = combo.view()
+        if view is None:
+            return False
+        if target is view or view.isAncestorOf(target):
+            return True
+        container = view.parentWidget()
+        return container is not None and (target is container or container.isAncestorOf(target))
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+        if event.type() != QEvent.Type.MouseButtonPress:
+            return False
+        if not isinstance(obj, QWidget):
+            return False
+
+        host = self._host
+        popup = getattr(host, "search_history_popup", None) if host is not None else None
+        if popup is not None and popup.isVisible() and (obj is popup or popup.isAncestorOf(obj)):
+            return False
+
+        if not self._is_inside_menu(obj):
+            focus = QApplication.focusWidget()
+            if isinstance(focus, self._FOCUS_BLUR_TYPES):
+                owner = self._focus_owner(focus)
+                in_owner = obj is owner or owner.isAncestorOf(obj)
+                in_combo_popup = isinstance(owner, QComboBox) and self._is_inside_combo_popup(owner, obj)
+                if not in_owner and not in_combo_popup and obj.window() is owner.window():
+                    focus.clearFocus()
+                    if owner is not focus and owner.hasFocus():
+                        owner.clearFocus()
+
+        if host is not None and (obj is host or host.isAncestorOf(obj)):
+            for sbox in getattr(host, "_all_search_boxes", ()):
+                if sbox.edit.hasFocus() and obj is not sbox and not sbox.isAncestorOf(obj):
+                    sbox.edit.clearFocus()
+            if popup is not None and popup.isVisible():
+                anchor = popup.anchor_widget
+                if anchor is None or (obj is not anchor and not anchor.isAncestorOf(obj)):
+                    host._hide_search_history_popup()
+        return False

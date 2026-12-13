@@ -16,12 +16,14 @@ class WorkerManager:
         self._parent = parent
         self.active_worker: Any = None
         self.queue_worker: TaskWorker | None = None
+        self.probe_worker: TaskWorker | None = None
         self.update_worker: TaskWorker | None = None
         self.health_worker: TaskWorker | None = None
         self.retired_workers: list[TaskWorker] = []
         self._queue_workers: set[TaskWorker] = set()
         self.job_seq: int = 0
         self._queue_seq: int = 0
+        self._probe_seq: int = 0
         self._update_seq: int = 0
         self._health_seq: int = 0
         self._queue_job_seq: int | None = None
@@ -71,8 +73,57 @@ class WorkerManager:
             self.retired_workers.remove(worker)
         worker.deleteLater()
 
+    def is_active_paused(self) -> bool:
+        w = self.active_worker
+        return bool(isinstance(w, TaskWorker) and w.isRunning() and w.is_paused)
+
+    def set_active_paused(self, paused: bool) -> bool:
+        w = self.active_worker
+        if not (isinstance(w, TaskWorker) and w.isRunning()):
+            return False
+        if paused:
+            w.pause()
+        else:
+            w.resume()
+        return w.is_paused
+
+    def toggle_active_pause(self) -> bool:
+        return self.set_active_paused(not self.is_active_paused())
+
+    def is_queue_paused(self) -> bool:
+        w = self.queue_worker
+        return bool(w is not None and w.isRunning() and w.is_paused)
+
+    def set_queue_paused(self, paused: bool) -> bool:
+        w = self.queue_worker
+        if not (w is not None and w.isRunning()):
+            return False
+        if paused:
+            w.pause()
+        else:
+            w.resume()
+        return w.is_paused
+
+    def toggle_queue_pause(self) -> bool:
+        return self.set_queue_paused(not self.is_queue_paused())
+
+    def is_background_probe_running(self) -> bool:
+        return bool(self.probe_worker is not None and self.probe_worker.isRunning())
+
+    def cancel_background_probe(self) -> bool:
+        """Immediately cancel any low-priority background quality probe (foreground preemption)."""
+        self._probe_seq += 1
+        prev = self.probe_worker
+        self.probe_worker = None
+        if prev is None:
+            return False
+        was_running = bool(prev.isRunning())
+        self._retire_worker(prev)
+        return was_running
+
     def cancel_active(self) -> bool:
         """Cancel the currently running foreground worker without disturbing an active queue download."""
+        self.cancel_background_probe()
         if not self.is_foreground_busy():
             return False
         self.job_seq += 1
@@ -105,12 +156,14 @@ class WorkerManager:
         bind_status: bool = False,
         bind_progress: bool = False,
         bind_cancel: bool = False,
+        bind_pause: bool = False,
         bind_item: bool = False,
         bind_speed: bool = False,
         is_queue_job: bool = False,
         **extra_kwargs: Any,
     ) -> tuple[int, TaskWorker]:
-        """Start a foreground or independent background-queue TaskWorker without cross-cancelling the other lane."""
+        """Start a foreground or independent background-queue TaskWorker, preempting any background probe."""
+        self.cancel_background_probe()
         worker = TaskWorker(fn, *args, parent=self._parent, **extra_kwargs)
         if bind_status:
             worker.set_kwarg("status_cb", worker.emit_status)
@@ -118,6 +171,8 @@ class WorkerManager:
             worker.set_kwarg("progress_cb", worker.emit_progress)
         if bind_cancel:
             worker.set_kwarg("cancel_event", worker.cancel_event)
+        if bind_pause:
+            worker.set_kwarg("pause_event", worker.pause_event)
         if bind_item:
             worker.set_kwarg("item_cb", worker.emit_item)
         if bind_speed:
@@ -248,10 +303,46 @@ class WorkerManager:
             bind_cancel=True,
         )
 
+    def launch_background_probe(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        on_item: Callable[[int, Any], None] | None = None,
+        on_success: Callable[[Any], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+        **extra_kwargs: Any,
+    ) -> tuple[int, TaskWorker]:
+        """Start a cancellable low-priority background quality probe without blocking foreground controls."""
+        self.cancel_background_probe()
+        seq = self._probe_seq + 1
+        self._probe_seq = seq
+        worker = TaskWorker(fn, *args, parent=self._parent, **extra_kwargs)
+        worker.set_kwarg("cancel_event", worker.cancel_event)
+        if on_item is not None:
+            worker.set_kwarg("item_cb", worker.emit_item)
+            worker.item_updated.connect(lambda idx, item, s=seq: s == self._probe_seq and on_item(idx, item))
+
+        def _release(w: TaskWorker = worker) -> None:
+            if self.probe_worker is w:
+                self.probe_worker = None
+            if w in self.retired_workers:
+                self.retired_workers.remove(w)
+            w.deleteLater()
+
+        if on_success is not None:
+            worker.result_ready.connect(lambda res, s=seq: s == self._probe_seq and on_success(res))
+        if on_error is not None:
+            worker.error_occurred.connect(lambda msg, s=seq: s == self._probe_seq and on_error(msg))
+        worker.finished.connect(_release)
+        self.probe_worker = worker
+        worker.start()
+        return seq, worker
+
     def shutdown(self, *, active_timeout_ms: int = 1500, retired_timeout_ms: int = 1000) -> bool:
-        """Cancel and join all active, update, health, queue, and retired workers cleanly before window teardown."""
+        """Cancel and join all active, probe, update, health, queue, and retired workers cleanly before window teardown."""
         self.job_seq += 1
         self._queue_seq += 1
+        self._probe_seq += 1
         self._update_seq += 1
         self._health_seq += 1
         self._queue_job_seq = None
@@ -262,6 +353,7 @@ class WorkerManager:
             [
                 (self.active_worker, active_timeout_ms),
                 (self.queue_worker, active_timeout_ms),
+                (self.probe_worker, retired_timeout_ms),
                 (self.update_worker, retired_timeout_ms),
                 (self.health_worker, retired_timeout_ms),
             ]
@@ -294,6 +386,7 @@ class WorkerManager:
 
         self.active_worker = None
         self.queue_worker = None
+        self.probe_worker = None
         self.update_worker = None
         self.health_worker = None
         self.retired_workers.clear()

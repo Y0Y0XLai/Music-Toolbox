@@ -8,35 +8,10 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtGui import QFont, QIcon, QPixmap
-from PySide6.QtWidgets import QApplication, QToolTip
-
-from .config import get_app_root, load_settings, resolve_app_icon_path
 from .logging_setup import setup_logging
 from .single_instance import SingleInstanceGuard
-from .ui.main_window import MainWindow
-from .ui.theme import (
-    build_app_qss,
-    build_qt_palette,
-    extract_cover_accent,
-    resolve_effective_accent,
-    resolve_is_dark,
-    resolve_theme_palette,
-)
-from .ui.win_chrome import bring_window_to_front
 
 _LAST_EXIT_HAD_LINGERING_WORKERS = False
-_CACHED_DEFAULT_APP_QSS: str | None = None
-
-
-def __getattr__(name: str) -> object:
-    """Provide legacy `APP_QSS` lazily without paying QSS build cost on app startup."""
-    global _CACHED_DEFAULT_APP_QSS
-    if name == "APP_QSS":
-        if _CACHED_DEFAULT_APP_QSS is None:
-            _CACHED_DEFAULT_APP_QSS = build_app_qss(is_dark=False)
-        return _CACHED_DEFAULT_APP_QSS
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def exit_process_cleanly(code: int) -> None:
@@ -71,7 +46,10 @@ def _parse_smoke_args(args: list[str]) -> tuple[bool, Path | None]:
 def _verify_image_pipeline() -> bool:
     """Verify bundled pure-Qt JPEG/PNG image codecs and QPixmap loading inside frozen builds."""
     try:
+        from PySide6.QtGui import QPixmap
+
         from .image_ops import make_solid_image_bytes, validate_and_probe_image
+        from .ui.theme import extract_cover_accent
 
         jpg_bytes = make_solid_image_bytes(64, 64, (220, 68, 55), fmt="JPEG", quality=90)
         png_bytes = make_solid_image_bytes(64, 64, (220, 68, 55), fmt="PNG")
@@ -103,6 +81,19 @@ def main(argv: list[str] | None = None) -> int:
         if not guard.acquire():
             guard.notify_existing()
             return 0
+
+    from PySide6.QtGui import QFont, QIcon
+    from PySide6.QtWidgets import QApplication, QToolTip
+
+    from .config import get_app_root, load_settings, resolve_app_icon_path
+    from .ui.main_window import MainWindow
+    from .ui.theme import (
+        build_qt_palette,
+        resolve_effective_accent,
+        resolve_is_dark,
+        resolve_theme_palette,
+    )
+    from .ui.win_chrome import bring_window_to_front
 
     global _LAST_EXIT_HAD_LINGERING_WORKERS
     _LAST_EXIT_HAD_LINGERING_WORKERS = False
@@ -172,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if guard is not None:
             guard.install_wakeup_handler(app, win._restore_from_tray)
+        # Force clean exit during Windows logoff/shutdown even if minimized to system tray
+        app.commitDataRequest.connect(lambda _sm, w=win: w._quit_completely())
         win.show()
         bring_window_to_front(win)
         rc = app.exec()
@@ -182,5 +175,10 @@ def main(argv: list[str] | None = None) -> int:
             guard.release(app)
 
 
-if __name__ == "__main__":
+def cli_main() -> None:
+    """Console-script entrypoint that guarantees clean process exit with zero lingering threads."""
     exit_process_cleanly(main())
+
+
+if __name__ == "__main__":
+    cli_main()

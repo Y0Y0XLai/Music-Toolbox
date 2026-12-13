@@ -5,11 +5,11 @@ from __future__ import annotations
 import colorsys
 import re
 import sys
-import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from ..config import TEMP_UI_ICONS_DIR_NAME, get_temp_path
 from ..image_ops import sample_rgb_pixels
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPalette, QPen
@@ -19,31 +19,25 @@ DEFAULT_LIGHT_ACCENT = "#007AFF"
 DEFAULT_DARK_ACCENT = "#0A84FF"
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
-THEME_PRESET_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("default", "Default"),
-    ("oled", "OLED"),
-    ("nord", "Nord"),
-)
-
 # Unified theme catalog: (theme_id, display_label, theme_mode, theme_preset)
 UNIFIED_THEME_OPTIONS: tuple[tuple[str, str, str, str], ...] = (
-    ("system", "System", "system", "default"),
-    ("light", "Light", "light", "default"),
-    ("dark", "Dark", "dark", "default"),
+    ("system", "系統", "system", "default"),
+    ("light", "淺色", "light", "default"),
+    ("dark", "深色", "dark", "default"),
     ("oled", "OLED", "dark", "oled"),
     ("nord", "Nord", "dark", "nord"),
 )
 
 ACCENT_COLOR_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("", "Default"),
-    ("#007AFF", "Blue"),
-    ("#AF52DE", "Purple"),
-    ("#FF2D55", "Pink"),
-    ("#FF3B30", "Red"),
-    ("#FF9500", "Orange"),
-    ("#34C759", "Green"),
-    ("#30B0C7", "Teal"),
-    ("#8E8E93", "Graphite"),
+    ("", "預設"),
+    ("#007AFF", "藍色"),
+    ("#AF52DE", "紫色"),
+    ("#FF2D55", "粉紅"),
+    ("#FF3B30", "紅色"),
+    ("#FF9500", "橙色"),
+    ("#34C759", "綠色"),
+    ("#30B0C7", "青色"),
+    ("#8E8E93", "石墨"),
 )
 
 
@@ -106,10 +100,8 @@ def resolve_is_dark(theme_mode: str, app: QApplication | None = None, *, preset:
         return True
     if theme_mode == "light":
         return False
-    if preset in ("oled", "midnight_blue", "nord"):
+    if preset in ("oled", "nord"):
         return True
-    if preset == "warm_light":
-        return False
     return detect_system_dark_mode(app)
 
 
@@ -123,10 +115,6 @@ def theme_id_from_settings(theme_mode: str, theme_preset: str) -> str:
         return "dark"
     if theme_mode == "light":
         return "light"
-    if theme_preset == "midnight_blue":
-        return "dark"
-    if theme_preset == "warm_light":
-        return "light"
     return "system"
 
 
@@ -139,12 +127,12 @@ def settings_from_theme_id(theme_id: str) -> tuple[str, str]:
 
 
 def theme_label_for_settings(theme_mode: str, theme_preset: str) -> str:
-    """Return short user-facing English label for active `(theme_mode, theme_preset)`."""
+    """Return short user-facing Traditional Chinese label for active `(theme_mode, theme_preset)`."""
     tid = theme_id_from_settings(theme_mode, theme_preset)
     for opt_id, label, _mode, _preset in UNIFIED_THEME_OPTIONS:
         if opt_id == tid:
             return label
-    return "System"
+    return "系統"
 
 
 def _srgb_channel_lum(val_01: float) -> float:
@@ -212,84 +200,6 @@ def resolve_theme_palette(
             radius_lg=12,
         )
 
-    if preset == "graphite":
-        if is_dark:
-            pal = ThemePalette(
-                preset="graphite",
-                is_dark=True,
-                bg="#16181D",
-                chrome="#121317",
-                card="#1B1E25",
-                surface2="#1D2027",
-                hover="#222630",
-                nav_hover="#16181D",
-                nav_selected="#1D2027",
-                border="#2A2F3B",
-                hairline="#222630",
-                text="#ECEEF2",
-                muted="#9AA2B2",
-                text_tertiary="#747B8B",
-                accent=accent_hex or "#23C4F8",
-                success="#25E192",
-                warning="#FFCC56",
-                info="#23C4F8",
-                error="#F87171",
-                radius_sm=4,
-                radius_md=8,
-                radius_lg=12,
-            )
-            return pal
-        return ThemePalette(
-            preset="graphite",
-            is_dark=False,
-            bg="#F9F9FB",
-            chrome="#F3F4F8",
-            card="#FFFFFF",
-            surface2="#EFF0F3",
-            hover="#EAECEF",
-            nav_hover="#EFF0F3",
-            nav_selected="#E7E8EC",
-            border="#DCDFE6",
-            hairline="#EFF0F3",
-            text="#1E1F24",
-            muted="#6B6E78",
-            text_tertiary="#80828D",
-            accent=accent_hex or "#0EA5D9",
-            success="#1EB475",
-            warning="#D99A00",
-            info="#0EA5D9",
-            error="#DC2626",
-            radius_sm=4,
-            radius_md=8,
-            radius_lg=12,
-        )
-
-    if preset == "midnight_blue" and is_dark:
-        return ThemePalette(
-            preset="midnight_blue",
-            is_dark=True,
-            bg="#0F172A",
-            chrome="#0B1120",
-            card="#1E293B",
-            surface2="#273549",
-            hover="#2D3C53",
-            nav_hover="#162033",
-            nav_selected="#1E293B",
-            border="#334155",
-            hairline="#243044",
-            text="#F1F5F9",
-            muted="#94A3B8",
-            text_tertiary="#64748B",
-            accent=accent_hex or "#38BDF8",
-            success="#34D399",
-            warning="#FBBF24",
-            info="#38BDF8",
-            error="#F87171",
-            radius_sm=4,
-            radius_md=8,
-            radius_lg=12,
-        )
-
     if preset == "nord" and is_dark:
         return ThemePalette(
             preset="nord",
@@ -311,32 +221,6 @@ def resolve_theme_palette(
             warning="#EBCB8B",
             info="#88C0D0",
             error="#BF616A",
-            radius_sm=4,
-            radius_md=8,
-            radius_lg=12,
-        )
-
-    if preset == "warm_light" and not is_dark:
-        return ThemePalette(
-            preset="warm_light",
-            is_dark=False,
-            bg="#FAF8F5",
-            chrome="#F4F0EA",
-            card="#FFFFFF",
-            surface2="#F1ECE4",
-            hover="#EAE3D8",
-            nav_hover="#F1ECE4",
-            nav_selected="#E6DFD3",
-            border="#E2D9CC",
-            hairline="#EFE9DF",
-            text="#1F1A14",
-            muted="#71685C",
-            text_tertiary="#948A7C",
-            accent=accent_hex or "#D97706",
-            success="#15803D",
-            warning="#B45309",
-            info="#0284C7",
-            error="#DC2626",
             radius_sm=4,
             radius_md=8,
             radius_lg=12,
@@ -428,7 +312,7 @@ def _qss_icon_url(kind: str, color_hex: str) -> str:
     """Render and cache a smooth antialiased QSS sub-control icon via QImage/QPainter."""
     r, g, b = _hex_to_rgb_int(color_hex)
     tag = f"{r:02X}{g:02X}{b:02X}"
-    cache_dir = Path(tempfile.gettempdir()) / "music_toolbox_ui_icons"
+    cache_dir = get_temp_path(TEMP_UI_ICONS_DIR_NAME)
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / f"{kind}_{tag}.png"
     if not path.is_file():
@@ -549,6 +433,22 @@ def build_qt_palette(pal: ThemePalette) -> QPalette:
     qt_pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, disabled)
     qt_pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, disabled)
     return qt_pal
+
+
+def build_tooltip_qss(pal: ThemePalette, *, base_font_px: int = 12) -> str:
+    """Build a single consistent rounded QToolTip stylesheet shared by MainWindow and top-level QTipLabel."""
+    fs = 14 if base_font_px == 14 else 12
+    popup_bg = pal.surface2 if pal.is_dark else pal.card
+    return (
+        f"QToolTip, QLabel#qtooltip_label {{\n"
+        f"    background-color: {popup_bg};\n"
+        f"    color: {pal.text};\n"
+        f"    border: 1px solid {pal.border};\n"
+        f"    border-radius: {pal.radius_md}px;\n"
+        f"    padding: 5px 9px;\n"
+        f"    font-size: {fs}px;\n"
+        f"}}"
+    )
 
 
 @lru_cache(maxsize=16)
@@ -810,19 +710,6 @@ QPushButton#StatusPillBtn:hover {{
 QPushButton#StatusPillBtn:pressed {{
     background-color: {pal.nav_selected};
 }}
-QPushButton#StatusCancelBtn {{
-    background-color: {pal.card};
-    color: {pal.text};
-    border: 1px solid {pal.border};
-    border-radius: {r_md}px;
-    padding: 0px 8px;
-    min-height: 22px;
-    max-height: 22px;
-    font-size: 12px;
-}}
-QPushButton#StatusCancelBtn:hover {{
-    background-color: {pal.hover};
-}}
 QPushButton#StatusUpdateBtn {{
     border-radius: {r_md}px;
     padding: 0px 8px;
@@ -1040,32 +927,6 @@ QPushButton:disabled {{
     background-color: {disabled_bg};
     border-color: {pal.hairline};
 }}
-QPushButton#BatchActionBtn {{
-    background-color: {pal.card};
-    color: {pal.text};
-    border: 1px solid {pal.border};
-    border-radius: {r_md}px;
-    padding: 0px 10px;
-    min-height: 30px;
-    max-height: 30px;
-    font-weight: 500;
-}}
-QPushButton#BatchActionBtn:hover {{
-    background-color: {pal.hover};
-}}
-QPushButton#BatchActionBtn:pressed {{
-    background-color: {pal.nav_selected};
-}}
-QPushButton#BatchActionBtn:disabled {{
-    color: {disabled_fg};
-    background-color: {disabled_bg};
-    border-color: {pal.hairline};
-}}
-QPushButton#BatchActionBtn[ctaRole="soft"]:disabled {{
-    color: {disabled_fg};
-    background-color: {disabled_bg};
-    border-color: {pal.hairline};
-}}
 QPushButton#IconToolBtn {{
     background-color: transparent;
     color: {pal.text};
@@ -1078,11 +939,15 @@ QPushButton#IconToolBtn {{
 QPushButton#IconToolBtn:hover {{
     background-color: {pal.nav_hover};
 }}
+QPushButton#IconToolBtn[danger="true"]:hover {{
+    color: {pal.error};
+    background-color: {_tint_rgba(pal.error, 0.14 if pal.is_dark else 0.09)};
+}}
 QPushButton#IconToolBtn:pressed {{
     background-color: {pal.nav_selected};
 }}
 QPushButton#IconToolBtn:checked {{
-    background-color: transparent;
+    background-color: {pal.nav_selected};
 }}
 QPushButton#IconToolBtn:checked:hover {{
     background-color: {pal.nav_hover};
@@ -1101,37 +966,23 @@ QPushButton#IconToolBtn[large="true"] {{
     max-height: 34px;
 }}
 QPushButton#IconToolBtn[compact="true"] {{
-    padding: 0px;
+    padding: 0px 6px;
     min-height: 24px;
     max-height: 24px;
-}}
-QPushButton#FooterBtn {{
-    background-color: {pal.card};
-    color: {pal.text};
-    border: 1px solid {pal.border};
-    border-radius: {r_md}px;
-    padding: 0px 8px;
-    min-height: 30px;
-    max-height: 30px;
     font-size: 12px;
 }}
-QPushButton#FooterBtn:hover {{
-    background-color: {pal.hover};
+QPushButton#IconToolBtn[iconOnly="true"][compact="true"] {{
+    padding: 0px;
 }}
-QPushButton#FooterBtn:pressed {{
-    background-color: {pal.nav_selected};
-}}
-QPushButton#FooterBtn:disabled {{
-    color: {disabled_fg};
-    background-color: {disabled_bg};
-    border-color: {pal.hairline};
-}}
-QPushButton#InlineBtn {{
-    padding: 0px 12px;
+QPushButton#IconToolBtn[compact="28"] {{
+    padding: 0px;
     min-height: 26px;
     max-height: 26px;
-    font-size: 12px;
-    border-radius: {r_md}px;
+}}
+QPushButton#IconToolBtn[compact="22"] {{
+    padding: 0px;
+    min-height: 20px;
+    max-height: 20px;
 }}
 QPushButton#PrimaryButton {{
     border: 1px solid transparent;
@@ -1332,6 +1183,28 @@ QPushButton#MiniPreviewPlayBtn:hover {{
 QPushButton#MiniPreviewPlayBtn:pressed {{
     background-color: {pal.nav_selected};
 }}
+QPushButton#CoverNavBtn {{
+    background-color: {pal.card};
+    color: {pal.text};
+    border: 1px solid {pal.border};
+    border-radius: 12px;
+    padding: 0px;
+    min-width: 22px;
+    max-width: 24px;
+    min-height: 22px;
+    max-height: 24px;
+}}
+QPushButton#CoverNavBtn:hover {{
+    background-color: {pal.hover};
+}}
+QPushButton#CoverNavBtn:pressed {{
+    background-color: {pal.nav_selected};
+    padding-top: 1px;
+}}
+QPushButton#CoverNavBtn:disabled {{
+    background-color: {disabled_bg};
+    border-color: {pal.hairline};
+}}
 QFrame#QueueBar {{
     background-color: transparent;
     border: none;
@@ -1483,14 +1356,7 @@ QFrame#SettingsRowLast {{
 }}
 
 /* --- ToolTip, Toast & Command Palette --- */
-QToolTip {{
-    background-color: {popup_bg};
-    color: {pal.text};
-    border: 1px solid {pal.border};
-    border-radius: {r_md}px;
-    padding: 5px 9px;
-    font-size: {fs}px;
-}}
+{build_tooltip_qss(pal, base_font_px=fs)}
 QFrame#ToastBanner {{
     background-color: {popup_bg};
     color: {pal.text};
@@ -1772,25 +1638,21 @@ QComboBox QAbstractItemView::item:selected, QComboBox QAbstractItemView::item:se
 QTableWidget {{ selection-background-color: {row_sel}; selection-color: {row_sel_fg}; }}
 QTableWidget::item:selected, QTableWidget::item:selected:active {{ background-color: {row_sel}; color: {row_sel_fg}; }}
 QTableWidget::item:selected:!active {{ background-color: {row_sel_inactive}; color: {row_sel_fg}; }}
-QPushButton#BatchActionBtn[ctaRole="primary"] {{ background-color: {accent}; color: {accent_fg}; border: 1px solid transparent; font-weight: 600; }}
-QPushButton#BatchActionBtn[ctaRole="primary"]:hover {{ background-color: {accent_hover}; }}
-QPushButton#BatchActionBtn[ctaRole="primary"]:pressed {{ background-color: {accent_pressed}; }}
-QPushButton#BatchActionBtn[ctaRole="primary"]:disabled {{ background-color: {accent_disabled}; color: {accent_fg}; border-color: transparent; }}
-QPushButton#BatchActionBtn[ctaRole="soft"] {{ background-color: {accent_tint}; color: {accent}; border: 1px solid {accent}; font-weight: 600; }}
-QPushButton#BatchActionBtn[ctaRole="soft"]:hover {{ background-color: {accent}; color: {accent_fg}; }}
+QPushButton#IconToolBtn:checked {{ background-color: {accent_tint}; color: {accent}; }}
 QPushButton#PrimaryButton {{ background-color: {accent}; color: {accent_fg}; }}
 QPushButton#PrimaryButton:hover {{ background-color: {accent_hover}; }}
 QPushButton#PrimaryButton:pressed {{ background-color: {accent_pressed}; }}
 QPushButton#PrimaryButton:disabled {{ background-color: {accent_disabled}; color: {accent_fg}; }}
 QLabel#SpeedLabel[idle="false"] {{ color: {accent}; }}
 QLabel#TagDiffBanner {{ background-color: {diff_bg}; color: {diff_fg}; border: 1px solid {diff_bd}; }}
-QPushButton#PreviewPlayBtn:hover, QPushButton#MiniPreviewPlayBtn:hover {{ border-color: {accent}; }}
+QPushButton#PreviewPlayBtn:hover, QPushButton#MiniPreviewPlayBtn:hover, QPushButton#CoverNavBtn:hover {{ border-color: {accent}; }}
+QPushButton#CoverNavBtn:pressed {{ background-color: {accent_tint}; border-color: {accent}; }}
 QFrame#DropOverlayCard {{ border: 2px dashed {accent}; }}
 QListView {{ border: 1px solid {popup_border}; selection-background-color: {accent}; selection-color: {accent_fg}; }}
 QListView::item:selected, QListView::item:selected:active, QListView::item:selected:!active {{ background-color: {accent}; color: {accent_fg}; }}
 QListWidget#LyricsPreviewList, QListWidget#SearchHistoryList {{ border: none; background-color: transparent; border-radius: 0px; }}
 QPushButton#SettingsNavBtn:checked {{ color: {accent}; }}
-QToolTip, QFrame#ToastBanner, QMenu {{ border: 1px solid {popup_border}; }}
+QFrame#ToastBanner, QMenu {{ border: 1px solid {popup_border}; }}
 QFrame#SearchHistoryPopup {{ border: 1px solid {pal.border}; }}
 QFrame#ToastAccentBar {{ background-color: {accent}; }}
 QPushButton#SearchHistoryClearBtn:hover {{ color: {accent}; }}

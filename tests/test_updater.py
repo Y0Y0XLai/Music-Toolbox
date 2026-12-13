@@ -140,8 +140,10 @@ def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
 
 def test_version_single_source_repo_resolution_and_rate_limit(tmp_path: Path) -> None:
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    pyproject_ver = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["version"]
-    assert APP_VERSION == music_toolbox.__version__ == pyproject_ver
+    pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    assert "version" in pyproject_data["project"].get("dynamic", [])
+    assert pyproject_data["tool"]["hatch"]["version"]["path"] == "src/music_toolbox/__init__.py"
+    assert APP_VERSION == music_toolbox.__version__
 
     assert DEFAULT_GITHUB_REPO == "Y0Y0XLai/Music-Toolbox"
     assert normalize_github_repo("HTTPS://GITHUB.COM/Y0Y0XLai/Music-Toolbox.git") == "Y0Y0XLai/Music-Toolbox"
