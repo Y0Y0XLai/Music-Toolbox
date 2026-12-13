@@ -576,20 +576,26 @@ class MainWindow(
                 QMessageBox.warning(self, "操作失敗", msg)
             self._schedule_tray_sleep_if_idle()
 
+        raw_progress = [0, 0]
+
+        def _on_prog_bytes(done_bytes: int, total_bytes: int) -> None:
+            raw_progress[0] = max(0, int(done_bytes))
+            raw_progress[1] = max(0, int(total_bytes))
+
         def _on_prog(cur: int, tot: int) -> None:
             self._sync_progress_widgets(cur, tot, target=_target())
+            raw_done, raw_tot = raw_progress[0], raw_progress[1]
             if (
                 not is_queue_job
                 and use_speed_callback
-                and tot > 0
-                and cur > 0
-                and cur < tot
+                and raw_tot > 0
+                and 0 < raw_done < raw_tot
                 and self._last_speed_bps > 1.0
                 and not self._workers.is_active_paused()
             ):
-                eta = format_eta(tot - cur, self._last_speed_bps)
+                eta = format_eta(raw_tot - raw_done, self._last_speed_bps)
                 if eta:
-                    pct = int(round((cur / tot) * 100))
+                    pct = max(0, min(100, int(round((raw_done / raw_tot) * 100))))
                     self.status_label.setText(f"下載中 {pct}% · {eta}")
 
         def _dispatch_item(row: int, item: Any) -> None:
@@ -605,6 +611,7 @@ class MainWindow(
             on_error=_err,
             on_status=self.status_label.setText,
             on_progress=_on_prog,
+            on_progress_bytes=_on_prog_bytes if use_worker_callbacks else None,
             on_item=_dispatch_item if use_item_callback else None,
             on_speed=self._on_speed_changed if use_speed_callback else None,
             bind_status=(use_worker_callbacks or use_status_callback),

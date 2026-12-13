@@ -48,7 +48,7 @@ def test_api_quota_capsule_states_and_cooldown() -> None:
 
     cap.update_quota(45, 45, 18.0)
     assert cap.visual_state == "cooldown"
-    assert "冷卻 18s" in cap.label.text()
+    assert "冷卻 18 秒" in cap.label.text()
 
     cap.update_quota(12, 45, 0.0)
     assert cap.visual_state == "normal"
@@ -59,8 +59,9 @@ def test_multi_stage_progress_bar_and_eta() -> None:
     _get_app()
     assert format_eta(0, 1000.0) == ""
     assert format_eta(5000, 0.0) == ""
-    assert format_eta(10_000, 1_000.0) == "約 10s"
-    assert format_eta(125_000, 1_000.0) == "約 2m 05s"
+    assert format_eta(10_000, 1_000.0) == "約 10 秒"
+    assert format_eta(125_000, 1_000.0) == "約 2 分 05 秒"
+    assert format_eta(3_900_000, 1_000.0) == "約 1 小時 05 分"
 
     bar = MultiStageProgressBar()
     bar.set_stage("probing")
@@ -69,7 +70,7 @@ def test_multi_stage_progress_bar_and_eta() -> None:
 
     bar.set_stage("downloading", progress=45, speed_bps=2_000_000.0, downloaded_bytes=10_000_000, total_bytes=20_000_000)
     assert bar.stage_label.text() == "下載中"
-    assert "約 5s" in bar.detail_label.text()
+    assert "約 5 秒" in bar.detail_label.text()
 
     bar.set_stage("packaging", progress=95)
     assert bar.stage_label.text() == "封面／歌詞封裝"

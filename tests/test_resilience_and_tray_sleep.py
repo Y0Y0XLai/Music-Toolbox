@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -318,7 +319,7 @@ def test_output_dir_index_badges_qss_split_stage_bar_and_tray_sleep(tmp_path: Pa
         q_item.total_bytes = 20_000_000
         win._on_gd_queue_item_updated(0, q_item)
         assert win.queue_stage_bar.current_stage == "downloading"
-        assert "約 5s" in win.queue_stage_bar.detail_label.text()
+        assert "約 5 秒" in win.queue_stage_bar.detail_label.text()
 
         q_item.status = "封面／歌詞封裝..."
         assert _queue_item_state(q_item) == "active"
@@ -328,7 +329,43 @@ def test_output_dir_index_badges_qss_split_stage_bar_and_tray_sleep(tmp_path: Pa
         win._on_gd_queue_finished((1, 0))
         assert not win.queue_stage_bar.isVisible()
 
-        # 4. SettingsDialog exposes include_translation_cb cleanly
+        # 4. Foreground direct-download status_label computes ETA from real remaining bytes (not 100 - pct!)
+        eta_ready = threading.Event()
+        eta_release = threading.Event()
+        eta_done = threading.Event()
+
+        def _fake_download_job(*, progress_cb=None, speed_cb=None, status_cb=None, cancel_event=None) -> str:
+            if speed_cb:
+                speed_cb(2_000_000.0)  # 2 MB/s
+            if progress_cb:
+                progress_cb(20_000_000, 60_000_000)  # 40 MB remaining -> 約 20 秒 (NOT 約 1 秒)
+            eta_ready.set()
+            eta_release.wait(timeout=3.0)
+            return "ok"
+
+        win._launch_worker(
+            _fake_download_job,
+            on_success=lambda _res: eta_done.set(),
+            status_text="開始下載...",
+            use_worker_callbacks=True,
+            use_speed_callback=True,
+            job_kind="gd_export",
+        )
+        assert eta_ready.wait(timeout=3.0)
+        deadline = time.monotonic() + 2.0
+        while "約 20 秒" not in win.status_label.text() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert win.status_label.text() == "下載中 33% · 約 20 秒"
+        assert win.progress_pct_label.text() == "33%"
+        eta_release.set()
+        deadline = time.monotonic() + 2.0
+        while not eta_done.is_set() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert eta_done.is_set()
+
+        # 5. SettingsDialog exposes include_translation_cb cleanly
         dlg = SettingsDialog(win.settings, parent=win)
         dlg.include_translation_cb.setChecked(True)
         assert dlg.result_settings().include_translation_lyrics is True

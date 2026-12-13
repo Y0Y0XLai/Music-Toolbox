@@ -546,7 +546,7 @@ class _WindowBuilderMixin:
             fixed_cols={2: 108},
             fit_cols={
                 1: ("音質 / 大小", "24-bit FLAC · 96 kHz"),
-                3: ("狀態", "8.0 MB/s · 約 9s", "38.0 MB / 68.0 MB"),
+                3: ("狀態", "8.0 MB/s · 約 9 秒", "38.0 MB / 68.0 MB"),
                 4: ("建立時間", "12-04 01:23"),
             },
             min_stretch_w=148,

@@ -2004,7 +2004,7 @@ class QualityBadgeButton(SafeComboBox):
 
 
 class LyricOffsetSpinBox(SafeDoubleSpinBox):
-    """Compact 28px lyric delay adjuster: defaults to +0s, 0.1s per step, supports manual input."""
+    """Compact 28px lyric delay adjuster: defaults to +0 秒, 0.1s per step, supports manual input."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -2012,11 +2012,11 @@ class LyricOffsetSpinBox(SafeDoubleSpinBox):
         self.setRange(-60.0, 60.0)
         self.setDecimals(1)
         self.setSingleStep(0.1)
-        self.setSuffix("s")
+        self.setSuffix(" 秒")
         self.setKeyboardTracking(False)
-        self.setFixedWidth(84)
+        self.setFixedWidth(92)
         self.setAccessibleName("歌詞時間延遲（秒）")
-        self.setToolTip("歌詞延遲（+延後 / -提前，步進 0.1s）")
+        self.setToolTip("歌詞延遲（+延後 / -提前，步進 0.1 秒）")
         self.setValue(0.0)
 
     def textFromValue(self, value: float) -> str:
@@ -2026,7 +2026,7 @@ class LyricOffsetSpinBox(SafeDoubleSpinBox):
 
     def valueFromText(self, text: str) -> float:
         raw = text.strip()
-        if raw.endswith(("s", "S")):
+        if raw.endswith(("s", "S", "秒")):
             raw = raw[:-1].strip()
         if not raw or raw in ("+", "-", ".", "+.", "-."):
             return 0.0
@@ -2038,7 +2038,7 @@ class LyricOffsetSpinBox(SafeDoubleSpinBox):
 
     def validate(self, text: str, pos: int) -> tuple[QValidator.State, str, int]:
         raw = text.strip()
-        if raw.endswith(("s", "S")):
+        if raw.endswith(("s", "S", "秒")):
             raw = raw[:-1].strip()
         if raw in ("", "+", "-", ".", "+.", "-."):
             return (QValidator.State.Intermediate, text, pos)

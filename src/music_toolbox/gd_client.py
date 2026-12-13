@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     import httpx
 
 from .audio_probe import probe_remote_audio
+from .formatting import format_bytes
 from .gd_import import extract_netease_playlist_id
 from .image_ops import validate_and_probe_image
 from .io_utils import atomic_write_json
@@ -1715,7 +1716,7 @@ class GDClient:
 
                                 if not paused_mid_stream and total_bytes is not None and downloaded < total_bytes:
                                     raise httpx.RemoteProtocolError(
-                                        f"下載未完整 ({downloaded}/{total_bytes} bytes)"
+                                        f"下載未完整（{format_bytes(downloaded)} / {format_bytes(total_bytes)}）"
                                     )
 
                     if dead_status_code is not None:

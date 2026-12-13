@@ -122,8 +122,8 @@ class ApiQuotaCapsule(QFrame):
     def _format_normal_tooltip(used: int, remaining_sec: float) -> str:
         if used > 0 and remaining_sec > 0.0:
             sec = max(1, int(round(remaining_sec)))
-            rel_txt = f"{sec // 60}m{sec % 60:02d}s" if sec >= 60 else f"{sec}s"
-            return f"1 分鐘滑動額度 · 約 {rel_txt} 後釋放"
+            rel_txt = f"{sec // 60} 分 {sec % 60:02d} 秒" if sec >= 60 else f"{sec} 秒"
+            return f"1 分鐘滑動額度 · 約 {rel_txt}後釋放"
         return "1 分鐘滑動額度"
 
     def event(self, ev: QEvent) -> bool:
@@ -203,7 +203,7 @@ class ApiQuotaCapsule(QFrame):
             self._state = "cooldown"
             self.bar.setVisible(True)
             sec_int = max(1, int(round(self._cooldown_sec)))
-            self.label.setText(f"冷卻 {sec_int}s")
+            self.label.setText(f"冷卻 {sec_int} 秒")
             self.setToolTip("達頻率上限，自動恢復中")
             pct = int(round((self._cooldown_sec / max(1.0, self._cooldown_total)) * 100))
             self._animate_bar_to(pct)

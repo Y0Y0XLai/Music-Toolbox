@@ -15,6 +15,7 @@ class TaskWorker(QThread):
     error_occurred = Signal(str)
     status_changed = Signal(str)
     progress_changed = Signal(int, int)
+    progress_bytes_changed = Signal(object, object)
     item_updated = Signal(int, object)
     speed_changed = Signal(float)
 
@@ -57,8 +58,10 @@ class TaskWorker(QThread):
     def emit_progress(self, current: int, total: int | None) -> None:
         if total and total > 0:
             pct = max(0, min(100, int(current * 100 / total)))
+            self.progress_bytes_changed.emit(int(current), int(total))
             self.progress_changed.emit(pct, 100)
         else:
+            self.progress_bytes_changed.emit(0, 0)
             self.progress_changed.emit(0, 0)
 
     def emit_item(self, index: int, item: Any) -> None:

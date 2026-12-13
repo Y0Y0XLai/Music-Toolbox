@@ -190,18 +190,20 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     win.lyric_combo.setCurrentIndex(0)
     win.lyric_style_combo.setCurrentIndex(enh_idx)
     app.processEvents()
-    assert win.lyric_offset_spin.text() == "+0s"
+    assert win.lyric_offset_spin.text() == "+0 秒"
     win.lyric_offset_spin.stepUp()
     app.processEvents()
-    assert win.lyric_offset_spin.text() == "+0.1s"
+    assert win.lyric_offset_spin.text() == "+0.1 秒"
     assert "<00:01.100>嗚呼" in win.lyrics_edit.toPlainText()
     win.lyric_offset_spin.setValue(0.5)
     app.processEvents()
-    assert win.lyric_offset_spin.text() == "+0.5s"
+    assert win.lyric_offset_spin.text() == "+0.5 秒"
     assert "<00:01.500>嗚呼" in win.lyrics_edit.toPlainText()
+    assert win.lyric_offset_spin.valueFromText("+1.5 秒") == 1.5
+    assert win.lyric_offset_spin.valueFromText("-0.4s") == -0.4
     win.lyric_offset_spin.setValue(0.0)
     app.processEvents()
-    assert win.lyric_offset_spin.text() == "+0s"
+    assert win.lyric_offset_spin.text() == "+0 秒"
     assert "<00:01.000>嗚呼" in win.lyrics_edit.toPlainText()
 
     # Live sync lyric highlight in edit & preview modes

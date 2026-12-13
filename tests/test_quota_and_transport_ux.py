@@ -68,12 +68,15 @@ def test_quota_capsule_live_tooltip_and_icons() -> None:
     try:
         cap.update_quota(3, 45, 0.0, next_release_sec=125.0)
         assert cap.label.text() == "API 3/45"
-        assert "2m05s" in cap.toolTip()
+        assert "2 分 05 秒後釋放" in cap.toolTip()
 
         # Simulate 60s elapsed without polling; hovering recomputes live countdown
         cap._next_release_deadline -= 60.0
         cap.event(QHelpEvent(QEvent.Type.ToolTip, QPoint(4, 4), QPoint(4, 4)))
-        assert "1m05s" in cap.toolTip()
+        assert "1 分 05 秒後釋放" in cap.toolTip()
+
+        cap.update_quota(1, 45, 0.0, next_release_sec=15.0)
+        assert "15 秒後釋放" in cap.toolTip()
 
         cap.update_quota(0, 45, 0.0, next_release_sec=0.0)
         assert cap.label.text() == "API 0/45"

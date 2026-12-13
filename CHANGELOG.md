@@ -2,6 +2,14 @@
 
 本專案版本紀錄格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。
 
+## [0.5.3] - 2026-12-13
+
+### 修正 (Fixed)
+- **修正左下角單曲下載預估時間（ETA）固定顯示 1 秒的問題**：`TaskWorker.emit_progress` 新增 `progress_bytes_changed` 訊號同步傳遞真實 `(downloaded_bytes, total_bytes)`，`MainWindow` 改以實際剩餘位元組與即時速率計算 ETA，不再誤以百分比差值（`100 - pct`）估算。
+
+### 變更 (Changed)
+- **全站時間與容量顯示單位統一為繁體中文**：統一 `format_eta`（`約 X 秒`／`約 X 分 XX 秒`／`約 X 小時 XX 分`）、API 額度膠囊（`冷卻 X 秒`、`約 X 秒後釋放`／`約 X 分 XX 秒後釋放`）、歌詞時間延遲微調器（`+0 秒`、步進 `0.1 秒`，手動輸入同時相容 `秒` 與 `s`）、佇列欄寬範例字串，以及下載未完整與 FLAC 中繼資料過大錯誤提示（改用 `format_bytes` 顯示）。
+
 ## [0.5.2] - 2026-12-13
 
 ### 新增與強化 (Added / Changed)

@@ -10,6 +10,8 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .formatting import format_bytes
+
 if TYPE_CHECKING:
     from mutagen import File as MutagenFile
     from mutagen.flac import FLAC, Picture
@@ -572,7 +574,7 @@ def embed_all_metadata(
             meta_bytes = _flac_metadata_bytes(tmp_path)
             if meta_bytes >= 3_800_000:
                 raise ValueError(
-                    f"FLAC 中繼資料過大 ({meta_bytes} bytes)，超出播放器相容上限，已中止覆寫"
+                    f"FLAC 中繼資料過大（{format_bytes(meta_bytes)}），超出播放器相容上限，已中止覆寫"
                 )
 
     if consume_source:

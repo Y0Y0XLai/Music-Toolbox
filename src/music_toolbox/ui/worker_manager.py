@@ -151,6 +151,7 @@ class WorkerManager:
         on_error: Callable[[str], None],
         on_status: Callable[[str], None] | None = None,
         on_progress: Callable[[int, int], None] | None = None,
+        on_progress_bytes: Callable[[int, int], None] | None = None,
         on_item: Callable[[int, Any], None] | None = None,
         on_speed: Callable[[float], None] | None = None,
         bind_status: bool = False,
@@ -196,6 +197,10 @@ class WorkerManager:
 
         if on_status is not None:
             worker.status_changed.connect(lambda msg, s=seq: s == getattr(self, seq_attr) and on_status(msg))
+        if on_progress_bytes is not None:
+            worker.progress_bytes_changed.connect(
+                lambda cur, tot, s=seq: s == getattr(self, seq_attr) and on_progress_bytes(int(cur), int(tot))
+            )
         if on_progress is not None:
             worker.progress_changed.connect(
                 lambda cur, tot, s=seq: s == getattr(self, seq_attr) and on_progress(cur, tot)
