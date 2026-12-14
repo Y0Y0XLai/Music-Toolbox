@@ -111,7 +111,7 @@ def test_lyrics_two_stage_skips_lrclib_and_second_candidate_on_clean_verbatim(mo
     best, all_cands = fetch_best_lyrics("群青", ["YOASOBI"], album="群青", duration_sec=248.0)
     assert best is not None
     assert best.is_verbatim is True
-    assert Source.LRCLIB not in searched_sources
+    assert Source.LRCLIB in searched_sources  # Parallel query enables LRCLIB cross-alignment
     assert fetched_ids == ["1"]  # Stopped early after clean verbatim candidate #1
     assert len(all_cands) == 1
 
@@ -585,8 +585,8 @@ def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: 
     removed, freed = clear_app_caches(temp_root=tmp_path, include_lddc=False)
     assert removed == 2
     assert freed == 105
-    assert list(icons_dir.iterdir()) == []
-    assert list(upd_dir.iterdir()) == []
+    assert not icons_dir.exists()
+    assert not upd_dir.exists()
     assert keep_file.read_text(encoding="utf-8") == "safe"
 
 

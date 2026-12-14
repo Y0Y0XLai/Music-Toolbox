@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from ..config import TEMP_UI_ICONS_DIR_NAME, get_temp_path
+from ..config import CACHE_UI_ICONS_DIR_NAME, get_cache_path
 from ..image_ops import sample_rgb_pixels
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPalette, QPen
@@ -307,12 +307,11 @@ def _prune_icon_cache_dir(cache_dir: Path, max_files: int = 64) -> None:
         pass
 
 
-@lru_cache(maxsize=64)
 def _qss_icon_url(kind: str, color_hex: str) -> str:
     """Render and cache a smooth antialiased QSS sub-control icon via QImage/QPainter."""
     r, g, b = _hex_to_rgb_int(color_hex)
     tag = f"{r:02X}{g:02X}{b:02X}"
-    cache_dir = get_temp_path(TEMP_UI_ICONS_DIR_NAME)
+    cache_dir = get_cache_path(CACHE_UI_ICONS_DIR_NAME)
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / f"{kind}_{tag}.png"
     if not path.is_file():

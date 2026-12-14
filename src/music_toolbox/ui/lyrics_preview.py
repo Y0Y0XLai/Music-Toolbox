@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPainter
 from PySide6.QtWidgets import (
     QFrame,
@@ -107,6 +107,12 @@ class DualModeLyricsView(QWidget):
         self._styled_active_rows: set[int] = set()
         self._preview_dirty = False
         self._syncing_editor = False
+        self._user_scroll_hold = False
+        self._programmatic_scroll = False
+        self._scroll_resume_timer = QTimer(self)
+        self._scroll_resume_timer.setSingleShot(True)
+        self._scroll_resume_timer.setInterval(3000)
+        self._scroll_resume_timer.timeout.connect(self._on_scroll_resume_timeout)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -187,11 +193,63 @@ class DualModeLyricsView(QWidget):
         card_vbox.addWidget(self.stack, 1)
         layout.addWidget(self.card_frame, 1)
         self.preview_list.installEventFilter(self)
+        self.preview_list.viewport().installEventFilter(self)
         self.raw_editor.installEventFilter(self)
+        p_sb = self.preview_list.verticalScrollBar()
+        p_sb.sliderPressed.connect(self._pause_auto_scroll)
+        p_sb.sliderMoved.connect(lambda _val: self._pause_auto_scroll())
+        p_sb.sliderReleased.connect(self._restart_scroll_resume_timer)
+        p_sb.actionTriggered.connect(self._on_preview_scrollbar_action)
 
     @property
     def view_mode(self) -> str:
         return self._mode
+
+    @property
+    def is_auto_scroll_paused(self) -> bool:
+        return self._user_scroll_hold
+
+    def stop_timers(self) -> None:
+        self._scroll_resume_timer.stop()
+        self._user_scroll_hold = False
+
+    def _pause_auto_scroll(self) -> None:
+        if self._programmatic_scroll or self._mode != "preview":
+            return
+        self._user_scroll_hold = True
+        self._scroll_resume_timer.start(self._scroll_resume_timer.interval())
+
+    def _restart_scroll_resume_timer(self) -> None:
+        if self._user_scroll_hold:
+            self._scroll_resume_timer.start(self._scroll_resume_timer.interval())
+
+    def _on_preview_scrollbar_action(self, _action: int) -> None:
+        if not self._programmatic_scroll and self._mode == "preview":
+            self._pause_auto_scroll()
+
+    def _on_scroll_resume_timeout(self) -> None:
+        if self.preview_list.verticalScrollBar().isSliderDown():
+            self._scroll_resume_timer.start(self._scroll_resume_timer.interval())
+            return
+        self._user_scroll_hold = False
+        if self._mode == "preview" and 0 <= self._active_row < self.preview_list.count():
+            self._scroll_preview_to_row(self._active_row)
+
+    def _resume_auto_scroll_now(self) -> None:
+        self._scroll_resume_timer.stop()
+        self._user_scroll_hold = False
+
+    def _scroll_preview_to_row(self, row: int) -> None:
+        if not (0 <= row < self.preview_list.count()):
+            return
+        self._programmatic_scroll = True
+        try:
+            self.preview_list.scrollToItem(
+                self.preview_list.item(row),
+                QListWidget.ScrollHint.PositionAtCenter,
+            )
+        finally:
+            self._programmatic_scroll = False
 
     def set_theme_colors(self, *, is_dark: bool, accent_hex: str) -> None:
         self._is_dark = is_dark
@@ -213,16 +271,26 @@ class DualModeLyricsView(QWidget):
         self._mode = mode
         self.preview_btn.setChecked(mode == "preview")
         self.edit_btn.setChecked(mode == "edit")
-        self.stack.setCurrentIndex(0 if mode == "preview" else 1)
-        if mode == "preview" and self._preview_dirty:
-            self._rebuild_preview(self.raw_editor.toPlainText())
+        if mode == "edit":
+            self._resume_auto_scroll_now()
+            ed_sb = self.raw_editor.verticalScrollBar()
+            saved_scroll = ed_sb.value()
+            self.stack.setCurrentIndex(1)
+            ed_sb.setValue(saved_scroll)
+        else:
+            self._resume_auto_scroll_now()
+            self.stack.setCurrentIndex(0)
+            if self._preview_dirty:
+                self._rebuild_preview(self.raw_editor.toPlainText())
         if changed:
             self.mode_changed.emit(mode)
 
     def set_lyrics(self, raw_lrc: str) -> None:
+        self._resume_auto_scroll_now()
         self._syncing_editor = True
         try:
             self.raw_editor.setPlainText(raw_lrc or "")
+            self.raw_editor.verticalScrollBar().setValue(0)
         finally:
             self._syncing_editor = False
         if self._mode == "preview":
@@ -258,6 +326,7 @@ class DualModeLyricsView(QWidget):
         self._preview_stack.setCurrentIndex(1 if self._parsed_lines else 0)
 
     def _on_preview_item_clicked(self, item: QListWidgetItem) -> None:
+        self._resume_auto_scroll_now()
         ts = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(ts, (int, float)):
             self.seek_requested.emit(float(ts))
@@ -284,12 +353,13 @@ class DualModeLyricsView(QWidget):
                 target += step
             target = max(0, min(n - 1, target))
 
+        self._resume_auto_scroll_now()
         ts_target = self._parsed_lines[target][0]
         if ts_target is not None:
-            self._set_active_for_row(target)
+            self._set_active_for_row(target, force_scroll=True)
             self.seek_requested.emit(float(ts_target))
         else:
-            self._set_active_for_row(target)
+            self._set_active_for_row(target, force_scroll=True)
         return self._active_row
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
@@ -298,7 +368,14 @@ class DualModeLyricsView(QWidget):
                 set_widget_prop(self.card_frame, "focused", "true")
             elif event.type() == QEvent.Type.FocusOut:
                 set_widget_prop(self.card_frame, "focused", "false")
-        if watched is getattr(self, "preview_list", None) and event.type() == QEvent.Type.KeyPress:
+        preview_list = getattr(self, "preview_list", None)
+        if (
+            preview_list is not None
+            and (watched is preview_list or watched is preview_list.viewport())
+            and event.type() == QEvent.Type.Wheel
+        ):
+            self._pause_auto_scroll()
+        if watched is preview_list and event.type() == QEvent.Type.KeyPress:
             assert isinstance(event, QKeyEvent)
             key = event.key()
             if key == Qt.Key.Key_Up:
@@ -309,7 +386,7 @@ class DualModeLyricsView(QWidget):
                 return True
         return super().eventFilter(watched, event)
 
-    def _set_active_for_row(self, target: int) -> None:
+    def _set_active_for_row(self, target: int, *, force_scroll: bool = False) -> None:
         rows: set[int] = set()
         if 0 <= target < len(self._parsed_lines):
             base_ts = self._parsed_lines[target][0]
@@ -329,11 +406,8 @@ class DualModeLyricsView(QWidget):
             self._active_row = target
             self._active_rows = rows
             self._apply_active_highlight()
-            if 0 <= target < self.preview_list.count():
-                self.preview_list.scrollToItem(
-                    self.preview_list.item(target),
-                    QListWidget.ScrollHint.PositionAtCenter,
-                )
+            if (force_scroll or not self._user_scroll_hold) and 0 <= target < self.preview_list.count():
+                self._scroll_preview_to_row(target)
 
     def set_playback_position(self, position_sec: float) -> int:
         """Highlight active lyric line(s) for ``position_sec`` (including bilingual pairs) and return primary row."""

@@ -206,7 +206,7 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     assert win.lyric_offset_spin.text() == "+0 秒"
     assert "<00:01.000>嗚呼" in win.lyrics_edit.toPlainText()
 
-    # Live sync lyric highlight in edit & preview modes
+    # Live sync lyric highlight in edit & preview modes (edit mode never auto-scrolls away from user)
     win.lyrics_view.set_view_mode("edit")
     monkeypatch.setattr(win.audio_player, "_state", "playing")
     win._on_preview_position_changed(1.2, 248.0)
@@ -215,6 +215,86 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     win._on_preview_state_changed("stopped")
     assert win._last_highlighted_line is None
     assert win.lyrics_edit.extraSelections() == []
+
+    # Lyrics style list (no 括弧逐字, includes 無歌詞), row alignment, clear_lyrics_btn, and unified tooltips
+    style_labels = [win.lyric_style_combo.itemText(i) for i in range(win.lyric_style_combo.count())]
+    assert style_labels == ["增強逐字", "標準逐行", "純文字", "無歌詞"]
+    assert win.refetch_lyrics_btn.toolTip() == "重抓歌詞"
+    assert win.save_lyrics_btn.toolTip() == "另存歌詞"
+    assert win.clear_lyrics_btn.toolTip() == "清除歌詞"
+    assert win.save_cover_btn.toolTip() == "另存封面"
+    assert win.replace_cover_btn.toolTip() == "更換封面"
+    assert win.clear_lyrics_btn.height() == win.save_lyrics_btn.height() == win.refetch_lyrics_btn.height() == 28
+
+    # Right edge of lyric_style_combo aligns flush with right edge of lyric_combo directly below
+    from PySide6.QtCore import QPoint
+
+    style_right = win.lyric_style_combo.mapTo(win, QPoint(win.lyric_style_combo.width(), 0)).x()
+    combo_right = win.lyric_combo.mapTo(win, QPoint(win.lyric_combo.width(), 0)).x()
+    assert abs(style_right - combo_right) <= 1
+
+    # Switching to 無歌詞 clears lyrics cleanly, disables refetch, and restores when switching back to 標準逐行
+    none_idx = win.lyric_style_combo.findData(LyricsStyle.NONE)
+    line_idx = win.lyric_style_combo.findData(LyricsStyle.LINE_LRC)
+    assert none_idx >= 0 and line_idx >= 0
+    win.lyric_style_combo.setCurrentIndex(none_idx)
+    app.processEvents()
+    assert win.lyrics_edit.toPlainText() == ""
+    assert win.lyric_type_badge.text() == "無歌詞"
+    assert win.save_lyrics_btn.isEnabled() is False
+    assert win.clear_lyrics_btn.isEnabled() is False
+    assert win.refetch_lyrics_btn.isEnabled() is False
+    assert win.refetch_lyrics_btn.toolTip() == "無歌詞模式"
+    assert win.lyric_offset_spin.isVisible() is False
+
+    # SettingsDialog NONE linkage disables ms_digits, translation, and sidecar LRC toggles cleanly
+    from dataclasses import replace as _dc_replace
+
+    sdlg = SettingsDialog(win.settings, parent=win)
+    try:
+        assert sdlg.lyrics_style_combo.currentData() == LyricsStyle.NONE
+        assert sdlg.ms_digits_combo.isEnabled() is False
+        assert sdlg.include_translation_cb.isEnabled() is False
+        assert sdlg.export_sidecar_lrc_cb.isEnabled() is False
+        sdlg.lyrics_style_combo.setCurrentIndex(sdlg.lyrics_style_combo.findData(LyricsStyle.LINE_LRC))
+        assert sdlg.ms_digits_combo.isEnabled() is True
+        assert sdlg.include_translation_cb.isEnabled() is True
+        assert sdlg.export_sidecar_lrc_cb.isEnabled() is True
+    finally:
+        sdlg.close()
+
+    # Applying lyrics_style via SettingsDialog save path stays 100% synced with inline dropdown
+    win._commit_dialog_settings(_dc_replace(win.settings, lyrics_style=LyricsStyle.LINE_LRC))
+    app.processEvents()
+    assert "嗚呼" in win.lyrics_edit.toPlainText()
+    assert win.save_lyrics_btn.isEnabled() is True
+    assert win.clear_lyrics_btn.isEnabled() is True
+    assert win.refetch_lyrics_btn.isEnabled() is True
+    assert win.refetch_lyrics_btn.toolTip() == "重抓歌詞"
+
+    # Clicking clear_lyrics_btn clears editor/preview, survives tab switches, and marks queue export edited_lyrics=""
+    win.clear_lyrics_btn.click()
+    app.processEvents()
+    assert win.lyrics_edit.toPlainText() == ""
+    assert win.lyric_type_badge.text() == "無歌詞"
+    assert win.save_lyrics_btn.isEnabled() is False
+    assert win.clear_lyrics_btn.isEnabled() is False
+    assert win._lyrics_cleared is True
+    win.set_mode("local")
+    app.processEvents()
+    win.set_mode("gd")
+    app.processEvents()
+    assert win._lyrics_cleared is True
+    assert win.lyric_type_badge.text() == "無歌詞"
+    assert win.lyrics_edit.toPlainText() == ""
+    assert win._current_bundle is not None
+    cur_tr = win._current_bundle.selected_track
+    win._add_tracks_to_gd_queue([cur_tr], candidate_pool=[cur_tr])
+    assert win._gd_queue[-1].edited_lyrics == ""
+    win._clear_gd_queue()
+    win.lyric_combo.setCurrentIndex(0)
+    win._on_lyric_candidate_changed(0)
+    app.processEvents()
     win.lyrics_view.set_view_mode("preview")
 
     # Theme switching + adaptive cover accent extraction

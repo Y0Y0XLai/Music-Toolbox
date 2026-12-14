@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,15 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _GITHUB_URL_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
+CACHE_DIR_NAME = "cache"
+CACHE_UI_ICONS_DIR_NAME = "ui_icons"
+CACHE_UPDATES_DIR_NAME = "updates"
+CACHE_PREVIEW_DIR_NAME = "preview"
+CACHE_LDDC_DIR_NAME = "lddc"
+CACHE_UPDATE_CACHE_NAME = "update_cache.json"
+CACHE_RATE_LIMIT_NAME = "rate_limit.json"
+UPDATE_LOG_NAME = "update.log"
+
 TEMP_UI_ICONS_DIR_NAME = "music_toolbox_ui_icons"
 TEMP_UPDATES_DIR_NAME = "music_toolbox_updates"
 TEMP_PREVIEW_DIR_NAME = "music_toolbox_preview_cache"
@@ -32,12 +43,62 @@ TEMP_UPDATE_STAGING_PREFIX = "mtb_update_"
 TEMP_UPDATE_LOG_NAME = "music_toolbox_update.log"
 TEMP_UPDATE_CACHE_NAME = "music_toolbox_update_cache.json"
 TEMP_RATE_LIMIT_NAME = "music_toolbox_rate_limit.json"
+_WRITABLE_CACHE_ROOTS: dict[str, bool] = {}
 
 
 def get_temp_path(*parts: str, temp_root: Path | None = None) -> Path:
     """Resolve a unified temporary file or folder path under the system temp directory."""
     base = temp_root if temp_root is not None else Path(tempfile.gettempdir())
     return base.joinpath(*parts)
+
+
+def _is_writable_cache_dir(candidate: Path) -> bool:
+    key = str(candidate)
+    cached = _WRITABLE_CACHE_ROOTS.get(key)
+    if cached is not None and candidate.is_dir():
+        return cached
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        probe = candidate / ".mtb_write_probe"
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        _WRITABLE_CACHE_ROOTS[key] = True
+        return True
+    except OSError:
+        _WRITABLE_CACHE_ROOTS[key] = False
+        return False
+
+
+def _is_portable_cache_writable(app_root: Path) -> bool:
+    """Check whether `<app_root>/cache` is writable without creating `cache/` unnecessarily."""
+    candidate = app_root / CACHE_DIR_NAME
+    cached = _WRITABLE_CACHE_ROOTS.get(str(candidate))
+    if cached is not None and candidate.is_dir():
+        return cached
+    probe_parent = candidate if candidate.is_dir() else app_root
+    try:
+        probe = probe_parent / ".mtb_write_probe"
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def get_cache_root(*, app_root: Path | None = None, temp_root: Path | None = None) -> Path:
+    """Return portable `<app_root>/cache` when writable, falling back to `%TEMP%/music_toolbox_cache`."""
+    root = app_root if app_root is not None else get_app_root()
+    candidate = root / CACHE_DIR_NAME
+    if _is_writable_cache_dir(candidate):
+        return candidate
+    fallback = get_temp_path("music_toolbox_cache", temp_root=temp_root)
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def get_cache_path(*parts: str, app_root: Path | None = None, temp_root: Path | None = None) -> Path:
+    """Resolve a portable cache file or directory path inside `<app_root>/cache` (with read-only fallback)."""
+    return get_cache_root(app_root=app_root, temp_root=temp_root).joinpath(*parts)
 
 
 def normalize_github_repo(raw: Any) -> str:
@@ -387,26 +448,87 @@ def _clear_directory_contents(directory: Path) -> tuple[int, int]:
     return removed, freed
 
 
-def clear_app_caches(
+def _clear_legacy_appdata_lddc() -> tuple[int, int]:
+    """Remove legacy AppData LDDC cache/logs created by older versions, skipping standalone LDDC installs."""
+    if sys.platform != "win32":
+        return 0, 0
+
+    removed = 0
+    freed = 0
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    roaming_app = os.environ.get("APPDATA", "").strip()
+    local_lddc = Path(local_app) / "LDDC" if local_app else None
+    roaming_lddc = Path(roaming_app) / "LDDC" if roaming_app else None
+
+    # Never touch AppData\*\LDDC if the user has an independent standalone LDDC GUI installation
+    if (local_lddc is not None and (local_lddc / "info.json").is_file()) or (
+        roaming_lddc is not None and (roaming_lddc / "config.json").is_file()
+    ):
+        return 0, 0
+
+    for root_dir in (local_lddc, roaming_lddc):
+        if root_dir is None or not root_dir.is_dir():
+            continue
+        rem, fr = _clear_directory_contents(root_dir)
+        removed += rem
+        freed += fr
+        try:
+            if not any(root_dir.iterdir()):
+                root_dir.rmdir()
+        except OSError:
+            pass
+    return removed, freed
+
+
+def _dir_latest_mtime(directory: Path) -> float:
+    """Return the most recent mtime among a directory and its immediate children."""
+    latest = directory.stat().st_mtime
+    try:
+        for child in directory.iterdir():
+            try:
+                latest = max(latest, child.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return latest
+
+
+def _clear_legacy_temp_artifacts(
+    base_tmp: Path,
     *,
-    temp_root: Path | None = None,
-    include_lddc: bool = True,
+    include_fallback_cache: bool,
+    min_staging_age_sec: float = 0.0,
 ) -> tuple[int, int]:
-    """Remove temporary UI/update artifacts and optional LDDC lyrics cache without touching user data."""
-    base_tmp = temp_root if temp_root is not None else Path(tempfile.gettempdir())
+    """Remove pre-portable `%TEMP%/music_toolbox_*` artifacts and aged `mtb_update_*` staging dirs."""
     removed_total = 0
     freed_total = 0
-
-    for sub in (TEMP_UI_ICONS_DIR_NAME, TEMP_UPDATES_DIR_NAME, TEMP_PREVIEW_DIR_NAME):
-        rem, freed = _clear_directory_contents(base_tmp / sub)
+    dirs_to_clear: tuple[str, ...] = (
+        TEMP_UI_ICONS_DIR_NAME,
+        TEMP_UPDATES_DIR_NAME,
+        TEMP_PREVIEW_DIR_NAME,
+        *(("music_toolbox_cache",) if include_fallback_cache else ()),
+    )
+    for sub in dirs_to_clear:
+        sub_dir = base_tmp / sub
+        rem, freed = _clear_directory_contents(sub_dir)
         removed_total += rem
         freed_total += freed
+        if sub_dir.is_dir():
+            try:
+                if not any(sub_dir.iterdir()):
+                    sub_dir.rmdir()
+            except OSError:
+                pass
 
     if base_tmp.is_dir():
+        now = time.time()
         for entry in list(base_tmp.glob(f"{TEMP_UPDATE_STAGING_PREFIX}*")):
             if not entry.is_dir():
                 continue
             try:
+                if min_staging_age_sec > 0.0 and (now - _dir_latest_mtime(entry)) < min_staging_age_sec:
+                    continue
                 sub_files = [p for p in entry.rglob("*") if p.is_file()]
                 sub_bytes = sum(p.stat().st_size for p in sub_files)
                 shutil.rmtree(entry, ignore_errors=False)
@@ -425,29 +547,101 @@ def clear_app_caches(
                 except Exception:
                     pass
 
-    if include_lddc:
+    return removed_total, freed_total
+
+
+def cleanup_legacy_external_caches(
+    *,
+    app_root: Path | None = None,
+    temp_root: Path | None = None,
+    min_staging_age_sec: float = 300.0,
+) -> tuple[int, int]:
+    """Automatically sweep pre-v0.5.4 `%TEMP%` and `AppData\\*\\LDDC` residue once portable cache is active.
+
+    Skips cleanup when `<app_root>` is read-only (fallback mode) and leaves recent `mtb_update_*`
+    staging directories (< `min_staging_age_sec`) untouched so active updates never race.
+    """
+    root = app_root if app_root is not None else get_app_root()
+    if not _is_portable_cache_writable(root):
+        return 0, 0
+
+    base_tmp = temp_root if temp_root is not None else Path(tempfile.gettempdir())
+    removed_total, freed_total = _clear_legacy_temp_artifacts(
+        base_tmp,
+        include_fallback_cache=False,
+        min_staging_age_sec=max(0.0, float(min_staging_age_sec)),
+    )
+    try:
+        rem, freed = _clear_legacy_appdata_lddc()
+        removed_total += rem
+        freed_total += freed
+    except Exception:
+        pass
+    return removed_total, freed_total
+
+
+def clear_app_caches(
+    *,
+    app_root: Path | None = None,
+    temp_root: Path | None = None,
+    include_lddc: bool = True,
+    include_legacy_temp: bool = True,
+) -> tuple[int, int]:
+    """Remove portable cache artifacts, optional LDDC cache, and legacy temp/AppData leftovers."""
+    removed_total = 0
+    freed_total = 0
+
+    # 1. Portable <app_root>/cache (skipped when caller isolates temp_root-only in tests)
+    clean_portable = app_root is not None or temp_root is None
+    if clean_portable:
+        target_root = app_root if app_root is not None else get_app_root()
+        if include_lddc:
+            try:
+                if "LDDC.common.data.cache" in sys.modules:
+                    lddc_cache_mod = sys.modules["LDDC.common.data.cache"]
+                    lddc_cache = getattr(lddc_cache_mod, "cache", None)
+                    if lddc_cache is not None:
+                        lddc_cache.clear()
+                        lddc_cache.close()
+            except Exception:
+                pass
+        portable_cache = target_root / CACHE_DIR_NAME
+        if portable_cache.is_dir():
+            rem, freed = _clear_directory_contents(portable_cache)
+            removed_total += rem
+            freed_total += freed
+            try:
+                if not any(portable_cache.iterdir()):
+                    portable_cache.rmdir()
+            except OSError:
+                pass
+        upd_log = target_root / "logs" / UPDATE_LOG_NAME
+        if upd_log.is_file():
+            try:
+                sz = upd_log.stat().st_size
+                upd_log.unlink(missing_ok=True)
+                removed_total += 1
+                freed_total += sz
+            except OSError:
+                pass
+
+    # 2. Legacy %TEMP% artifacts (and explicit temp_root in tests)
+    if include_legacy_temp or temp_root is not None:
+        base_tmp = temp_root if temp_root is not None else Path(tempfile.gettempdir())
+        rem, freed = _clear_legacy_temp_artifacts(
+            base_tmp,
+            include_fallback_cache=True,
+            min_staging_age_sec=0.0,
+        )
+        removed_total += rem
+        freed_total += freed
+
+    # 3. Legacy AppData\*\LDDC residue from versions before portable LDDC isolation
+    if include_lddc and clean_portable:
         try:
-            from LDDC.common.data.cache import cache as lddc_cache
-            from LDDC.common.paths import cache_dir as lddc_cache_dir, log_dir as lddc_log_dir
-
-            cache_path = Path(lddc_cache_dir)
-            before_bytes = (
-                sum(p.stat().st_size for p in cache_path.rglob("*") if p.is_file())
-                if cache_path.is_dir()
-                else 0
-            )
-            cleared_entries = int(lddc_cache.clear() or 0)
-            after_bytes = (
-                sum(p.stat().st_size for p in cache_path.rglob("*") if p.is_file())
-                if cache_path.is_dir()
-                else 0
-            )
-            removed_total += cleared_entries
-            freed_total += max(0, before_bytes - after_bytes)
-
-            log_rem, log_freed = _clear_directory_contents(Path(lddc_log_dir))
-            removed_total += log_rem
-            freed_total += log_freed
+            rem, freed = _clear_legacy_appdata_lddc()
+            removed_total += rem
+            freed_total += freed
         except Exception:
             pass
 

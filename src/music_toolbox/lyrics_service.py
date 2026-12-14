@@ -7,13 +7,18 @@ import logging
 import queue
 import re
 import sqlite3
+import statistics
+import sys
 import threading
 import time
+import types
+import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from .matcher import detect_variant_tokens, strip_benign_edition
+from .config import CACHE_LDDC_DIR_NAME, get_cache_path
+from .matcher import detect_variant_tokens, normalize_trad_to_simp, strip_benign_edition
 from .models import DownloadCancelledError, LyricResult, LyricsStyle
 
 if TYPE_CHECKING:
@@ -63,6 +68,81 @@ _SOURCE_NAMES: dict[Any, str] = {}
 _SOURCE_PRIORITY: dict[Any, int] = {}
 
 
+def _install_portable_lddc_paths(app_root: Path | None = None) -> Path:
+    """Redirect LDDC's cache/config/log directories into `<app_root>/cache/lddc` before LDDC initializes."""
+    lddc_root = get_cache_path(CACHE_LDDC_DIR_NAME, app_root=app_root)
+    existing = sys.modules.get("LDDC.common.paths")
+    if existing is not None:
+        return Path(getattr(existing, "data_dir", lddc_root))
+
+    cache_dir = lddc_root / "cache"
+    log_dir = lddc_root / "logs"
+    config_dir = lddc_root / "config"
+    auto_save_dir = lddc_root / "auto_save"
+    default_save_lyrics_dir = lddc_root / "lyrics"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def create_directories(dirs: list[Path]) -> None:
+        for directory in dirs:
+            directory.mkdir(parents=True, exist_ok=True)
+
+    paths_mod = types.ModuleType("LDDC.common.paths")
+    paths_mod.__all__ = [  # type: ignore[attr-defined]
+        "auto_save_dir",
+        "cache_dir",
+        "config_dir",
+        "data_dir",
+        "default_save_lyrics_dir",
+        "log_dir",
+    ]
+    paths_mod.config_dir = config_dir  # type: ignore[attr-defined]
+    paths_mod.data_dir = lddc_root  # type: ignore[attr-defined]
+    paths_mod.cache_dir = cache_dir  # type: ignore[attr-defined]
+    paths_mod.log_dir = log_dir  # type: ignore[attr-defined]
+    paths_mod.auto_save_dir = auto_save_dir  # type: ignore[attr-defined]
+    paths_mod.default_save_lyrics_dir = default_save_lyrics_dir  # type: ignore[attr-defined]
+    paths_mod.command_line = None  # type: ignore[attr-defined]
+    paths_mod.create_directories = create_directories  # type: ignore[attr-defined]
+    sys.modules["LDDC.common.paths"] = paths_mod
+    try:
+        import LDDC.common as lddc_common
+
+        lddc_common.paths = paths_mod  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    return lddc_root
+
+
+def _neuter_lddc_logger() -> None:
+    """Restore Qt's global message handler and detach LDDC's unrotated FileHandler."""
+    try:
+        from PySide6.QtCore import qInstallMessageHandler
+
+        qInstallMessageHandler(None)
+    except Exception:
+        pass
+    try:
+        lddc_log = logging.getLogger("LDDC")
+        lddc_log.setLevel(logging.ERROR)
+        for handler in list(lddc_log.handlers):
+            if isinstance(handler, logging.FileHandler):
+                log_file = Path(getattr(handler, "baseFilename", ""))
+                lddc_log.removeHandler(handler)
+                try:
+                    handler.close()
+                except Exception:
+                    pass
+                if log_file.is_file():
+                    try:
+                        log_file.unlink(missing_ok=True)
+                        if log_file.parent.is_dir() and not any(log_file.parent.iterdir()):
+                            log_file.parent.rmdir()
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+
 def _ensure_lddc_loaded() -> None:
     """Import LDDC lazily on first lyric fetch/format so app startup never blocks on LDDC initialization."""
     global _LDDC_LOADED
@@ -71,6 +151,7 @@ def _ensure_lddc_loaded() -> None:
     with _LDDC_LOAD_LOCK:
         if _LDDC_LOADED:
             return
+        _install_portable_lddc_paths()
         from LDDC.common.models import (
             Lyrics,
             LyricsData,
@@ -86,6 +167,8 @@ def _ensure_lddc_loaded() -> None:
         from LDDC.core.algorithm import calculate_artist_score, calculate_title_score, text_difference
         from LDDC.core.api.lyrics import get_lyrics, search
         from LDDC.core.converter.lrc import lyrics_line2str
+
+        _neuter_lddc_logger()
 
         g = globals()
         for k, v in {
@@ -292,6 +375,11 @@ _META_HEADER_LINE_RE = re.compile(r"^\[[a-zA-Z]+:[^\]]*\]$")
 _TIMESTAMP_TAG_RE = re.compile(r"[\[<]\d{1,3}:\d{2}(?:\.\d{1,3})?[\]>]")
 _SHIFT_TS_RE = re.compile(r"([\[<])(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?([\]>])")
 _FIRST_LINE_TS_RE = re.compile(r"^\s*\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
+_LYRIC_UNIT_RE = re.compile(
+    r"[A-Za-z0-9']+[^\sA-Za-z0-9'\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]*\s*"
+    r"|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af][^\sA-Za-z0-9'\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]*\s*"
+    r"|\S+\s*"
+)
 
 
 def _parse_ts_parts(mm: int, ss: int, frac: str | None) -> tuple[int, int]:
@@ -681,6 +769,281 @@ def uncensor_lddc_lyrics(
     return patched_lyrics, restored_total
 
 
+def _norm_align_chars(text: str) -> tuple[str, list[int]]:
+    """Return normalized lowercase/simplified alphanumeric & CJK sequence and each char's original index."""
+    chars: list[str] = []
+    orig_indices: list[int] = []
+    for idx, ch in enumerate(text):
+        n = normalize_trad_to_simp(unicodedata.normalize("NFKC", ch)).lower()
+        for sub in n:
+            if sub.isalnum():
+                chars.append(sub)
+                orig_indices.append(idx)
+    return "".join(chars), orig_indices
+
+
+def _split_lyric_units(text: str) -> list[tuple[int, int, str]]:
+    """Split a lyric line into word units (Latin) and char units (CJK/Kana/Hangul) covering every character."""
+    units: list[tuple[int, int, str]] = []
+    pos = 0
+    for m in _LYRIC_UNIT_RE.finditer(text):
+        if m.start() > pos:
+            if units:
+                u0, _, ut = units[-1]
+                units[-1] = (u0, m.start(), ut + text[pos : m.start()])
+            else:
+                units.append((pos, m.start(), text[pos : m.start()]))
+        units.append((m.start(), m.end(), m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        if units:
+            u0, _, ut = units[-1]
+            units[-1] = (u0, len(text), ut + text[pos:])
+        else:
+            units.append((pos, len(text), text[pos:]))
+    return units
+
+
+def _line_align_similarity(ref_norm: str, verb_raw: str, verb_norm: str) -> float:
+    if not ref_norm or not verb_norm:
+        return 0.0
+    if "*" in verb_raw:
+        # Compensate for censored tokens in verbatim source so explicit LRCLIB lines still match strongly
+        mask_chars = verb_raw.count("*")
+        sim = SequenceMatcher(None, ref_norm, verb_norm).ratio()
+        boost = min(0.28, mask_chars / max(4, len(ref_norm)))
+        return min(1.0, sim + boost)
+    return SequenceMatcher(None, ref_norm, verb_norm).ratio()
+
+
+def _verbatim_char_timeline(verb_line: LyricsLine) -> tuple[str, list[tuple[int, int] | None]]:
+    """Expand a verbatim LyricsLine into a per-character (start_ms, end_ms) timeline."""
+    parts: list[str] = []
+    timeline: list[tuple[int, int] | None] = []
+    for w in verb_line.words:
+        txt = w.text or ""
+        if not txt:
+            continue
+        parts.append(txt)
+        n = len(txt)
+        if w.start is not None:
+            w_s = int(w.start)
+            w_e = int(w.end) if w.end is not None and w.end >= w_s else w_s
+            span = max(0, w_e - w_s)
+            for k in range(n):
+                c0 = w_s + int(round((span * k) / n))
+                c1 = w_s + int(round((span * (k + 1)) / n))
+                timeline.append((c0, max(c0, c1)))
+        else:
+            timeline.extend([None] * n)
+    return "".join(parts), timeline
+
+
+def align_lrclib_to_verbatim(
+    lrclib_lyrics: Any,
+    verbatim_lyrics: Any,
+) -> tuple[Any | None, int, int]:
+    """Cross-align LRCLIB synced lines with a verbatim source's real word timestamps to build Enhanced LRC."""
+    _ensure_lddc_loaded()
+    ref_lines = list(lrclib_lyrics.get("orig") or [])
+    verb_lines = list(verbatim_lyrics.get("orig") or [])
+    if not ref_lines or not verb_lines or verbatim_lyrics.types.get("orig") != LyricsType.VERBATIM:
+        return None, 0, 0
+
+    # Pre-compute normalized forms and start timestamps for verbatim lines
+    verb_meta: list[tuple[LyricsLine, int | None, str, str, list[int], list[tuple[int, int] | None]]] = []
+    for vl in verb_lines:
+        v_raw, v_tl = _verbatim_char_timeline(vl)
+        if not v_raw.strip() or not any(t is not None for t in v_tl):
+            continue
+        v_norm, v_idx = _norm_align_chars(v_raw)
+        if not v_norm:
+            continue
+        verb_meta.append((vl, _line_start_ms(vl), v_raw, v_norm, v_idx, v_tl))
+    if not verb_meta:
+        return None, 0, 0
+
+    # 1. Estimate global intro/offset difference (ref_start - verb_start) via median of strong text matches
+    offset_samples: list[int] = []
+    for rl in ref_lines:
+        r_start = _line_start_ms(rl)
+        r_raw = _line_text(rl).strip()
+        if r_start is None or not r_raw:
+            continue
+        r_norm, _ = _norm_align_chars(r_raw)
+        if len(r_norm) < 4:
+            continue
+        best_sim = 0.0
+        best_diff: int | None = None
+        for _vl, v_start, v_raw, v_norm, _v_idx, _v_tl in verb_meta:
+            if v_start is None or abs(r_start - v_start) > 5000:
+                continue
+            sim = _line_align_similarity(r_norm, v_raw, v_norm)
+            if sim >= 0.75 and sim > best_sim:
+                best_sim = sim
+                best_diff = r_start - v_start
+        if best_diff is not None:
+            offset_samples.append(best_diff)
+    global_offset_ms = int(round(statistics.median(offset_samples))) if offset_samples else 0
+
+    # 2. Align each LRCLIB line against its closest matching verbatim line
+    nonempty_count = 0
+    aligned_count = 0
+    out_lines: list[LyricsLine] = []
+
+    for i, rl in enumerate(ref_lines):
+        r_raw = _line_text(rl)
+        r_stripped = r_raw.strip()
+        r_start = _line_start_ms(rl)
+        next_start: int | None = None
+        for nxt in ref_lines[i + 1 :]:
+            ns = _line_start_ms(nxt)
+            if ns is not None and (r_start is None or ns > r_start):
+                next_start = ns
+                break
+        if not r_stripped:
+            continue
+        nonempty_count += 1
+        r_norm, r_idx = _norm_align_chars(r_stripped)
+
+        best_entry = None
+        best_score = -1.0
+        if r_norm:
+            expected_v = (r_start - global_offset_ms) if r_start is not None else None
+            pool = (
+                [e for e in verb_meta if e[1] is not None and abs(e[1] - expected_v) <= 4000]
+                if expected_v is not None
+                else verb_meta
+            )
+            if not pool:
+                pool = verb_meta
+            for entry in pool:
+                _vl, v_start, v_raw, v_norm, _v_idx, _v_tl = entry
+                sim = _line_align_similarity(r_norm, v_raw, v_norm)
+                if sim < 0.60:
+                    continue
+                time_bonus = 0.0
+                if expected_v is not None and v_start is not None:
+                    time_bonus = max(0.0, 1.0 - abs(v_start - expected_v) / 4000.0) * 0.25
+                sc = sim + time_bonus
+                if sc > best_score:
+                    best_score = sc
+                    best_entry = entry
+
+        if best_entry is None:
+            l_end = rl.end if rl.end is not None else next_start
+            out_lines.append(LyricsLine(r_start, l_end, [LyricsWord(r_start, l_end, r_stripped)]))
+            continue
+
+        vl, v_start, _v_raw, v_norm, v_idx, v_tl = best_entry
+        if r_start is not None and v_start is not None:
+            shift = r_start - v_start
+        else:
+            shift = global_offset_ms
+
+        # Transfer per-char timestamps across equal aligned spans
+        matcher = SequenceMatcher(None, r_norm, v_norm)
+        r_char_times: dict[int, tuple[int, int]] = {}
+        for tag, a0, a1, b0, b1 in matcher.get_opcodes():
+            if tag != "equal":
+                continue
+            for k in range(a1 - a0):
+                vt = v_tl[v_idx[b0 + k]]
+                if vt is not None:
+                    s_ms = max(0, vt[0] + shift)
+                    e_ms = max(s_ms, vt[1] + shift)
+                    r_char_times[r_idx[a0 + k]] = (s_ms, e_ms)
+
+        if not r_char_times:
+            l_end = rl.end if rl.end is not None else next_start
+            out_lines.append(LyricsLine(r_start, l_end, [LyricsWord(r_start, l_end, r_stripped)]))
+            continue
+
+        units = _split_lyric_units(r_stripped)
+        unit_spans: list[list[int | None]] = []
+        for u0, u1, _ut in units:
+            hits = [r_char_times[pos] for pos in range(u0, u1) if pos in r_char_times]
+            if hits:
+                unit_spans.append([min(h[0] for h in hits), max(h[1] for h in hits)])
+            else:
+                unit_spans.append([None, None])
+
+        # Determine outer line bounds for interpolating any unmatched word spans
+        v_end = vl.words[-1].end if (vl.words and vl.words[-1].end is not None) else vl.end
+        est_line_start = (
+            r_start
+            if r_start is not None
+            else min(sp[0] for sp in unit_spans if sp[0] is not None)
+        )
+        est_line_end = (
+            max(est_line_start, v_end + shift)
+            if v_end is not None
+            else max(sp[1] for sp in unit_spans if sp[1] is not None)
+        )
+        if next_start is not None and next_start > est_line_start:
+            est_line_end = min(est_line_end, next_start)
+
+        # Interpolate unmatched gaps linearly by character weight between neighboring known anchors
+        n_u = len(units)
+        idx_u = 0
+        while idx_u < n_u:
+            if unit_spans[idx_u][0] is not None:
+                idx_u += 1
+                continue
+            gap_start = idx_u
+            while idx_u < n_u and unit_spans[idx_u][0] is None:
+                idx_u += 1
+            gap_end = idx_u
+            t0 = (
+                int(unit_spans[gap_start - 1][1])
+                if gap_start > 0 and unit_spans[gap_start - 1][1] is not None
+                else est_line_start
+            )
+            t1 = (
+                int(unit_spans[gap_end][0])
+                if gap_end < n_u and unit_spans[gap_end][0] is not None
+                else est_line_end
+            )
+            t1 = max(t0, t1)
+            weights = [max(1, len(units[k][2].strip())) for k in range(gap_start, gap_end)]
+            total_w = sum(weights)
+            acc = 0
+            for offset_k, w_len in enumerate(weights):
+                g_s = t0 + int(round((t1 - t0) * acc / total_w))
+                acc += w_len
+                g_e = t0 + int(round((t1 - t0) * acc / total_w))
+                unit_spans[gap_start + offset_k] = [g_s, max(g_s, g_e)]
+
+        # Enforce strictly non-decreasing monotonic bounds within line
+        words: list[LyricsWord] = []
+        prev_ms = est_line_start
+        for (_u0, _u1, u_txt), (ws, we) in zip(units, unit_spans):
+            s_val = max(prev_ms, int(ws if ws is not None else prev_ms))
+            e_val = max(s_val, int(we if we is not None else s_val))
+            if next_start is not None and next_start > est_line_start:
+                s_val = min(s_val, next_start)
+                e_val = min(e_val, next_start)
+            words.append(LyricsWord(s_val, e_val, u_txt))
+            prev_ms = e_val
+
+        line_s = words[0].start if words else est_line_start
+        line_e = words[-1].end if words else est_line_end
+        out_lines.append(LyricsLine(line_s, line_e, words))
+        aligned_count += 1
+
+    if nonempty_count == 0 or aligned_count < 1 or (aligned_count / nonempty_count) < 0.50:
+        return None, aligned_count, nonempty_count
+
+    synthesized = Lyrics(lrclib_lyrics.info)
+    synthesized.types = dict(lrclib_lyrics.types)
+    synthesized.types["orig"] = LyricsType.VERBATIM
+    synthesized.tags = dict(lrclib_lyrics.tags)
+    synthesized["orig"] = LyricsData(out_lines)
+    if "ts" in verbatim_lyrics:
+        synthesized["ts"] = verbatim_lyrics["ts"]
+    return synthesized, aligned_count, nonempty_count
+
+
 def _match_translation_lines(
     orig_lines: LyricsData,
     ts_lines: LyricsData | None,
@@ -738,6 +1101,8 @@ def format_lddc_lyrics_orig_only(
         else [None] * len(orig_lines)
     )
 
+    if style == LyricsStyle.NONE:
+        return ""
     if style == LyricsStyle.PLAIN_TEXT:
         plain_lines: list[str] = []
         for idx, line in enumerate(orig_lines):
@@ -755,9 +1120,7 @@ def format_lddc_lyrics_orig_only(
         match style:
             case LyricsStyle.ENHANCED_LRC:
                 fmt = LyricsFormat.ENHANCEDLRC
-            case LyricsStyle.VERBATIM_LRC:
-                fmt = LyricsFormat.VERBATIMLRC
-            case LyricsStyle.LINE_LRC:
+            case _:
                 fmt = LyricsFormat.LINEBYLINELRC
     else:
         fmt = LyricsFormat.LINEBYLINELRC
@@ -813,6 +1176,8 @@ def reformat_lyric_result(
     include_translation: bool = False,
 ) -> str:
     """Re-render an existing LyricResult into a different LyricsStyle locally without re-fetching."""
+    if style == LyricsStyle.NONE:
+        return ""
     if result.raw_lyrics is not None:
         return format_lddc_lyrics_orig_only(
             result.raw_lyrics,
@@ -1105,7 +1470,9 @@ def fetch_best_lyrics(
     include_translation: bool = False,
     force_refresh: bool = False,
 ) -> tuple[LyricResult | None, list[LyricResult]]:
-    """Fetch verbatim original lyrics (with optional bilingual translation, LRCLIB uncensoring & GD fallback)."""
+    """Fetch verbatim original lyrics (with optional bilingual translation, LRCLIB cross-alignment & GD fallback)."""
+    if style == LyricsStyle.NONE:
+        return None, []
     _ensure_lddc_loaded()
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCancelledError("已取消")
@@ -1119,9 +1486,9 @@ def fetch_best_lyrics(
     orig_artist = " / ".join(a for a in artists if a)
     duration_ms = int(round(duration_sec * 1000)) if duration_sec else None
 
-    # Stage 1: query verbatim-capable sources concurrently
+    # Query verbatim-capable sources and LRCLIB concurrently; straggler_grace_sec prevents slow overseas stalls
     collected = _run_source_stage(
-        (Source.QM, Source.KG, Source.NE),
+        (Source.QM, Source.KG, Source.NE, Source.LRCLIB),
         clean_title=clean_title,
         artists=artists,
         album=album,
@@ -1132,35 +1499,10 @@ def fetch_best_lyrics(
         orig_artist=orig_artist,
         orig_album=album,
         cancel_event=cancel_event,
-        straggler_grace_sec=3.5,
+        straggler_grace_sec=2.5,
         stage_timeout_sec=18.0,
         include_translation=include_translation,
     )
-
-    # Stage 2: query overseas LRCLIB only if Stage 1 lacked a clean uncensored verbatim lyric
-    has_clean_verbatim = any(
-        res.is_verbatim and res.censor_count == 0 and res.match_score >= 60.0
-        for _, res in collected
-    )
-    if not has_clean_verbatim:
-        collected.extend(
-            _run_source_stage(
-                (Source.LRCLIB,),
-                clean_title=clean_title,
-                artists=artists,
-                album=album,
-                duration_ms=duration_ms,
-                style=style,
-                ms_digits=ms_digits,
-                orig_title=title,
-                orig_artist=orig_artist,
-                orig_album=album,
-                cancel_event=cancel_event,
-                straggler_grace_sec=None,
-                stage_timeout_sec=14.0,
-                include_translation=include_translation,
-            )
-        )
 
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCancelledError("已取消")
@@ -1219,12 +1561,70 @@ def fetch_best_lyrics(
                         )
                     )
 
+        # Cross-align LRCLIB clean text with the strongest available verbatim source to synthesize Enhanced LRC
+        lrclib_entries = [
+            res
+            for src, res in collected
+            if src == Source.LRCLIB and not res.is_verbatim and res.raw_lyrics is not None
+        ]
+        verbatim_donors = [
+            (src, res)
+            for src, res in collected
+            if res.is_verbatim and res.raw_lyrics is not None and src != Source.LRCLIB
+        ]
+        if lrclib_entries and verbatim_donors:
+            lrclib_entries.sort(key=lambda r: (0 if r.censor_count == 0 else 1, -r.match_score))
+            verbatim_donors.sort(
+                key=lambda pair: (
+                    _SOURCE_PRIORITY.get(pair[0], 99),
+                    -pair[1].match_score,
+                )
+            )
+            best_lrclib = lrclib_entries[0]
+            for _v_src, v_res in verbatim_donors:
+                aligned_lyr, _matched_n, _tot_n = align_lrclib_to_verbatim(
+                    best_lrclib.raw_lyrics,
+                    v_res.raw_lyrics,
+                )
+                if aligned_lyr is None:
+                    continue
+                aligned_text = format_lddc_lyrics_orig_only(
+                    aligned_lyr,
+                    style=style,
+                    ms_digits=ms_digits,
+                    title=title,
+                    artist=orig_artist,
+                    album=album,
+                    include_translation=include_translation,
+                )
+                if not aligned_text.strip():
+                    continue
+                donor_name = v_res.short_source or v_res.raw_source
+                augmented.append(
+                    (
+                        Source.LRCLIB,
+                        LyricResult(
+                            text=aligned_text,
+                            source_label=f"LRCLIB（逐字 · 對齊{donor_name}）",
+                            is_verbatim=True,
+                            raw_source="LRCLIB",
+                            match_score=max(best_lrclib.match_score, v_res.match_score),
+                            track_summary=best_lrclib.track_summary or v_res.track_summary,
+                            censor_count=count_censored_tokens(aligned_text),
+                            aligned_from=donor_name,
+                            short_source="LRCLIB",
+                            raw_lyrics=aligned_lyr,
+                        ),
+                    )
+                )
+                break
+
         best_score = max(res.match_score for _, res in augmented)
         augmented.sort(
             key=lambda pair: (
                 0 if pair[1].is_verbatim else 1,
                 0 if pair[1].censor_count == 0 else 1,
-                0 if not pair[1].uncensored_from else 1,
+                0 if (not pair[1].uncensored_from and not pair[1].aligned_from) else 1,
                 0 if (best_score - pair[1].match_score) <= 12.0 else 1,
                 _SOURCE_PRIORITY.get(pair[0], 99),
                 -pair[1].match_score,

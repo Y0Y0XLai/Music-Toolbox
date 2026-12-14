@@ -235,11 +235,17 @@ def test_inspector_redesign_scrollbars_progress_bars_settings_copy_and_tab_retri
         # 1. Inspector section divider sits between preview_bar and lyric controls
         assert win.preview_bar.y() < win.inspector_section_divider.y() < win.lyric_combo.y()
 
-        # 2. Tier-3 compact 28x28 icon-only lyrics buttons align flush on the right edge with lyric_offset_spin
-        assert win.lyric_offset_spin.width() == 110
+        # 2. Tier-3 compact 28x28 icon-only lyrics buttons ([refetch, save, clear]) align flush with lyric_offset_spin
+        assert win.lyric_offset_spin.width() == 104
         assert win.refetch_lyrics_btn.size() == QSize(28, 28)
         assert win.save_lyrics_btn.size() == QSize(28, 28)
-        assert abs(win.save_lyrics_btn.geometry().right() - win.lyric_offset_spin.geometry().right()) <= 1
+        assert win.clear_lyrics_btn.size() == QSize(28, 28)
+        clear_right = win.clear_lyrics_btn.mapTo(win, win.clear_lyrics_btn.rect().topRight()).x()
+        refetch_left = win.refetch_lyrics_btn.mapTo(win, win.refetch_lyrics_btn.rect().topLeft()).x()
+        spin_right = win.lyric_offset_spin.mapTo(win, win.lyric_offset_spin.rect().topRight()).x()
+        spin_left = win.lyric_offset_spin.mapTo(win, win.lyric_offset_spin.rect().topLeft()).x()
+        assert abs(clear_right - spin_right) <= 1
+        assert abs(refetch_left - spin_left) <= 1
 
         # 3. Mode switcher sits inside LyricsCard at top-right above preview/editor content
         assert win.lyrics_view.card_frame.isAncestorOf(win.lyrics_view.preview_btn)

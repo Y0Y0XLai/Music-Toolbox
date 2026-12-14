@@ -362,11 +362,11 @@ class _WindowBuilderMixin:
         self.batch_select_all_btn = QPushButton("全選")
         self.batch_select_all_btn.setObjectName("IconToolBtn")
         self.batch_select_all_btn.setCheckable(True)
-        self.batch_select_all_btn.setToolTip("全選或取消全選")
+        self.batch_select_all_btn.setToolTip("全選／取消全選")
         self.batch_select_all_btn.clicked.connect(self._toggle_batch_select_all)
 
         self.batch_recursive_cb = QCheckBox("子資料夾")
-        self.batch_recursive_cb.setToolTip("包含子資料夾內的音檔")
+        self.batch_recursive_cb.setToolTip("包含子資料夾")
         self.batch_recursive_cb.toggled.connect(self._rescan_batch_folder)
 
         batch_row.addWidget(self.batch_search_box)
@@ -595,7 +595,7 @@ class _WindowBuilderMixin:
         self.queue_pause_btn.setMinimumWidth(92)
         self.queue_pause_btn.setVisible(False)
         self.queue_pause_btn.setEnabled(False)
-        self.queue_pause_btn.setToolTip("暫停或繼續佇列下載")
+        self.queue_pause_btn.setToolTip("暫停下載")
         self.queue_pause_btn.clicked.connect(self._on_queue_pause_or_resume_clicked)
 
         self.queue_view_start_btn = QPushButton("開始下載")
@@ -666,7 +666,7 @@ class _WindowBuilderMixin:
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cover_label.setObjectName("CoverPreview")
         self.cover_label.setProperty("hasCover", "false")
-        self.cover_label.setToolTip("點擊放大 · 拖放更換")
+        self.cover_label.setToolTip("點擊放大 · 拖放換圖")
 
         cover_overlay_lay = QVBoxLayout(self.cover_label)
         cover_overlay_lay.setContentsMargins(6, 6, 6, 0)
@@ -722,7 +722,7 @@ class _WindowBuilderMixin:
         self.save_cover_btn.setFixedHeight(26)
         self.save_cover_btn.setIconSize(QSize(13, 13))
         self.save_cover_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.save_cover_btn.setToolTip("另存封面原圖")
+        self.save_cover_btn.setToolTip("另存封面")
         self.save_cover_btn.setAccessibleName("下載封面圖片")
         self.save_cover_btn.setEnabled(False)
         self.save_cover_btn.clicked.connect(self._save_cover_to_file)
@@ -873,7 +873,7 @@ class _WindowBuilderMixin:
             return btn
 
         self.preview_shuffle_btn = _make_transport_btn(
-            tooltip="隨機播放：關",
+            tooltip="隨機播放：關閉",
             accessible_name="切換隨機播放",
             checkable=True,
         )
@@ -927,7 +927,7 @@ class _WindowBuilderMixin:
         self.preview_repeat_btn.clicked.connect(self._cycle_preview_repeat)
 
         self.preview_mute_btn = _make_transport_btn(
-            tooltip="靜音 / 取消靜音",
+            tooltip="切換靜音",
             accessible_name="靜音或取消靜音",
             icon_px=15,
         )
@@ -941,7 +941,7 @@ class _WindowBuilderMixin:
         self.preview_volume_slider.valueChanged.connect(self._on_volume_slider_changed)
 
         self.copy_url_btn = _make_transport_btn(
-            tooltip="複製試聽連結",
+            tooltip="複製連結",
             accessible_name="複製試聽連結",
             icon_px=14,
             enabled=False,
@@ -986,6 +986,7 @@ class _WindowBuilderMixin:
 
         self.lyric_style_combo = SafeComboBox()
         self.lyric_style_combo.setObjectName("CompactCombo")
+        self.lyric_style_combo.setToolTip("歌詞格式")
         self.lyric_style_combo.setAccessibleName("切換歌詞輸出格式")
         self.lyric_style_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.lyric_style_combo.view().setTextElideMode(Qt.TextElideMode.ElideNone)
@@ -1000,8 +1001,8 @@ class _WindowBuilderMixin:
         self.refetch_lyrics_btn.setFixedSize(28, 28)
         self.refetch_lyrics_btn.setIconSize(QSize(14, 14))
         self.refetch_lyrics_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.refetch_lyrics_btn.setToolTip("重新抓取歌詞")
-        self.refetch_lyrics_btn.setAccessibleName("重新抓取歌詞")
+        self.refetch_lyrics_btn.setToolTip("重抓歌詞")
+        self.refetch_lyrics_btn.setAccessibleName("重抓歌詞")
         self.refetch_lyrics_btn.clicked.connect(self._refetch_lyrics)
 
         self.save_lyrics_btn = QPushButton()
@@ -1011,17 +1012,40 @@ class _WindowBuilderMixin:
         self.save_lyrics_btn.setFixedSize(28, 28)
         self.save_lyrics_btn.setIconSize(QSize(14, 14))
         self.save_lyrics_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.save_lyrics_btn.setToolTip("另存歌詞檔")
-        self.save_lyrics_btn.setAccessibleName("另存歌詞檔")
+        self.save_lyrics_btn.setToolTip("另存歌詞")
+        self.save_lyrics_btn.setAccessibleName("另存歌詞")
         self.save_lyrics_btn.setEnabled(False)
         self.save_lyrics_btn.clicked.connect(self._save_lyrics_to_file)
+
+        self.clear_lyrics_btn = QPushButton()
+        self.clear_lyrics_btn.setObjectName("IconToolBtn")
+        self.clear_lyrics_btn.setProperty("iconOnly", "true")
+        self.clear_lyrics_btn.setProperty("compact", "28")
+        self.clear_lyrics_btn.setFixedSize(28, 28)
+        self.clear_lyrics_btn.setIconSize(QSize(14, 14))
+        self.clear_lyrics_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_lyrics_btn.setToolTip("清除歌詞")
+        self.clear_lyrics_btn.setAccessibleName("清除歌詞")
+        self.clear_lyrics_btn.setEnabled(False)
+        self.clear_lyrics_btn.clicked.connect(self._clear_lyrics)
+
+        # Match total width of [refetch, save, clear] to lyric_offset_spin (104px) so
+        # lyric_style_combo's right edge aligns flush with lyric_combo directly below it.
+        lyric_actions_wrap = QWidget()
+        lyric_actions_wrap.setObjectName("TransparentWrap")
+        lyric_actions_wrap.setFixedWidth(104)
+        lyric_actions_row = QHBoxLayout(lyric_actions_wrap)
+        lyric_actions_row.setContentsMargins(0, 0, 0, 0)
+        lyric_actions_row.setSpacing(10)
+        lyric_actions_row.addWidget(self.refetch_lyrics_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        lyric_actions_row.addWidget(self.save_lyrics_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        lyric_actions_row.addWidget(self.clear_lyrics_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         lyric_row1.addWidget(lyric_title, 0, Qt.AlignmentFlag.AlignVCenter)
         lyric_row1.addWidget(self.lyric_type_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         lyric_row1.addStretch(1)
         lyric_row1.addWidget(self.lyric_style_combo, 0, Qt.AlignmentFlag.AlignVCenter)
-        lyric_row1.addWidget(self.refetch_lyrics_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        lyric_row1.addWidget(self.save_lyrics_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        lyric_row1.addWidget(lyric_actions_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
         lyric_controls.addLayout(lyric_row1)
 
         lyric_row2 = QHBoxLayout()
@@ -1036,7 +1060,7 @@ class _WindowBuilderMixin:
         self.lyric_combo.currentIndexChanged.connect(self._on_lyric_candidate_changed)
 
         self.lyric_offset_spin = LyricOffsetSpinBox()
-        self.lyric_offset_spin.setFixedWidth(110)
+        self.lyric_offset_spin.setFixedWidth(104)
         self.lyric_offset_spin.valueChanged.connect(self._on_lyric_offset_changed)
 
         lyric_row2.addWidget(self.lyric_combo, 1)
@@ -1122,7 +1146,7 @@ class _WindowBuilderMixin:
         self.footer_cancel_btn.setFixedSize(26, 26)
         self.footer_cancel_btn.setIconSize(QSize(13, 13))
         self.footer_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.footer_cancel_btn.setToolTip("取消")
+        self.footer_cancel_btn.setToolTip("取消作業")
         self.footer_cancel_btn.setAccessibleName("取消進行中任務")
         self.footer_cancel_btn.setVisible(False)
         self.footer_cancel_btn.setEnabled(False)
@@ -1172,7 +1196,7 @@ class _WindowBuilderMixin:
         np_row.setSpacing(6)
 
         self.now_playing_label_btn = MarqueeTitleButton(width=168, height=22, parent=self.now_playing_wrap)
-        self.now_playing_label_btn.setToolTip("點擊定位至正在播放的曲目")
+        self.now_playing_label_btn.setToolTip("定位目前曲目")
         self.now_playing_label_btn.setAccessibleName("定位至正在播放的曲目")
         self.now_playing_label_btn.clicked.connect(self._focus_now_playing_track)
 
@@ -1181,7 +1205,7 @@ class _WindowBuilderMixin:
         self.now_playing_toggle_btn.setFixedSize(24, 24)
         self.now_playing_toggle_btn.setIconSize(QSize(12, 12))
         self.now_playing_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.now_playing_toggle_btn.setToolTip("暫停或繼續播放")
+        self.now_playing_toggle_btn.setToolTip("播放")
         self.now_playing_toggle_btn.setAccessibleName("狀態列播放或暫停")
         self.now_playing_toggle_btn.clicked.connect(self._toggle_global_now_playing)
 
@@ -1241,7 +1265,7 @@ class _WindowBuilderMixin:
         self.cancel_btn.setFixedSize(22, 22)
         self.cancel_btn.setIconSize(QSize(13, 13))
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_btn.setToolTip("取消")
+        self.cancel_btn.setToolTip("取消作業")
         self.cancel_btn.setAccessibleName("取消進行中任務")
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
@@ -1257,13 +1281,13 @@ class _WindowBuilderMixin:
 
         self.status_24bit_pill = QPushButton("24-bit")
         self.status_24bit_pill.setObjectName("StatusPillBtn")
-        self.status_24bit_pill.setToolTip("鎖定僅下載 24-bit 無損")
+        self.status_24bit_pill.setToolTip("鎖定 24-bit 無損")
         self.status_24bit_pill.clicked.connect(self._toggle_24bit_guard)
 
         self.status_preset_pill = QPushButton()
         self.status_preset_pill.setObjectName("StatusPillBtn")
         self.status_preset_pill.setFixedWidth(74)
-        self.status_preset_pill.setToolTip("切換主題與色彩")
+        self.status_preset_pill.setToolTip("切換主題色彩")
         self.status_preset_pill.clicked.connect(self._show_preset_preview_menu)
 
         self.status_update_pill = QPushButton("")

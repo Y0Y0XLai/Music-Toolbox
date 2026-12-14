@@ -302,7 +302,6 @@ class SettingsDialog(ThemedDialog):
         ms_idx = self.ms_digits_combo.findData(settings.lrc_ms_digits)
         if ms_idx >= 0:
             self.ms_digits_combo.setCurrentIndex(ms_idx)
-        self._sync_ms_digits_enabled()
 
         self.preserve_cover_cb = ToggleSwitch()
         self.preserve_cover_cb.setAccessibleName("保留封面原圖不壓縮")
@@ -318,6 +317,7 @@ class SettingsDialog(ThemedDialog):
         self.include_translation_cb.setAccessibleName("包含雙語與翻譯歌詞")
         self.include_translation_cb.setChecked(settings.include_translation_lyrics)
         self._switches.append(self.include_translation_cb)
+        self._sync_ms_digits_enabled()
 
         self.theme_combo = SafeComboBox()
         self.theme_combo.setFixedWidth(SETTINGS_CONTROL_WIDTH)
@@ -437,7 +437,7 @@ class SettingsDialog(ThemedDialog):
                 (
                     "歌詞格式",
                     [
-                        (p2_r1, "歌詞 格式 逐字 逐行 純文字 LRC"),
+                        (p2_r1, "歌詞 格式 逐字 逐行 純文字 無歌詞 LRC"),
                         (p2_r2, "1.00 1.000 毫秒 時間戳 精度"),
                         (p2_r_tr, "雙語 翻譯 譯文 原文 歌詞"),
                         (p2_r3, "lrc 側載 外掛 同步 輸出"),
@@ -794,7 +794,10 @@ class SettingsDialog(ThemedDialog):
 
     def _sync_ms_digits_enabled(self) -> None:
         style = self.lyrics_style_combo.currentData()
-        self.ms_digits_combo.setEnabled(style != LyricsStyle.PLAIN_TEXT)
+        is_none = style == LyricsStyle.NONE
+        self.ms_digits_combo.setEnabled(style not in (LyricsStyle.PLAIN_TEXT, LyricsStyle.NONE))
+        self.include_translation_cb.setEnabled(not is_none)
+        self.export_sidecar_lrc_cb.setEnabled(not is_none)
 
     def _browse_output_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", self.output_dir_edit.text().strip())

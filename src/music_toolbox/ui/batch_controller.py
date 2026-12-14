@@ -310,7 +310,7 @@ class _BatchMixin:
         self._refresh_batch_row(self._active_batch_idx, item)
 
     def _on_editor_field_changed(self) -> None:
-        self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
+        self._sync_lyrics_action_buttons()
         self._refresh_tag_diff()
         if self._effective_inspector_mode() == "batch" and not self._suppress_editor_sync:
             self._sync_right_pane_to_active_batch_item(mark_user_edit=True)
@@ -334,7 +334,7 @@ class _BatchMixin:
             cands.insert(0, item.bundle.cover)
         self._set_cover_candidates(cands, item.edited_cover)
         self._suppress_editor_sync = False
-        self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
+        self._sync_lyrics_action_buttons()
         self._refresh_tag_diff()
 
     def _on_batch_row_selected(self) -> None:
@@ -398,8 +398,7 @@ class _BatchMixin:
             self.toast.show_toast(item.error, level="warning")
         self._update_preview_source(str(item.audio_path), local_dur)
         self._suppress_editor_sync = False
-        self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
-        self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
+        self._sync_lyrics_action_buttons()
         self._refresh_tag_diff()
         self._update_export_enabled()
 
@@ -473,10 +472,10 @@ class _BatchMixin:
         item = self._batch_items[row]
         menu = StyledMenu(self)
         act_custom = menu.addAction("自訂關鍵字重搜...")
-        act_retry = menu.addAction("重試自動匹配此首")
-        act_toggle = menu.addAction("切換勾選狀態")
+        act_retry = menu.addAction("重試自動匹配")
+        act_toggle = menu.addAction("切換勾選")
         menu.addSeparator()
-        act_reveal = menu.addAction("在檔案總管中顯示")
+        act_reveal = menu.addAction("開啟檔案位置")
 
         chosen = menu.exec(self.batch_table.viewport().mapToGlobal(pos))
         if chosen is None:

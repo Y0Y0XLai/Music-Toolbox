@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .audio_probe import parse_filename_query, read_local_audio_info
-from .config import TEMP_RATE_LIMIT_NAME, get_temp_path
+from .config import CACHE_RATE_LIMIT_NAME, get_cache_path
 from .duplicate_guard import build_local_search_query
 from .formatting import SpeedTracker
 from .gd_client import DownloadCancelledError, GDClient, GDServiceUnavailableError
@@ -37,6 +37,7 @@ from .models import (
     GDQueueItem,
     GDTrack,
     LyricResult,
+    LyricsStyle,
     TrackBundle,
     gd_quality_label,
 )
@@ -187,7 +188,7 @@ class MusicPipeline:
         self.settings = settings or AppSettings()
         self.gd_client = gd_client or GDClient(
             min_interval_sec=self.settings.gd_min_interval_sec,
-            rate_limit_state_path=get_temp_path(TEMP_RATE_LIMIT_NAME),
+            rate_limit_state_path=get_cache_path(CACHE_RATE_LIMIT_NAME),
         )
         self._bundle_cache_lock = threading.Lock()
         self._bundle_cache: OrderedDict[tuple[object, ...], tuple[float, TrackBundle]] = OrderedDict()
@@ -881,37 +882,48 @@ class MusicPipeline:
             wait_cb=wait_cb,
         )
 
-        if status_cb:
-            status_cb("正在取得封面與逐字歌詞...")
-        duration_sec = best_track.quality.duration_sec if best_track.quality else None
-        gd_fallback = self._gd_lyric_fallback_factory(
-            best_track,
-            selected,
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            cov_fut = pool.submit(
-                self.gd_client.fetch_cover_candidates,
+        if cfg.lyrics_style == LyricsStyle.NONE:
+            if status_cb:
+                status_cb("正在取得封面...")
+            cover_candidates = self.gd_client.fetch_cover_candidates(
                 best_track,
                 counterparts,
                 cancel_event=cancel_event,
                 wait_cb=wait_cb,
             )
-            lyr_fut = pool.submit(
-                fetch_best_lyrics,
-                title=best_track.name,
-                artists=best_track.artists,
-                album=best_track.album,
-                duration_sec=duration_sec,
-                style=cfg.lyrics_style,
-                ms_digits=cfg.lrc_ms_digits,
-                gd_fallback_fn=gd_fallback,
+            best_lyric, lyric_candidates = None, []
+        else:
+            if status_cb:
+                status_cb("正在取得封面與逐字歌詞...")
+            duration_sec = best_track.quality.duration_sec if best_track.quality else None
+            gd_fallback = self._gd_lyric_fallback_factory(
+                best_track,
+                selected,
                 cancel_event=cancel_event,
-                include_translation=cfg.include_translation_lyrics,
+                wait_cb=wait_cb,
             )
-            cover_candidates = cov_fut.result()
-            best_lyric, lyric_candidates = lyr_fut.result()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cov_fut = pool.submit(
+                    self.gd_client.fetch_cover_candidates,
+                    best_track,
+                    counterparts,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
+                lyr_fut = pool.submit(
+                    fetch_best_lyrics,
+                    title=best_track.name,
+                    artists=best_track.artists,
+                    album=best_track.album,
+                    duration_sec=duration_sec,
+                    style=cfg.lyrics_style,
+                    ms_digits=cfg.lrc_ms_digits,
+                    gd_fallback_fn=gd_fallback,
+                    cancel_event=cancel_event,
+                    include_translation=cfg.include_translation_lyrics,
+                )
+                cover_candidates = cov_fut.result()
+                best_lyric, lyric_candidates = lyr_fut.result()
         cover = cover_candidates[0] if cover_candidates else None
 
         result = TrackBundle(
@@ -955,38 +967,49 @@ class MusicPipeline:
                 status_cb("正在讀取本地音訊資訊...")
             local_quality, existing_meta = read_local_audio_info(local_path)
 
-        if status_cb:
-            status_cb("正在取得封面與逐字歌詞...")
-        title = selected.name or existing_meta.get("title", "")
-        artists = selected.artists or ([existing_meta["artist"]] if existing_meta.get("artist") else [])
-        album = selected.album or existing_meta.get("album", "")
-        gd_fallback = self._gd_lyric_fallback_factory(
-            selected,
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            cov_fut = pool.submit(
-                self.gd_client.fetch_cover_candidates,
+        if cfg.lyrics_style == LyricsStyle.NONE:
+            if status_cb:
+                status_cb("正在取得封面...")
+            cover_candidates = self.gd_client.fetch_cover_candidates(
                 selected,
                 (),
                 cancel_event=cancel_event,
                 wait_cb=wait_cb,
             )
-            lyr_fut = pool.submit(
-                fetch_best_lyrics,
-                title=title,
-                artists=artists,
-                album=album,
-                duration_sec=local_quality.duration_sec,
-                style=cfg.lyrics_style,
-                ms_digits=cfg.lrc_ms_digits,
-                gd_fallback_fn=gd_fallback,
+            best_lyric, lyric_candidates = None, []
+        else:
+            if status_cb:
+                status_cb("正在取得封面與逐字歌詞...")
+            title = selected.name or existing_meta.get("title", "")
+            artists = selected.artists or ([existing_meta["artist"]] if existing_meta.get("artist") else [])
+            album = selected.album or existing_meta.get("album", "")
+            gd_fallback = self._gd_lyric_fallback_factory(
+                selected,
                 cancel_event=cancel_event,
-                include_translation=cfg.include_translation_lyrics,
+                wait_cb=wait_cb,
             )
-            cover_candidates = cov_fut.result()
-            best_lyric, lyric_candidates = lyr_fut.result()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cov_fut = pool.submit(
+                    self.gd_client.fetch_cover_candidates,
+                    selected,
+                    (),
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
+                lyr_fut = pool.submit(
+                    fetch_best_lyrics,
+                    title=title,
+                    artists=artists,
+                    album=album,
+                    duration_sec=local_quality.duration_sec,
+                    style=cfg.lyrics_style,
+                    ms_digits=cfg.lrc_ms_digits,
+                    gd_fallback_fn=gd_fallback,
+                    cancel_event=cancel_event,
+                    include_translation=cfg.include_translation_lyrics,
+                )
+                cover_candidates = cov_fut.result()
+                best_lyric, lyric_candidates = lyr_fut.result()
         embedded_cover = extract_embedded_cover(local_path)
         if embedded_cover is not None and all(c.data != embedded_cover.data for c in cover_candidates):
             cover_candidates.append(embedded_cover)

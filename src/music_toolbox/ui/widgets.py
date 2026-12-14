@@ -2016,7 +2016,7 @@ class LyricOffsetSpinBox(SafeDoubleSpinBox):
         self.setKeyboardTracking(False)
         self.setFixedWidth(92)
         self.setAccessibleName("歌詞時間延遲（秒）")
-        self.setToolTip("歌詞延遲（+延後 / -提前，步進 0.1 秒）")
+        self.setToolTip("歌詞延遲 · 步進 0.1 秒")
         self.setValue(0.0)
 
     def textFromValue(self, value: float) -> str:
@@ -2181,7 +2181,7 @@ class SearchHistoryPopup(QFrame):
             rm_btn.setFixedSize(22, 22)
             rm_btn.setIcon(remove_icon)
             rm_btn.setIconSize(QSize(12, 12))
-            rm_btn.setToolTip("移除")
+            rm_btn.setToolTip("移除紀錄")
             rm_btn.setAccessibleName(f"移除搜尋紀錄 {query}")
             rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             rm_btn.clicked.connect(lambda _checked=False, q=query: self.query_removed.emit(q))

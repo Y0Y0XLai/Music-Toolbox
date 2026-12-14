@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 
 from ..formatting import format_bytes, format_eta, format_speed
-from ..models import CoverArt, GDQueueItem, GDTrack, TrackBundle
+from ..models import CoverArt, GDQueueItem, GDTrack, LyricsStyle, TrackBundle
 from ..pipeline import MusicPipeline
 from ..preview_cache import PreviewAudioCache
 from ..task_store import save_task_queue
@@ -81,12 +81,12 @@ class _QueueMixin:
         if q_active:
             self.queue_view_start_btn.setText("停止下載")
             self.queue_view_start_btn.setIcon(make_icon("stop", primary_fg, size=15))
-            self.queue_view_start_btn.setToolTip("停止佇列下載")
+            self.queue_view_start_btn.setToolTip("停止下載")
             self.queue_view_start_btn.setEnabled(True)
         else:
             self.queue_view_start_btn.setText("開始下載")
             self.queue_view_start_btn.setIcon(make_icon("download", primary_fg, size=15))
-            self.queue_view_start_btn.setToolTip("開始佇列下載")
+            self.queue_view_start_btn.setToolTip("開始下載")
             self.queue_view_start_btn.setEnabled(self._has_pending_queue_items())
         self._sync_queue_pause_button(busy=q_active)
 
@@ -104,11 +104,11 @@ class _QueueMixin:
         if paused:
             self.queue_pause_btn.setText("繼續下載")
             self.queue_pause_btn.setIcon(make_icon("play", icon_col, size=14))
-            self.queue_pause_btn.setToolTip("繼續佇列下載")
+            self.queue_pause_btn.setToolTip("繼續下載")
         else:
             self.queue_pause_btn.setText("暫停下載")
             self.queue_pause_btn.setIcon(make_icon("pause", icon_col, size=14))
-            self.queue_pause_btn.setToolTip("暫停佇列下載")
+            self.queue_pause_btn.setToolTip("暫停下載")
 
     def _on_queue_pause_or_resume_clicked(self) -> None:
         if not self._is_active_queue_download():
@@ -301,7 +301,12 @@ class _QueueMixin:
                 item_kwargs["edited_year"] = self.year_edit.text().strip()
                 item_kwargs["edited_album_artist"] = self.album_artist_edit.text().strip()
                 lyr_text = self.lyrics_edit.toPlainText()
-                if self._current_bundle.lyrics is not None or lyr_text.strip():
+                if (
+                    getattr(self, "_lyrics_cleared", False)
+                    or self.settings.lyrics_style == LyricsStyle.NONE
+                ):
+                    item_kwargs["edited_lyrics"] = ""
+                elif self._current_bundle.lyrics is not None or lyr_text.strip():
                     item_kwargs["edited_lyrics"] = lyr_text
             self._gd_queue.append(GDQueueItem(**item_kwargs))
             added += 1
@@ -509,20 +514,31 @@ class _QueueMixin:
         pending_count = sum(1 for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped"))
         self._start_queue_worker(f"佇列下載中 ({pending_count} 首)...")
 
+    def _start_single_queue_item(self, row: int, *, is_retry: bool = False) -> bool:
+        if not (0 <= row < len(self._gd_queue)) or not self._guard_queue_idle():
+            return False
+        if hasattr(self.pipeline.gd_client, "clear_retry_cooldowns"):
+            self.pipeline.gd_client.clear_retry_cooldowns()
+        elif hasattr(self.pipeline.gd_client, "reset_service_health"):
+            self.pipeline.gd_client.reset_service_health()
+        item = self._gd_queue[row]
+        item.status = "待下載"
+        item.error = ""
+        item.progress = 0
+        self._update_queue_row(row, item)
+        verb = "正在重試" if is_retry else "正在下載"
+        self._start_queue_worker(f"{verb}：{item.track.name}...", only_indices={row})
+        return True
+
     def _on_queue_row_double_clicked(self, row: int, _col: int) -> None:
         if not (0 <= row < len(self._gd_queue)):
             return
         item = self._gd_queue[row]
+        state = _queue_item_state(item)
         if item.output_path is not None and item.output_path.exists():
             self._reveal_in_explorer(item.output_path)
-        elif _queue_item_state(item) in ("pending", "error"):
-            if not self._guard_queue_idle():
-                return
-            item.status = "待下載"
-            item.error = ""
-            item.progress = 0
-            self._update_queue_row(row, item)
-            self._start_queue_worker(f"正在下載：{item.track.name}...", only_indices={row})
+        elif state in ("pending", "error"):
+            self._start_single_queue_item(row, is_retry=(state == "error"))
 
     def _remove_queue_row(self, row: int) -> None:
         if not (0 <= row < len(self._gd_queue)):
@@ -547,17 +563,21 @@ class _QueueMixin:
         self._refresh_queue_table()
         self.queue_table.selectRow(target)
 
-    def _on_queue_context_menu(self, pos: Any) -> None:
-        row = self.queue_table.rowAt(pos.y())
-        if not (0 <= row < len(self._gd_queue)):
-            return
+    def _build_queue_context_menu(self, row: int) -> tuple[StyledMenu, dict[str, Any]]:
         item = self._gd_queue[row]
+        state = _queue_item_state(item)
         queue_busy = self._workers.is_queue_busy
         menu = StyledMenu(self)
-        act_retry = menu.addAction("立即下載 / 重試此任務")
-        act_retry.setEnabled(not queue_busy)
-        act_reveal = menu.addAction("在檔案總管中顯示") if (item.output_path and item.output_path.exists()) else None
-        act_copy = menu.addAction("複製「歌手 - 歌名」")
+
+        act_download = menu.addAction("立即下載")
+        act_download.setEnabled(not queue_busy and state in ("pending", "done", "skipped"))
+        act_retry = menu.addAction("重試下載")
+        act_retry.setEnabled(not queue_busy and state == "error")
+
+        menu.addSeparator()
+        act_reveal = menu.addAction("開啟檔案位置") if (item.output_path and item.output_path.exists()) else None
+        act_copy = menu.addAction("複製歌手與歌名")
+
         menu.addSeparator()
         act_up = menu.addAction("上移一項") if row > 0 else None
         if act_up is not None:
@@ -565,32 +585,45 @@ class _QueueMixin:
         act_down = menu.addAction("下移一項") if row < len(self._gd_queue) - 1 else None
         if act_down is not None:
             act_down.setEnabled(not queue_busy)
-        act_remove = menu.addAction("從佇列移除")
-        act_remove.setEnabled(not (queue_busy and _queue_item_state(item) in ("active", "paused")))
+        act_remove = menu.addAction("移除項目")
+        act_remove.setEnabled(not (queue_busy and state in ("active", "paused")))
+
+        return menu, {
+            "download": act_download,
+            "retry": act_retry,
+            "reveal": act_reveal,
+            "copy": act_copy,
+            "up": act_up,
+            "down": act_down,
+            "remove": act_remove,
+        }
+
+    def _on_queue_context_menu(self, pos: Any) -> None:
+        row = self.queue_table.rowAt(pos.y())
+        if not (0 <= row < len(self._gd_queue)):
+            return
+        item = self._gd_queue[row]
+        menu, actions = self._build_queue_context_menu(row)
 
         chosen = menu.exec(self.queue_table.viewport().mapToGlobal(pos))
         if chosen is None:
             return
-        if chosen == act_retry:
-            if not self._guard_queue_idle():
-                return
-            item.status = "待下載"
-            item.error = ""
-            item.progress = 0
-            self._update_queue_row(row, item)
-            self._start_queue_worker(f"正在下載：{item.track.name}...", only_indices={row})
-        elif act_reveal is not None and chosen == act_reveal and item.output_path is not None:
+        if chosen == actions["download"]:
+            self._start_single_queue_item(row, is_retry=False)
+        elif chosen == actions["retry"]:
+            self._start_single_queue_item(row, is_retry=True)
+        elif actions["reveal"] is not None and chosen == actions["reveal"] and item.output_path is not None:
             self._reveal_in_explorer(item.output_path)
-        elif chosen == act_copy:
+        elif chosen == actions["copy"]:
             cb = QApplication.clipboard()
             if cb is not None:
                 cb.setText(f"{item.track.artist_str} - {item.track.name}".strip(" -"))
             self.toast.show_toast(f"已複製：{item.track.artist_str} - {item.track.name}")
-        elif act_up is not None and chosen == act_up:
+        elif actions["up"] is not None and chosen == actions["up"]:
             self._move_queue_row(row, -1)
-        elif act_down is not None and chosen == act_down:
+        elif actions["down"] is not None and chosen == actions["down"]:
             self._move_queue_row(row, 1)
-        elif chosen == act_remove:
+        elif chosen == actions["remove"]:
             self._remove_queue_row(row)
 
     def _on_gd_queue_item_updated(self, idx: int, item: GDQueueItem) -> None:

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from LDDC.common.models import Artist, LyricInfo, Lyrics, LyricsData, LyricsLine, LyricsType, LyricsWord, SongInfo, Source
 
 from music_toolbox import lyrics_service
 from music_toolbox.lyrics_service import (
+    align_lrclib_to_verbatim,
     count_censored_tokens,
     fetch_best_lyrics,
     find_active_lyric_line_from_index,
@@ -62,8 +65,8 @@ def test_format_lddc_lyrics_keeps_only_original_and_strips_ts_roma() -> None:
     assert "一如既往" not in enhanced
     assert "itsumo" not in enhanced
 
-    verbatim = format_lddc_lyrics_orig_only(lyr, LyricsStyle.VERBATIM_LRC, ms_digits=2)
-    assert "[00:01.00]嗚呼[00:01.80]いつもの[00:03.00]" in verbatim
+    assert format_lddc_lyrics_orig_only(lyr, LyricsStyle.NONE) == ""
+    assert not hasattr(LyricsStyle, "VERBATIM_LRC")
 
 
 def test_fetch_best_lyrics_prefers_verbatim_over_line_by_line(monkeypatch) -> None:
@@ -220,7 +223,14 @@ def test_fetch_best_lyrics_ranks_restored_verbatim_above_censored_and_reformats(
     assert best.censor_count == 0
     assert best.uncensored_from == "LRCLIB"
     assert "motherfucking" in best.text
-    assert len(all_cands) == 3  # restored KG + censored KG + LRCLIB
+    # Restored KG + cross-aligned LRCLIB verbatim + censored KG + raw LRCLIB line-by-line
+    assert len(all_cands) == 4
+    aligned_cands = [c for c in all_cands if c.raw_source == "LRCLIB" and c.is_verbatim]
+    assert len(aligned_cands) == 1
+    assert aligned_cands[0].aligned_from == "酷狗"
+    assert "對齊酷狗" in aligned_cands[0].display_label()
+    assert "motherfucking" in aligned_cands[0].text
+    assert "<" in aligned_cands[0].text
 
     line_only = reformat_lyric_result(best, LyricsStyle.LINE_LRC, ms_digits=2)
     assert "[01:06.23]I'm a motherfucking starboy" in line_only
@@ -370,3 +380,156 @@ def test_shift_lrc_timestamps_shift_lddc_and_find_active_line() -> None:
     assert find_active_lyric_line_from_index(ts_idx, 0.3) == 1
     assert find_active_lyric_line_from_index(ts_idx, 4.2) == 2
     assert find_active_lyric_line_from_index(parse_lyric_timestamps("嗚呼青\n過ぎる\n"), 4.2) is None
+
+
+def test_align_lrclib_to_verbatim_and_none_style_skip(monkeypatch) -> None:
+    # 1. English explicit LRCLIB text aligned to offset censored KG verbatim timings
+    sinfo_kg = SongInfo(source=Source.KG, title="Starboy", artist=Artist(["The Weeknd"]), duration=230000)
+    kg = Lyrics(LyricInfo(source=Source.KG, songinfo=sinfo_kg))
+    kg["orig"] = LyricsData(
+        [
+            LyricsLine(
+                31671,
+                33271,
+                [
+                    LyricsWord(31671, 32014, "Main "),
+                    LyricsWord(32014, 32335, "***** "),
+                    LyricsWord(32335, 32912, "outta "),
+                    LyricsWord(32912, 33271, "your league"),
+                ],
+            ),
+            LyricsLine(
+                66226,
+                67553,
+                [
+                    LyricsWord(66226, 66330, "I'm "),
+                    LyricsWord(66330, 66611, "a "),
+                    LyricsWord(66611, 67096, "************* "),
+                    LyricsWord(67096, 67553, "starboy"),
+                ],
+            ),
+        ]
+    )
+    kg.types["orig"] = LyricsType.VERBATIM
+
+    sinfo_lrc = SongInfo(source=Source.LRCLIB, title="Starboy", artist=Artist(["The Weeknd"]), duration=230000)
+    ref = Lyrics(LyricInfo(source=Source.LRCLIB, songinfo=sinfo_lrc))
+    ref["orig"] = LyricsData(
+        [
+            LyricsLine(31171, 33000, [LyricsWord(None, None, "Main bitch outta your league")]),
+            LyricsLine(65726, 67400, [LyricsWord(None, None, "I'm a motherfucking starboy")]),
+        ]
+    )
+    ref.types["orig"] = LyricsType.LINEBYLINE
+
+    aligned, matched, total = align_lrclib_to_verbatim(ref, kg)
+    assert aligned is not None and (matched, total) == (2, 2)
+    assert aligned.types["orig"] == LyricsType.VERBATIM
+    enh = format_lddc_lyrics_orig_only(aligned, LyricsStyle.ENHANCED_LRC, ms_digits=3)
+    assert "[00:31.171]<00:31.171>Main " in enh
+    assert "bitch " in enh and "motherfucking " in enh
+    assert count_censored_tokens(enh) == 0
+    # Verify monotonic word timestamps per line
+    for ln in aligned["orig"]:
+        prev = 0
+        for w in ln.words:
+            assert w.start is not None and w.end is not None
+            assert prev <= w.start <= w.end
+            prev = w.end
+
+    # 2. Japanese char-level alignment against NetEase verbatim
+    ne_jp = _make_lddc_lyrics(source=Source.NE, title="群青", artist="YOASOBI", verbatim=True)
+    lrc_jp = _make_lddc_lyrics(source=Source.LRCLIB, title="群青", artist="YOASOBI", verbatim=False)
+    aligned_jp, m_jp, t_jp = align_lrclib_to_verbatim(lrc_jp, ne_jp)
+    assert aligned_jp is not None and (m_jp, t_jp) == (1, 1)
+    enh_jp = format_lddc_lyrics_orig_only(aligned_jp, LyricsStyle.ENHANCED_LRC)
+    assert "<00:01.000>嗚" in enh_jp and "いつもの" not in enh_jp  # split into CJK/kana word units
+
+    # 3. Unrelated songs fail quality gate cleanly without fabricating timings
+    unrelated = Lyrics(LyricInfo(source=Source.LRCLIB, songinfo=sinfo_lrc))
+    unrelated["orig"] = LyricsData(
+        [
+            LyricsLine(1000, 3000, [LyricsWord(None, None, "Completely different melody line one")]),
+            LyricsLine(4000, 6000, [LyricsWord(None, None, "Another unrelated verse line two")]),
+        ]
+    )
+    unrelated.types["orig"] = LyricsType.LINEBYLINE
+    none_aligned, m_unrel, _ = align_lrclib_to_verbatim(unrelated, kg)
+    assert none_aligned is None and m_unrel == 0
+
+    # 4. LyricsStyle.NONE skips network search completely
+    called = False
+
+    def _boom(*_a, **_kw):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(lyrics_service, "search", _boom)
+    best_none, cands_none = fetch_best_lyrics("Starboy", ["The Weeknd"], style=LyricsStyle.NONE)
+    assert best_none is None and cands_none == [] and called is False
+
+
+def test_align_lrclib_traditional_to_simplified_and_portable_lddc_isolation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import logging
+    import sys
+
+    # 1. Traditional Chinese LRCLIB text aligns accurately against Simplified Chinese verbatim source
+    #    while preserving Traditional Chinese characters in the final Enhanced LRC output.
+    sinfo_qq = SongInfo(source=Source.QM, title="愛與夢", artist=Artist(["歌手"]), duration=180000)
+    qq_simp = Lyrics(LyricInfo(source=Source.QM, songinfo=sinfo_qq))
+    qq_simp["orig"] = LyricsData(
+        [
+            LyricsLine(
+                10000,
+                13000,
+                [
+                    LyricsWord(10000, 10500, "爱"),
+                    LyricsWord(10500, 11000, "这"),
+                    LyricsWord(11000, 11500, "梦"),
+                    LyricsWord(11500, 12000, "风"),
+                    LyricsWord(12000, 12500, "云"),
+                    LyricsWord(12500, 13000, "声"),
+                ],
+            )
+        ]
+    )
+    qq_simp.types["orig"] = LyricsType.VERBATIM
+
+    sinfo_lrc = SongInfo(source=Source.LRCLIB, title="愛與夢", artist=Artist(["歌手"]), duration=180000)
+    lrc_trad = Lyrics(LyricInfo(source=Source.LRCLIB, songinfo=sinfo_lrc))
+    lrc_trad["orig"] = LyricsData([LyricsLine(10200, 13200, [LyricsWord(None, None, "愛這夢風雲聲")])])
+    lrc_trad.types["orig"] = LyricsType.LINEBYLINE
+
+    aligned, matched, total = align_lrclib_to_verbatim(lrc_trad, qq_simp)
+    assert aligned is not None and (matched, total) == (1, 1)
+    enh = format_lddc_lyrics_orig_only(aligned, LyricsStyle.ENHANCED_LRC, ms_digits=3)
+    assert "<00:10.200>愛<00:10.700>這<00:11.200>夢<00:11.700>風<00:12.200>雲<00:12.700>聲" in enh
+
+    # 2. Portable LDDC path shim points all LDDC dirs into <app_root>/cache/lddc (never AppData)
+    prev_paths = sys.modules.pop("LDDC.common.paths", None)
+    try:
+        lddc_root = lyrics_service._install_portable_lddc_paths(app_root=tmp_path)
+        assert lddc_root == tmp_path / "cache" / "lddc"
+        shim = sys.modules["LDDC.common.paths"]
+        assert shim.data_dir == tmp_path / "cache" / "lddc"
+        assert shim.cache_dir == tmp_path / "cache" / "lddc" / "cache"
+        assert shim.log_dir == tmp_path / "cache" / "lddc" / "logs"
+        assert shim.config_dir == tmp_path / "cache" / "lddc" / "config"
+        assert shim.cache_dir.is_dir()
+    finally:
+        if prev_paths is not None:
+            sys.modules["LDDC.common.paths"] = prev_paths
+
+    # 3. _neuter_lddc_logger detaches FileHandler and cleans empty log file
+    fake_log_dir = tmp_path / "lddc_logs"
+    fake_log_dir.mkdir()
+    fake_log_file = fake_log_dir / "2026.12.14.log"
+    lddc_logger = logging.getLogger("LDDC")
+    fh = logging.FileHandler(fake_log_file, encoding="utf-8")
+    lddc_logger.addHandler(fh)
+    lyrics_service._neuter_lddc_logger()
+    assert not any(isinstance(h, logging.FileHandler) for h in lddc_logger.handlers)
+    assert not fake_log_file.exists()

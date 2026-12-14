@@ -407,6 +407,12 @@ _TRAD_TO_SIMP = str.maketrans(
     }
 )
 
+
+def normalize_trad_to_simp(text: str) -> str:
+    """Translate common Traditional Chinese / Japanese shinjitai variants to Simplified Chinese for alignment."""
+    return (text or "").translate(_TRAD_TO_SIMP)
+
+
 _ASCII_VARIANTS = (
     "remix",
     "live",

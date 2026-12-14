@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import SEARCH_HISTORY_LIMIT, resolve_app_icon_path, save_settings
-from ..lyrics_service import parse_line_timestamp_sec
 from .icons import (
     make_blank_icon,
     make_color_dot_icon,
@@ -388,7 +387,6 @@ class _ChromeMixin:
             self.preview_slider,
             self.preview_volume_slider,
             self.cover_label,
-            self.lyrics_edit.viewport(),
         ):
             w.installEventFilter(self)
 
@@ -421,7 +419,11 @@ class _ChromeMixin:
             try:
                 from .. import gd_client as _gdc
                 from .. import tagger as _tag
+                from ..config import cleanup_legacy_external_caches
+                from ..updater import cleanup_stale_update_backups
 
+                cleanup_stale_update_backups()
+                cleanup_legacy_external_caches()
                 _gdc._ensure_httpx()
                 _gdc._get_shared_ssl_context()
                 time.sleep(0.05)
@@ -576,15 +578,6 @@ class _ChromeMixin:
             new_val = max(0, min(100, self.preview_volume_slider.value() + delta_steps * 5))
             self.preview_volume_slider.setValue(new_val)
             return True
-
-        if obj is self.lyrics_edit.viewport() and etype == QEvent.Type.MouseButtonRelease:
-            if event.button() == Qt.MouseButton.LeftButton and not self.lyrics_edit.textCursor().hasSelection():
-                if self._preview_source and self.audio_player.state in ("playing", "paused"):
-                    cursor = self.lyrics_edit.cursorForPosition(event.pos())
-                    ts = parse_line_timestamp_sec(cursor.block().text())
-                    if ts is not None:
-                        self._commit_preview_seek(ts)
-                        return True
 
         if etype == QEvent.Type.KeyPress:
             key = event.key()
@@ -1008,6 +1001,8 @@ class _ChromeMixin:
         self.queue_start_btn.setIcon(make_icon("play", pal.muted, size=14))
         self.refetch_lyrics_btn.setIcon(make_icon("refresh", pal.muted, size=14))
         self.save_lyrics_btn.setIcon(make_icon("download", pal.muted, size=14))
+        if hasattr(self, "clear_lyrics_btn"):
+            self.clear_lyrics_btn.setIcon(make_icon("x", pal.muted, size=14))
         self.replace_cover_btn.setIcon(make_icon("folder_open", pal.muted, size=13))
         self.save_cover_btn.setIcon(make_icon("download", pal.muted, size=13))
 

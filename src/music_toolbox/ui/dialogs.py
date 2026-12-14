@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import TEMP_UPDATES_DIR_NAME, get_app_root, get_temp_path
+from ..config import CACHE_UPDATES_DIR_NAME, get_app_root, get_cache_path
 from ..formatting import format_bytes, format_speed
 from ..models import CloseBehavior, CoverArt
 from ..updater import APP_VERSION, ReleaseInfo, download_update_asset, install_update_and_restart
@@ -266,7 +266,7 @@ class UpdateDialog(ThemedDialog):
         self.dl_status_label.setText("正在連線下載更新套件...")
         self.dl_status_label.setVisible(True)
 
-        dl_dir = get_temp_path(TEMP_UPDATES_DIR_NAME)
+        dl_dir = get_cache_path(CACHE_UPDATES_DIR_NAME)
         worker = TaskWorker(
             download_update_asset,
             self.release,
@@ -399,7 +399,7 @@ class CloseConfirmDialog(ThemedDialog):
         if show_remember:
             vbox.addSpacing(2)
         self.remember_cb = QCheckBox("不再提示", body)
-        self.remember_cb.setToolTip("可於設定中恢復提示")
+        self.remember_cb.setToolTip("可於設定恢復提示")
         vbox.addWidget(self.remember_cb)
         self.remember_cb.setVisible(show_remember)
 

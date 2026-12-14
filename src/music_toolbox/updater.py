@@ -25,11 +25,13 @@ if TYPE_CHECKING:
 
 from . import __version__
 from .config import (
-    TEMP_UPDATE_CACHE_NAME,
-    TEMP_UPDATE_LOG_NAME,
+    CACHE_UPDATE_CACHE_NAME,
+    CACHE_UPDATES_DIR_NAME,
     TEMP_UPDATE_STAGING_PREFIX,
     TEMP_UPDATES_DIR_NAME,
-    get_temp_path,
+    UPDATE_LOG_NAME,
+    get_app_root,
+    get_cache_path,
     normalize_github_repo,
 )
 from .formatting import SpeedTracker
@@ -39,7 +41,7 @@ from .models import DownloadCancelledError
 APP_VERSION = __version__
 DEFAULT_GITHUB_REPO = "Y0Y0XLai/Music-Toolbox"
 STARTUP_UPDATE_COOLDOWN_SEC = 1800.0
-DEFAULT_UPDATE_CACHE_FILENAME = TEMP_UPDATE_CACHE_NAME
+DEFAULT_UPDATE_CACHE_FILENAME = CACHE_UPDATE_CACHE_NAME
 
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?")
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
@@ -146,7 +148,26 @@ def _pick_release_assets(assets: list[dict[str, Any]]) -> tuple[dict[str, Any] |
 
 
 def _default_update_cache_path() -> Path:
-    return get_temp_path(DEFAULT_UPDATE_CACHE_FILENAME)
+    return get_cache_path(DEFAULT_UPDATE_CACHE_FILENAME)
+
+
+def cleanup_stale_update_backups(app_root: Path | None = None) -> int:
+    """Remove any leftover `*.__mtb_old` directories from an interrupted in-app update."""
+    root = app_root if app_root is not None else get_app_root()
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for entry in list(root.glob("*.__mtb_old")):
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=False)
+                removed += 1
+            elif entry.is_file():
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def _release_to_dict(rel: ReleaseInfo) -> dict[str, Any]:
@@ -658,7 +679,7 @@ def build_windows_restart_script(
     relaunch_exe: Path,
     relaunch_args: list[str] | None = None,
     *,
-    preserve_names: tuple[str, ...] = ("settings.json", "tasks.json", "output", "logs", ".venv"),
+    preserve_names: tuple[str, ...] = ("settings.json", "tasks.json", "output", "logs", "cache", ".venv"),
     cleanup_dir: Path | None = None,
 ) -> str:
     """Build a PowerShell script that waits for PID exit, atomically swaps updated files, and relaunches."""
@@ -666,7 +687,7 @@ def build_windows_restart_script(
     args_literal = ", ".join(_ps_quote(a) for a in (relaunch_args or []))
     args_stmt = f"    $psi.Arguments = (@({args_literal}) -join ' ')" if relaunch_args else ""
     cleanup_literal = _ps_quote(str(cleanup_dir)) if cleanup_dir is not None else "''"
-    log_literal = _ps_quote(str(get_temp_path(TEMP_UPDATE_LOG_NAME)))
+    log_literal = _ps_quote(str(app_root / "logs" / UPDATE_LOG_NAME))
     return "\n".join(
         [
             "$ErrorActionPreference = 'Stop'",
@@ -739,6 +760,8 @@ def build_windows_restart_script(
             "        Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue",
             "    }",
             "} catch {",
+            "    $logParent = Split-Path -Parent $logFile",
+            "    if ($logParent -and -not (Test-Path -LiteralPath $logParent)) { New-Item -ItemType Directory -Path $logParent -Force | Out-Null }",
             "    $_ | Out-String | Set-Content -LiteralPath $logFile -Encoding UTF8",
             "    throw",
             "}",
@@ -840,7 +863,7 @@ def install_update_and_restart(
             try:
                 package_path.unlink(missing_ok=True)
                 parent_dir = package_path.parent
-                if parent_dir.name == TEMP_UPDATES_DIR_NAME and not any(parent_dir.iterdir()):
+                if parent_dir.name in (CACHE_UPDATES_DIR_NAME, TEMP_UPDATES_DIR_NAME) and not any(parent_dir.iterdir()):
                     parent_dir.rmdir()
             except Exception:
                 pass

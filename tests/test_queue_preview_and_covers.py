@@ -870,3 +870,93 @@ def test_status_bar_now_playing_quick_controls_and_per_page_footer_decluttering(
         assert len(win.pipeline._bundle_cache) == 0
     finally:
         win._quit_completely()
+
+
+def test_queue_context_menu_splits_download_and_retry_with_unified_labels(tmp_path: Path, monkeypatch) -> None:
+    app = _app()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True)
+    done_file = out_dir / "DoneTrack.flac"
+    done_file.write_bytes(b"fLaC")
+
+    settings = AppSettings(
+        output_dir=str(out_dir),
+        close_behavior=CloseBehavior.EXIT,
+        check_update_on_startup=False,
+    )
+    win = MainWindow(settings=settings, settings_path=tmp_path / "s.json", tasks_path=tmp_path / "t.json")
+    try:
+        def _mk_item(tid: str, name: str, status: str, *, error: str = "", out: Path | None = None) -> GDQueueItem:
+            tr = GDTrack(
+                id=tid,
+                name=name,
+                artists=["Artist"],
+                album="Album",
+                pic_id="",
+                lyric_id=tid,
+                source="netease",
+            )
+            return GDQueueItem(track=tr, status=status, error=error, output_path=out)
+
+        win._gd_queue = [
+            _mk_item("1", "PendingTrack", "待下載"),
+            _mk_item("2", "FailedTrack", "失敗：網路逾時", error="網路逾時"),
+            _mk_item("3", "DoneTrack", "已完成", out=done_file),
+            _mk_item("4", "ActiveTrack", "下載中..."),
+        ]
+        win._refresh_queue_table()
+        app.processEvents()
+
+        # 1. Pending item: 立即下載 enabled, 重試下載 disabled
+        _m0, a0 = win._build_queue_context_menu(0)
+        assert a0["download"].text() == "立即下載"
+        assert a0["retry"].text() == "重試下載"
+        assert a0["download"].isEnabled() is True
+        assert a0["retry"].isEnabled() is False
+        assert a0["reveal"] is None
+        assert a0["copy"].text() == "複製歌手與歌名"
+        assert a0["up"] is None
+        assert a0["down"] is not None and a0["down"].text() == "下移一項"
+        assert a0["remove"].text() == "移除項目"
+
+        # 2. Failed item: 立即下載 disabled, 重試下載 enabled
+        _m1, a1 = win._build_queue_context_menu(1)
+        assert a1["download"].isEnabled() is False
+        assert a1["retry"].isEnabled() is True
+        assert a1["up"] is not None and a1["up"].text() == "上移一項"
+        assert a1["down"] is not None and a1["down"].text() == "下移一項"
+
+        # 3. Completed item with file on disk: 開啟檔案位置 visible, 立即下載 enabled, 重試下載 disabled
+        _m2, a2 = win._build_queue_context_menu(2)
+        assert a2["download"].isEnabled() is True
+        assert a2["retry"].isEnabled() is False
+        assert a2["reveal"] is not None and a2["reveal"].text() == "開啟檔案位置"
+
+        # 4. Active item while queue busy: download, retry, and remove all disabled
+        monkeypatch.setattr(type(win._workers), "is_queue_busy", property(lambda _self: True))
+        _m3, a3 = win._build_queue_context_menu(3)
+        assert a3["download"].isEnabled() is False
+        assert a3["retry"].isEnabled() is False
+        assert a3["remove"].isEnabled() is False
+
+        # 5. Single-row retry resets error/progress, clears cooldowns, and targets only that row
+        monkeypatch.setattr(type(win._workers), "is_queue_busy", property(lambda _self: False))
+        cleared = {"count": 0}
+        started: list[tuple[str, set[int] | None]] = []
+        monkeypatch.setattr(
+            win.pipeline.gd_client,
+            "clear_retry_cooldowns",
+            lambda: cleared.__setitem__("count", cleared["count"] + 1),
+        )
+        monkeypatch.setattr(
+            win,
+            "_start_queue_worker",
+            lambda status_text, *, only_indices=None: started.append((status_text, only_indices)),
+        )
+        assert win._start_single_queue_item(1, is_retry=True) is True
+        assert cleared["count"] == 1
+        assert win._gd_queue[1].status == "待下載"
+        assert win._gd_queue[1].error == ""
+        assert started == [("正在重試：FailedTrack...", {1})]
+    finally:
+        win._quit_completely()

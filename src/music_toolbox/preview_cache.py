@@ -10,7 +10,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
 
-from .config import TEMP_PREVIEW_DIR_NAME, get_temp_path
+from .config import CACHE_PREVIEW_DIR_NAME, get_cache_path
 
 
 def _cleanup_cache_at_exit(cache_ref: weakref.ReferenceType[PreviewAudioCache]) -> None:
@@ -31,7 +31,7 @@ class PreviewAudioCache:
         *,
         max_entries: int = 5,
     ) -> None:
-        self._dir = cache_dir if cache_dir is not None else get_temp_path(TEMP_PREVIEW_DIR_NAME)
+        self._dir = cache_dir if cache_dir is not None else get_cache_path(CACHE_PREVIEW_DIR_NAME)
         self._max_entries = max(1, int(max_entries))
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, Path] = OrderedDict()

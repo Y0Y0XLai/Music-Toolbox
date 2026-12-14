@@ -77,7 +77,7 @@ class _InspectorMixin:
             if self._effective_inspector_mode() == "gd":
                 self._sync_candidate_table_selection(bundle.selected_track)
         self._suppress_editor_sync = False
-        self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
+        self._sync_lyrics_action_buttons()
         self._refresh_tag_diff()
         self._update_export_enabled()
         self.status_label.setText("已備妥")
@@ -317,11 +317,29 @@ class _InspectorMixin:
     def _invalidate_lyric_ts_cache(self) -> None:
         self._lyric_ts_cache = None
 
+    def _sync_lyrics_action_buttons(self) -> None:
+        has_text = bool(self.lyrics_edit.toPlainText().strip())
+        self.save_lyrics_btn.setEnabled(has_text)
+        if hasattr(self, "clear_lyrics_btn"):
+            self.clear_lyrics_btn.setEnabled(has_text)
+        if hasattr(self, "refetch_lyrics_btn"):
+            if self.settings.lyrics_style == LyricsStyle.NONE:
+                self.refetch_lyrics_btn.setEnabled(False)
+                self.refetch_lyrics_btn.setToolTip("無歌詞模式")
+            else:
+                busy = bool(getattr(self, "_foreground_busy", False))
+                self.refetch_lyrics_btn.setEnabled(not busy and bool(self.title_edit.text().strip()))
+                self.refetch_lyrics_btn.setToolTip("重抓歌詞")
+
     def _on_lyrics_text_changed(self) -> None:
         self._invalidate_lyric_ts_cache()
         if not self._suppress_editor_sync:
-            show_offset = self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT
-            self.lyric_offset_spin.setEnabled(show_offset and bool(self.lyrics_edit.toPlainText().strip()))
+            has_text = bool(self.lyrics_edit.toPlainText().strip())
+            if has_text:
+                self._lyrics_cleared = False
+            show_offset = self.settings.lyrics_style not in (LyricsStyle.PLAIN_TEXT, LyricsStyle.NONE)
+            self.lyric_offset_spin.setEnabled(show_offset and has_text)
+        self._sync_lyrics_action_buttons()
         self._on_editor_field_changed()
 
     def _sync_copy_url_visibility(self) -> None:
@@ -384,12 +402,12 @@ class _InspectorMixin:
         self.preview_shuffle_btn.setIcon(
             make_icon("shuffle" if shuf_on else "shuffle_off", pal.accent if shuf_on else pal.muted, size=15)
         )
-        self.preview_shuffle_btn.setToolTip("隨機播放：開" if shuf_on else "隨機播放：關")
+        self.preview_shuffle_btn.setToolTip("隨機播放：開啟" if shuf_on else "隨機播放：關閉")
 
         rep_mode = str(getattr(self, "_preview_repeat", "off"))
         rep_icon = {"all": "repeat", "one": "repeat_one"}.get(rep_mode, "repeat_off")
         rep_col = pal.accent if rep_mode != "off" else pal.muted
-        rep_tip = {"all": "循環模式：列表循環", "one": "循環模式：單曲循環"}.get(rep_mode, "循環模式：關閉")
+        rep_tip = {"all": "循環模式：列表", "one": "循環模式：單曲"}.get(rep_mode, "循環模式：關閉")
         self.preview_repeat_btn.setChecked(rep_mode != "off")
         self.preview_repeat_btn.setIcon(make_icon(rep_icon, rep_col, size=15))
         self.preview_repeat_btn.setToolTip(rep_tip)
@@ -549,7 +567,7 @@ class _InspectorMixin:
         rep_mode = str(getattr(self, "_preview_repeat", "off"))
         rep_icon = {"all": "repeat", "one": "repeat_one"}.get(rep_mode, "repeat_off")
         rep_col = pal.accent if rep_mode != "off" else pal.muted
-        rep_tip = {"all": "循環模式：列表循環", "one": "循環模式：單曲循環"}.get(rep_mode, "循環模式：關閉")
+        rep_tip = {"all": "循環模式：列表", "one": "循環模式：單曲"}.get(rep_mode, "循環模式：關閉")
         self.now_playing_repeat_btn.setChecked(rep_mode != "off")
         self.now_playing_repeat_btn.setIcon(make_icon(rep_icon, rep_col, size=13))
         self.now_playing_repeat_btn.setToolTip(rep_tip)
@@ -559,7 +577,7 @@ class _InspectorMixin:
         self.now_playing_label_btn.set_text_colors(normal_hex=pal.muted, hover_hex=pal.text)
         self.now_playing_label_btn.setText(full)
         self.now_playing_label_btn.set_running(is_playing)
-        self.now_playing_label_btn.setToolTip(f"{full}\n點擊定位至此曲目" if full else "點擊定位至此曲目")
+        self.now_playing_label_btn.setToolTip(f"{full}\n定位目前曲目" if full else "定位目前曲目")
 
     def _toggle_global_now_playing(self) -> None:
         if not self._playing_source:
@@ -814,7 +832,10 @@ class _InspectorMixin:
             self.preview_slider.setValue(ratio)
             self.preview_slider.blockSignals(False)
             self.preview_elapsed_label.setText(format_mmss_hundredths(pos_sec))
-        if self.audio_player.state == "playing" and self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT:
+        if self.audio_player.state == "playing" and self.settings.lyrics_style not in (
+            LyricsStyle.PLAIN_TEXT,
+            LyricsStyle.NONE,
+        ):
             lview = getattr(self, "lyrics_view", None)
             if lview is not None and lview.view_mode == "preview":
                 lview.set_playback_position(pos_sec)
@@ -850,14 +871,7 @@ class _InspectorMixin:
         cursor = QTextCursor(block)
         sel.cursor = cursor
         self.lyrics_edit.setExtraSelections([sel])
-
-        if not self.lyrics_edit.hasFocus():
-            rect = self.lyrics_edit.cursorRect(cursor)
-            vp_h = self.lyrics_edit.viewport().height()
-            sb = self.lyrics_edit.verticalScrollBar()
-            if vp_h > 0 and (rect.top() < int(vp_h * 0.22) or rect.bottom() > int(vp_h * 0.72)):
-                target = sb.value() + (rect.center().y() - int(vp_h * 0.38))
-                sb.setValue(max(sb.minimum(), min(sb.maximum(), target)))
+        # Never auto-scroll raw_editor during playback or mode switches so users can scroll & edit freely.
 
     def _on_preview_slider_pressed(self) -> None:
         self._slider_dragging = True
@@ -1041,9 +1055,9 @@ class _InspectorMixin:
             replace_btn.setEnabled(can_replace)
         if hasattr(self, "cover_label"):
             if has_cover:
-                self.cover_label.setToolTip("點擊放大 · 拖放更換" if can_replace else "點擊放大")
+                self.cover_label.setToolTip("點擊放大 · 拖放換圖" if can_replace else "點擊放大")
             else:
-                self.cover_label.setToolTip("拖放圖片更換封面" if can_replace else "")
+                self.cover_label.setToolTip("拖放圖片換封面" if can_replace else "")
         if badge is not None:
             if has_cover:
                 src_lbl = (self._current_cover.source_label or "").strip() or "封面"
@@ -1185,11 +1199,36 @@ class _InspectorMixin:
         except Exception as exc:
             QMessageBox.warning(self, "讀取封面失敗", str(exc))
 
+    def _clear_lyrics(self) -> None:
+        """Clear current lyrics so exported audio embeds no lyrics tag or sidecar .lrc."""
+        self._lyrics_cleared = True
+        self._suppress_editor_sync = True
+        self._raw_lyric_offset_ms = 0
+        self._highlight_lyric_line(None)
+        if hasattr(self, "lyrics_view"):
+            self.lyrics_view.set_lyrics("")
+        else:
+            self.lyrics_edit.setPlainText("")
+        self._suppress_editor_sync = False
+        self._invalidate_lyric_ts_cache()
+        self._update_lyric_type_badge(None)
+        self._sync_lyrics_action_buttons()
+        self._sync_offset_controls()
+        self._refresh_tag_diff()
+        if self._effective_inspector_mode() == "batch":
+            self._sync_right_pane_to_active_batch_item(mark_user_edit=True)
+        self.status_label.setText("已清除歌詞，輸出將不內嵌歌詞")
+        self.toast.show_toast("已清除歌詞（輸出不內嵌）", level="info")
+
     def _update_lyric_type_badge(self, cand: LyricResult | None) -> None:
-        if cand is None:
+        if self.settings.lyrics_style == LyricsStyle.NONE or getattr(self, "_lyrics_cleared", False):
+            text, state = "無歌詞", "neutral"
+        elif cand is None:
             text, state = "尚無歌詞", "neutral"
         elif cand.is_verbatim:
-            if cand.censor_count == 0 and cand.uncensored_from:
+            if cand.aligned_from:
+                text, state = "逐字 · 交叉對齊", "restored"
+            elif cand.censor_count == 0 and cand.uncensored_from:
                 text, state = "逐字 · 已還原*", "restored"
             elif cand.censor_count == 0:
                 text, state = "逐字原文", "verbatim"
@@ -1204,6 +1243,7 @@ class _InspectorMixin:
         self._set_widget_prop(self.lyric_type_badge, "lyricState", state)
 
     def _populate_lyric_candidates(self, candidates: list[LyricResult], selected: LyricResult | None) -> None:
+        self._lyrics_cleared = False
         self.lyric_combo.blockSignals(True)
         self.lyric_combo.clear()
         for cand in candidates:
@@ -1218,29 +1258,42 @@ class _InspectorMixin:
         self._raw_lyric_offset_ms = 0
         self._update_lyric_type_badge(selected)
         self._highlight_lyric_line(None)
-        lyr_text = selected.text if selected is not None else ""
-        self.lyrics_edit.setPlainText(lyr_text)
-        self.save_lyrics_btn.setEnabled(bool(lyr_text.strip()))
+        lyr_text = (
+            ""
+            if self.settings.lyrics_style == LyricsStyle.NONE
+            else (selected.text if selected is not None else "")
+        )
+        if hasattr(self, "lyrics_view"):
+            self.lyrics_view.set_lyrics(lyr_text)
+        else:
+            self.lyrics_edit.setPlainText(lyr_text)
+        self._sync_lyrics_action_buttons()
         self._sync_offset_controls()
 
     def _on_lyric_candidate_changed(self, index: int) -> None:
         cand = self.lyric_combo.itemData(index)
         if isinstance(cand, LyricResult):
+            self._lyrics_cleared = False
             self._suppress_editor_sync = True
             self._raw_lyric_offset_ms = 0
             self._update_lyric_type_badge(cand)
             self._highlight_lyric_line(None)
-            self.lyrics_edit.setPlainText(cand.text)
+            lyr_text = "" if self.settings.lyrics_style == LyricsStyle.NONE else cand.text
+            if hasattr(self, "lyrics_view"):
+                self.lyrics_view.set_lyrics(lyr_text)
+            else:
+                self.lyrics_edit.setPlainText(lyr_text)
             if self._current_bundle is not None:
                 self._current_bundle.lyrics = cand
             self._suppress_editor_sync = False
+            self._sync_lyrics_action_buttons()
             self._sync_offset_controls()
             self._refresh_tag_diff()
             if self._mode == "batch":
                 self._sync_right_pane_to_active_batch_item()
 
     def _sync_offset_controls(self) -> None:
-        show_offset = self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT
+        show_offset = self.settings.lyrics_style not in (LyricsStyle.PLAIN_TEXT, LyricsStyle.NONE)
         has_text = bool(self.lyrics_edit.toPlainText().strip())
         active = self.lyric_combo.currentData()
         offset_ms = active.offset_ms if isinstance(active, LyricResult) else self._raw_lyric_offset_ms
@@ -1252,7 +1305,7 @@ class _InspectorMixin:
         self.lyric_offset_spin.setEnabled(show_offset and has_text)
 
     def _on_lyric_offset_changed(self, value_sec: float) -> None:
-        if self.settings.lyrics_style == LyricsStyle.PLAIN_TEXT:
+        if self.settings.lyrics_style in (LyricsStyle.PLAIN_TEXT, LyricsStyle.NONE):
             return
         target_ms = int(round(value_sec * 1000.0))
         active = self.lyric_combo.currentData()
@@ -1263,7 +1316,7 @@ class _InspectorMixin:
         self._shift_active_lyrics(delta_ms)
 
     def _shift_active_lyrics(self, delta_ms: int, *, reset: bool = False) -> None:
-        if self.settings.lyrics_style == LyricsStyle.PLAIN_TEXT:
+        if self.settings.lyrics_style in (LyricsStyle.PLAIN_TEXT, LyricsStyle.NONE):
             return
         active = self.lyric_combo.currentData()
         if isinstance(active, LyricResult):
@@ -1336,10 +1389,20 @@ class _InspectorMixin:
             active = self.lyric_combo.currentData()
             if isinstance(active, LyricResult):
                 self._suppress_editor_sync = True
-                self.lyrics_edit.setPlainText(active.text)
+                if hasattr(self, "lyrics_view"):
+                    self.lyrics_view.set_lyrics(active.text)
+                else:
+                    self.lyrics_edit.setPlainText(active.text)
                 self._suppress_editor_sync = False
                 if self._mode == "batch":
                     self._sync_right_pane_to_active_batch_item()
+        elif self.settings.lyrics_style == LyricsStyle.NONE:
+            self._suppress_editor_sync = True
+            if hasattr(self, "lyrics_view"):
+                self.lyrics_view.set_lyrics("")
+            else:
+                self.lyrics_edit.setPlainText("")
+            self._suppress_editor_sync = False
 
         for item in self._batch_items:
             if item.bundle is None or item.bundle is self._current_bundle:
@@ -1354,17 +1417,39 @@ class _InspectorMixin:
             if item.bundle.lyrics is not None and (not item.edited_lyrics or item.edited_lyrics == old_text):
                 item.edited_lyrics = item.bundle.lyrics.text
 
+    def _apply_lyrics_style_transition(self, prev_style: LyricsStyle) -> None:
+        """Synchronize displayed lyrics, badge, buttons, and auto-fetch after any LyricsStyle change."""
+        style = self.settings.lyrics_style
+        self._lyrics_cleared = False
+        self._reformat_current_candidates()
+        active_cand = self.lyric_combo.currentData()
+        self._update_lyric_type_badge(active_cand if isinstance(active_cand, LyricResult) else None)
+        self._sync_lyrics_action_buttons()
+        self._sync_offset_controls()
+        self._refresh_tag_diff()
+        if style in (LyricsStyle.PLAIN_TEXT, LyricsStyle.NONE):
+            self._highlight_lyric_line(None)
+        elif (
+            prev_style == LyricsStyle.NONE
+            and self._current_bundle is not None
+            and not self._current_bundle.lyric_candidates
+            and self.title_edit.text().strip()
+            and not self._workers.is_foreground_busy()
+        ):
+            self._refetch_lyrics()
+
     def _on_lyric_style_changed(self, index: int) -> None:
         style = self.lyric_style_combo.itemData(index)
         if isinstance(style, LyricsStyle) and style != self.settings.lyrics_style:
+            prev_style = self.settings.lyrics_style
             self._save_persisted_settings(lyrics_style=style)
             self.pipeline.update_settings(self.settings)
-            self._reformat_current_candidates()
-            self._sync_offset_controls()
-            if style == LyricsStyle.PLAIN_TEXT:
-                self._highlight_lyric_line(None)
+            self._apply_lyrics_style_transition(prev_style)
 
     def _refetch_lyrics(self) -> None:
+        if self.settings.lyrics_style == LyricsStyle.NONE:
+            self.toast.show_toast("目前格式為「無歌詞」，請先切換歌詞格式", level="info")
+            return
         title = self.title_edit.text().strip()
         if not title:
             return

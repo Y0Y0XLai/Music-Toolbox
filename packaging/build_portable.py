@@ -17,7 +17,7 @@ SPEC_PATH = REPO_ROOT / "packaging" / "MusicToolbox.spec"
 DIST_ROOT = REPO_ROOT / "dist"
 BUNDLE_DIR = DIST_ROOT / "MusicToolbox"
 NOTICE_FILES = ("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md")
-EXCLUDED_BUNDLE_TOPLEVEL = frozenset({"settings.json", "tasks.json", "logs", "output"})
+EXCLUDED_BUNDLE_TOPLEVEL = frozenset({"settings.json", "tasks.json", "logs", "output", "cache"})
 
 
 def _is_excluded_bundle_file(file_path: Path) -> bool:

@@ -22,6 +22,7 @@ from ..models import (
     CoverArt,
     GDTrack,
     LyricResult,
+    LyricsStyle,
     TrackBundle,
     gd_quality_label,
     gd_source_label,
@@ -65,6 +66,7 @@ class _ModeWorkspaceState:
     year: str = ""
     album_artist: str = ""
     lyrics: str = ""
+    lyrics_cleared: bool = False
     lyric_candidates: list[LyricResult] = field(default_factory=list)
     active_lyric_idx: int = -1
     raw_lyric_offset_ms: int = 0
@@ -106,8 +108,8 @@ class _WorkspaceMixin:
         self._highlight_lyric_line(None)
         self._update_preview_source("")
         self._suppress_editor_sync = False
-        self.refetch_lyrics_btn.setEnabled(False)
-        self.save_lyrics_btn.setEnabled(False)
+        self._lyrics_cleared = False
+        self._sync_lyrics_action_buttons()
         self._refresh_tag_diff()
         self._update_export_enabled()
 
@@ -132,6 +134,7 @@ class _WorkspaceMixin:
         st.year = self.year_edit.text()
         st.album_artist = self.album_artist_edit.text()
         st.lyrics = self.lyrics_edit.toPlainText()
+        st.lyrics_cleared = bool(getattr(self, "_lyrics_cleared", False))
         st.lyric_candidates = [
             data
             for i in range(self.lyric_combo.count())
@@ -199,8 +202,13 @@ class _WorkspaceMixin:
             else (st.lyric_candidates[0] if st.lyric_candidates else None)
         )
         self._populate_lyric_candidates(st.lyric_candidates, selected_lyr)
+        self._lyrics_cleared = bool(st.lyrics_cleared)
         self._raw_lyric_offset_ms = st.raw_lyric_offset_ms
-        self.lyrics_edit.setPlainText(st.lyrics)
+        if hasattr(self, "lyrics_view"):
+            self.lyrics_view.set_lyrics(st.lyrics)
+        else:
+            self.lyrics_edit.setPlainText(st.lyrics)
+        self._update_lyric_type_badge(None if self._lyrics_cleared else selected_lyr)
         self._sync_offset_controls()
         self._update_preview_source(
             st.preview_source,
@@ -209,8 +217,7 @@ class _WorkspaceMixin:
             ext=st.preview_ext or ".flac",
         )
         self._suppress_editor_sync = False
-        self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
-        self.save_lyrics_btn.setEnabled(bool(self.lyrics_edit.toPlainText().strip()))
+        self._sync_lyrics_action_buttons()
         self._refresh_tag_diff()
         self._update_export_enabled()
 
@@ -590,9 +597,10 @@ class _WorkspaceMixin:
             self._load_candidate_bundle(self._current_bundle.selected_track)
         elif self._current_bundle is not None:
             self._refresh_quality_badge(self._current_bundle)
-        if (
-            self.settings.lyrics_style != old_style
-            or self.settings.lrc_ms_digits != old_digits
+        if self.settings.lyrics_style != old_style:
+            self._apply_lyrics_style_transition(old_style)
+        elif (
+            self.settings.lrc_ms_digits != old_digits
             or self.settings.include_translation_lyrics != old_include_tr
         ):
             self._reformat_current_candidates()
@@ -614,7 +622,7 @@ class _WorkspaceMixin:
                 else "track"
             )
             if sub_mode == "playlist":
-                self.source_combo.setToolTip("佇列下載音源（歌單曲目解析自網易雲）")
+                self.source_combo.setToolTip("佇列音源 · 歌單解析自網易雲")
             else:
                 self.source_combo.setToolTip("選擇音源")
             self.source_combo.blockSignals(False)
@@ -834,7 +842,9 @@ class _WorkspaceMixin:
         )
         self.local_search_input.setText(query)
         self.local_search_input.setCursorPosition(0)
-        self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip() or exp_title))
+        self._sync_lyrics_action_buttons()
+        if not self.refetch_lyrics_btn.isEnabled() and self.settings.lyrics_style != LyricsStyle.NONE and exp_title:
+            self.refetch_lyrics_btn.setEnabled(not getattr(self, "_foreground_busy", False))
 
         self._sync_mode_ui()
         self._update_preview_source(str(path), local_dur)
@@ -1298,9 +1308,9 @@ class _WorkspaceMixin:
             item.setData(ROLE_BADGE_TEXT, badge)
             item.setData(ROLE_BADGE_COLOR, "accent" if badge == "已在佇列" else ("success" if badge else ""))
             if badge == "已擁有":
-                item.setToolTip("輸出資料夾已有同名音檔")
+                item.setToolTip("已有同名音檔")
             elif badge == "已在佇列":
-                item.setToolTip("此曲目已在下載佇列中")
+                item.setToolTip("已在下載佇列")
             else:
                 item.setToolTip("")
         self.candidate_table.viewport().update()
@@ -1378,9 +1388,9 @@ class _WorkspaceMixin:
             rows = [row]
 
         menu = StyledMenu(self)
-        act_preview = menu.addAction("載入並預覽詳情")
+        act_preview = menu.addAction("載入詳情")
         act_queue = menu.addAction(f"加入下載佇列（{len(rows)} 首）") if self._mode == "gd" else None
-        act_copy = menu.addAction("複製「歌手 - 歌名」")
+        act_copy = menu.addAction("複製歌手與歌名")
 
         chosen = menu.exec(self.candidate_table.viewport().mapToGlobal(pos))
         if chosen is None:

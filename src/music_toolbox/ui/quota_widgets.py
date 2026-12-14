@@ -186,7 +186,7 @@ class ApiQuotaCapsule(QFrame):
             self._state = "checking"
             self.label.setText("重測中...")
             self.bar.setVisible(False)
-            self.setToolTip("重測 GD API 連線中")
+            self.setToolTip("重測連線中")
             fg = "#FCD34D" if self._is_dark else "#B45309"
             bg = "rgba(245, 158, 11, 0.16)" if self._is_dark else "rgba(245, 158, 11, 0.12)"
             chunk = "#F59E0B"
@@ -204,7 +204,7 @@ class ApiQuotaCapsule(QFrame):
             self.bar.setVisible(True)
             sec_int = max(1, int(round(self._cooldown_sec)))
             self.label.setText(f"冷卻 {sec_int} 秒")
-            self.setToolTip("達頻率上限，自動恢復中")
+            self.setToolTip("達頻率上限 · 自動恢復中")
             pct = int(round((self._cooldown_sec / max(1.0, self._cooldown_total)) * 100))
             self._animate_bar_to(pct)
             fg = "#FCA5A5" if self._is_dark else "#B91C1C"
@@ -387,7 +387,7 @@ class SearchModeCapsuleBar(QFrame):
         self.import_json_btn = QPushButton("匯入 JSON")
         self.import_json_btn.setObjectName("ModeImportBtn")
         self.import_json_btn.setFixedHeight(24)
-        self.import_json_btn.setToolTip("匯入或拖放 GD 網頁版／Solara JSON")
+        self.import_json_btn.setToolTip("匯入歌單 JSON · 支援拖放")
         self.import_json_btn.clicked.connect(self.import_json_requested.emit)
         row.addWidget(self.import_json_btn)
 

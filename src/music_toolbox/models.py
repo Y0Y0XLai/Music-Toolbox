@@ -114,24 +114,24 @@ class CloseBehavior(Enum):
 
 
 class LyricsStyle(Enum):
-    """Output lyric format styles supported by LDDC conversion and plain-text stripping."""
+    """Output lyric format styles supported by LDDC conversion, plain-text stripping, or no lyrics."""
 
     ENHANCED_LRC = "enhanced_lrc"
-    VERBATIM_LRC = "verbatim_lrc"
     LINE_LRC = "line_lrc"
     PLAIN_TEXT = "plain_text"
+    NONE = "none"
 
     @property
     def label(self) -> str:
         match self:
             case LyricsStyle.ENHANCED_LRC:
                 return "增強逐字 LRC"
-            case LyricsStyle.VERBATIM_LRC:
-                return "括弧逐字 LRC"
             case LyricsStyle.LINE_LRC:
                 return "標準逐行 LRC"
             case LyricsStyle.PLAIN_TEXT:
                 return "純文字 LRC"
+            case LyricsStyle.NONE:
+                return "無歌詞"
 
     @property
     def short_label(self) -> str:
@@ -139,12 +139,12 @@ class LyricsStyle(Enum):
         match self:
             case LyricsStyle.ENHANCED_LRC:
                 return "增強逐字"
-            case LyricsStyle.VERBATIM_LRC:
-                return "括弧逐字"
             case LyricsStyle.LINE_LRC:
                 return "標準逐行"
             case LyricsStyle.PLAIN_TEXT:
                 return "純文字"
+            case LyricsStyle.NONE:
+                return "無歌詞"
 
 
 @dataclass(slots=True)
@@ -253,6 +253,7 @@ class LyricResult:
     track_summary: str = ""
     censor_count: int = 0
     uncensored_from: str = ""
+    aligned_from: str = ""
     short_source: str = ""
     raw_lyrics: Any = None
     raw_text: str = ""
@@ -262,7 +263,9 @@ class LyricResult:
         """Build a concise, untruncated candidate label prefixed with verbatim/line type."""
         src_name = self.short_source or self.raw_source or self.source_label
         if self.is_verbatim:
-            if self.censor_count > 0 and self.uncensored_from:
+            if self.aligned_from:
+                head = f"[逐字] {src_name}（對齊{self.aligned_from}）"
+            elif self.censor_count > 0 and self.uncensored_from:
                 head = f"[逐字 · 含*遮蔽({self.censor_count})] {src_name}（已部分還原）"
             elif self.censor_count > 0:
                 head = f"[逐字 · 含*遮蔽({self.censor_count})] {src_name}"

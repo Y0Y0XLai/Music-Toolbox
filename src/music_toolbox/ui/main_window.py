@@ -27,6 +27,7 @@ from ..models import (
     DownloadCancelledError,
     GDQueueItem,
     GDTrack,
+    LyricsStyle,
     TrackBundle,
 )
 from ..pipeline import MusicPipeline, OutputSkippedError
@@ -184,6 +185,7 @@ class MainWindow(
         self._quota_decay_timer.timeout.connect(self._refresh_api_quota_from_limiter)
         self._output_dir_index = OutputDirIndex()
         self._last_speed_bps = 0.0
+        self._lyrics_cleared = False
 
         self.preview_cache = PreviewAudioCache(max_entries=5)
         self._preview_source = ""
@@ -440,7 +442,7 @@ class MainWindow(
         self.batch_select_all_btn.setEnabled(not busy and bool(self._batch_items))
         self.batch_recursive_cb.setEnabled(not busy)
         self.pick_folder_btn.setEnabled(not busy)
-        self.refetch_lyrics_btn.setEnabled(not busy and bool(self.title_edit.text().strip()))
+        self._sync_lyrics_action_buttons()
         self.queue_add_btn.setEnabled(bool(self._candidates))
         q_busy = self._is_active_queue_download()
         self._sync_queue_controls_enabled(q_busy)
@@ -702,7 +704,11 @@ class MainWindow(
                 track_number=track_number,
                 year=year,
                 album_artist=album_artist,
-                lyrics=lyrics if (bundle.lyrics is not None or lyrics.strip()) else None,
+                lyrics=(
+                    ""
+                    if (self._lyrics_cleared or self.settings.lyrics_style == LyricsStyle.NONE)
+                    else (lyrics if (bundle.lyrics is not None or lyrics.strip()) else None)
+                ),
             )
             self._direct_export_queue_item = q_item
         else:
@@ -1009,6 +1015,8 @@ class MainWindow(
             app_inst.removeEventFilter(tip_styler)
         if hasattr(self, "now_playing_label_btn"):
             self.now_playing_label_btn.set_running(False)
+        if hasattr(self, "lyrics_view") and hasattr(self.lyrics_view, "stop_timers"):
+            self.lyrics_view.stop_timers()
 
         self._startup_update_timer.stop()
         self._tray_sleep_timer.stop()
@@ -1217,6 +1225,8 @@ class MainWindow(
         self._hide_search_history_popup()
         if hasattr(self, "now_playing_label_btn"):
             self.now_playing_label_btn.set_running(False)
+        if hasattr(self, "lyrics_view") and hasattr(self.lyrics_view, "stop_timers"):
+            self.lyrics_view.stop_timers()
         for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
             if hasattr(wrap, "_skeleton") and hasattr(wrap._skeleton, "_timer"):
                 wrap._skeleton._timer.stop()

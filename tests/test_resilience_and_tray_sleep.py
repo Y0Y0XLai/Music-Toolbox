@@ -371,6 +371,79 @@ def test_output_dir_index_badges_qss_split_stage_bar_and_tray_sleep(tmp_path: Pa
         assert dlg.result_settings().include_translation_lyrics is True
         dlg.close()
 
+        # 6. Preview 3s manual scroll hold + auto-resume AND edit-mode free scrolling without jumps
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+
+        long_lrc = "\n".join(f"[{i // 60:02d}:{i % 60:02d}.00]Line number {i + 1} lyric text" for i in range(1, 51))
+        win.lyrics_view.set_view_mode("preview")
+        win.lyrics_view.set_lyrics(long_lrc)
+        win.lyrics_view.resize(360, 140)
+        app.processEvents()
+
+        # Default cooldown is strictly 3000ms; shorten timer only for fast test verification
+        assert win.lyrics_view._scroll_resume_timer.interval() == 3000
+        win.lyrics_view._scroll_resume_timer.setInterval(80)
+
+        win.lyrics_view.set_playback_position(2.0)
+        app.processEvents()
+        p_sb = win.lyrics_view.preview_list.verticalScrollBar()
+        assert p_sb.maximum() > 0
+
+        # Simulate user scrolling preview manually via wheel -> pauses auto-scroll for 3s
+        wheel_ev = QWheelEvent(
+            QPointF(20.0, 20.0),
+            QPointF(20.0, 20.0),
+            win.lyrics_view.preview_list.rect().topLeft(),
+            win.lyrics_view.preview_list.rect().topLeft(),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(win.lyrics_view.preview_list.viewport(), wheel_ev)
+        p_sb.setValue(p_sb.maximum())
+        app.processEvents()
+        held_scroll = p_sb.value()
+        assert win.lyrics_view.is_auto_scroll_paused is True
+
+        # Playback advances to line 10 while user scroll hold is active -> highlight moves, scrollbar stays put
+        win.lyrics_view.set_playback_position(10.0)
+        app.processEvents()
+        assert win.lyrics_view._active_row == 9
+        assert p_sb.value() == held_scroll
+
+        # After cooldown expires with no user scrolling -> auto-scroll resumes to active row
+        deadline = time.monotonic() + 1.0
+        while win.lyrics_view.is_auto_scroll_paused and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.015)
+        app.processEvents()
+        assert win.lyrics_view.is_auto_scroll_paused is False
+        assert p_sb.value() != held_scroll
+
+        # Switch Preview -> Edit and manually scroll raw_editor during playback -> zero jumps!
+        win.lyrics_view.set_view_mode("edit")
+        app.processEvents()
+        e_sb = win.lyrics_edit.verticalScrollBar()
+        assert e_sb.maximum() > 0
+        target_edit_scroll = max(1, e_sb.maximum() // 2)
+        e_sb.setValue(target_edit_scroll)
+        app.processEvents()
+        assert e_sb.value() == target_edit_scroll
+
+        win._highlight_lyric_line(1)
+        win._highlight_lyric_line(45)
+        win._highlight_lyric_line(5)
+        app.processEvents()
+        assert e_sb.value() == target_edit_scroll
+        # Switching back to preview and returning to edit preserves editor scroll without jumping
+        win.lyrics_view.set_view_mode("preview")
+        app.processEvents()
+        win.lyrics_view.set_view_mode("edit")
+        app.processEvents()
+        assert e_sb.value() == target_edit_scroll
+
         # 5. Tray deep sleep skips when visible, trims cover cache when hidden
         win.show()
         assert win._enter_tray_deep_sleep()["skipped"] is True
