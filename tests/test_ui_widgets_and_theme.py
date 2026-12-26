@@ -87,10 +87,11 @@ def test_search_mode_capsule_bar_signals() -> None:
     bar.mode_changed.connect(modes.append)
 
     assert bar.current_mode == "track"
+    assert not hasattr(bar, "import_json_btn")
     bar.set_mode("album")
-    bar.set_mode("playlist")
-    bar.set_mode("playlist")
-    assert modes == ["album", "playlist"]
+    bar.set_mode("album")
+    bar.set_mode("track")
+    assert modes == ["album", "track"]
     bar.close()
 
 
@@ -120,7 +121,7 @@ def test_main_window_search_mode_bar_not_clipped_at_min_width() -> None:
         win.show()
         app.processEvents()
         assert win.search_mode_bar.isVisible()
-        assert win.search_mode_bar.import_json_btn.geometry().right() <= win.search_mode_bar.width()
+        assert list(win.search_mode_bar._buttons.keys()) == ["track", "album"]
         win.set_mode("local")
         app.processEvents()
         assert not win.search_mode_bar.isVisible()

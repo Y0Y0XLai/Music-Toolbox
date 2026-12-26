@@ -1,8 +1,7 @@
-"""Unit tests for PR 2: rate-limit backoff/persistence, hi-res cover upgrade, albums/playlists, GD JSON import, source priority, and tag-first local match."""
+"""Unit tests for rate-limit backoff/persistence, hi-res cover upgrade, albums, source priority, and tag-first local match."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import httpx
@@ -15,11 +14,6 @@ from music_toolbox.duplicate_guard import (
     track_dedupe_key,
 )
 from music_toolbox.gd_client import GDClient, RateLimiter
-from music_toolbox.gd_import import (
-    extract_netease_playlist_id,
-    load_gd_export_file,
-    parse_gd_export_payload,
-)
 from music_toolbox.matcher import select_best_audio_candidate, source_quality_priority
 from music_toolbox.models import AudioQualityInfo, GDQueueItem, GDTrack
 
@@ -150,7 +144,7 @@ def test_full_platform_original_cover_url_upgraders() -> None:
     ]
 
 
-def test_search_album_and_fetch_playlist_endpoints(tmp_path: Path) -> None:
+def test_search_album_endpoint_and_persisted_quota(tmp_path: Path) -> None:
     seen_params: list[dict[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -174,15 +168,8 @@ def test_search_album_and_fetch_playlist_endpoints(tmp_path: Path) -> None:
         assert seen_params[0]["source"] == "netease_album"
         assert alb[0].source == "netease"
 
-        pl = client.fetch_playlist("https://music.163.com/#/playlist?id=987654321")
-        assert len(pl) == 2
-        assert seen_params[1]["types"] == "playlist"
-        assert seen_params[1]["source"] == "netease"
-        assert seen_params[1]["id"] == "987654321"
-        assert pl[0].source == "netease"
-
         used, limit, _cd = client.get_quota_status()
-        assert used == 2 and limit == 9
+        assert used == 1 and limit == 9
     finally:
         client.close()
 
@@ -190,43 +177,9 @@ def test_search_album_and_fetch_playlist_endpoints(tmp_path: Path) -> None:
     api2 = httpx.Client(transport=httpx.MockTransport(handler))
     client2 = GDClient(min_interval_sec=0.0, api_client=api2, cdn_client=api2, rate_limit_state_path=rl_path)
     try:
-        assert client2.get_quota_status()[0] == 2
+        assert client2.get_quota_status()[0] == 1
     finally:
         client2.close()
-
-
-def test_gd_import_parses_solara_and_playlist_json(tmp_path: Path) -> None:
-    assert extract_netease_playlist_id("https://music.163.com/#/playlist?id=24381616") == "24381616"
-    assert extract_netease_playlist_id("24381616") == "24381616"
-    assert extract_netease_playlist_id("not-a-playlist") is None
-
-    solara_cfg = {
-        "version": 1,
-        "playlists": [
-            {
-                "id": "pl_1",
-                "name": "My Favorites",
-                "tracks": [
-                    {"id": "1001", "name": "群青", "artist": ["YOASOBI"], "album": "THE BOOK", "source": "netease", "pic_id": "p1"},
-                    {"id": "1001", "name": "群青", "artist": ["YOASOBI"], "album": "THE BOOK", "source": "netease", "pic_id": "p1"},
-                ],
-            }
-        ],
-        "favorites": [
-            {"song_id": "2002", "title": "Starboy", "artists": "The Weeknd / Daft Punk", "source": "qobuz"},
-        ],
-    }
-    parsed = parse_gd_export_payload(solara_cfg)
-    assert [(t.source, t.id, t.name) for t in parsed] == [
-        ("netease", "1001", "群青"),
-        ("qobuz", "2002", "Starboy"),
-    ]
-    assert parsed[1].artists == ["The Weeknd", "Daft Punk"]
-
-    f = tmp_path / "gdmusic_config_2026.json"
-    f.write_text(json.dumps(solara_cfg, ensure_ascii=False), encoding="utf-8")
-    loaded = load_gd_export_file(f)
-    assert len(loaded) == 2
 
 
 def test_local_tag_first_and_variant_aware_duplicate_guard(tmp_path: Path) -> None:

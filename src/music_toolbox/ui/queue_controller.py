@@ -160,6 +160,7 @@ class _QueueMixin:
         count = len(self._gd_queue)
         pending = sum(1 for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped"))
         self.queue_mode_btn.set_badge_count(count)
+        self.queue_mode_btn.setToolTip(f"下載佇列（{count}）· Ctrl+4" if count > 0 else "下載佇列 · Ctrl+4")
         self.queue_status_label.setText(f"佇列：{count} 首" if pending == count else f"佇列：{pending} 待載 / {count} 筆")
         self.queue_add_btn.setEnabled(bool(self._candidates))
         self.queue_start_btn.setEnabled(not q_busy and pending > 0)

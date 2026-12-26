@@ -389,6 +389,86 @@ class MusicPipeline:
         except ValueError:
             return replace(target, audio_url="", quality=None), False
 
+    def refresh_track_audio_for_preview(
+        self,
+        track: GDTrack,
+        *,
+        br: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> GDTrack:
+        """Re-fetch a fresh stream URL (and track metadata if needed) on the exact same source after idle expiry."""
+        target_br = int(br) if br is not None else self.settings.gd_audio_br
+        allow_downgrade = not self.settings.effective_strict_24bit
+
+        if hasattr(self.gd_client, "clear_retry_cooldowns"):
+            self.gd_client.clear_retry_cooldowns()
+        if hasattr(self.gd_client, "invalidate_track_audio_cache"):
+            self.gd_client.invalidate_track_audio_cache(track.source, track.id)
+        self.invalidate_bundle_cache(source=track.source, track_id=track.id)
+
+        # 1. Fast path: re-request fresh signed URL for the exact same source + track ID
+        probed, had_transient = self._safe_probe_track(
+            track,
+            br=target_br,
+            allow_downgrade=allow_downgrade,
+            cancel_event=cancel_event,
+        )
+        if probed.audio_url and probed.quality is not None:
+            return probed
+
+        # 2. Fallback: re-search the same source in case the track ID or source metadata changed after long idle
+        query = f"{track.artist_str} {track.name}".strip() or track.name.strip()
+        if query and track.source and not had_transient:
+            search_fn = getattr(self.gd_client, "search_sources", None)
+            if callable(search_fn):
+                search_kwargs: dict[str, Any] = {
+                    "count": 8,
+                    "expected_artist": track.artist_str or None,
+                    "expected_title": track.name or None,
+                    "cancel_event": cancel_event,
+                }
+                if getattr(search_fn, "__func__", None) is GDClient.search_sources:
+                    search_kwargs["bypass_cache"] = True
+                try:
+                    refreshed_cands = search_fn(query, [track.source], **search_kwargs)
+                except DownloadCancelledError:
+                    raise
+                except Exception:
+                    refreshed_cands = []
+                    had_transient = True
+
+                tried_ids = {track.id}
+                same_song_hits = [
+                    c for c in refreshed_cands
+                    if c.source == track.source and c.id not in tried_ids and is_same_song(track, c)
+                ]
+                for cand in same_song_hits[:2]:
+                    tried_ids.add(cand.id)
+                    cand_probed, cand_transient = self._safe_probe_track(
+                        cand,
+                        br=target_br,
+                        allow_downgrade=allow_downgrade,
+                        cancel_event=cancel_event,
+                    )
+                    had_transient = had_transient or cand_transient
+                    if cand_probed.audio_url and cand_probed.quality is not None:
+                        return cand_probed
+
+        gd_state, gd_reason = (
+            self.gd_client.get_service_health()
+            if hasattr(self.gd_client, "get_service_health")
+            else ("ok", "")
+        )
+        if gd_state == "offline" or had_transient:
+            suffix = f"（{gd_reason}）" if gd_reason else ""
+            raise GDServiceUnavailableError(
+                f"重新取得 {track.source_label} 試聽串流失敗，GD API 暫時無法連線{suffix}",
+                source=track.source,
+                reason=gd_reason or "服務暫時中斷",
+                host_wide=(gd_state == "offline"),
+            )
+        raise RuntimeError(f"無法從 {track.source_label} 重新取得試聽串流，請稍後重試或切換其他音源")
+
     @staticmethod
     def _collect_same_song_probe_targets(
         selected: GDTrack,
@@ -440,7 +520,7 @@ class MusicPipeline:
         selected: GDTrack,
         all_candidates: Sequence[GDTrack],
     ) -> list[str]:
-        """Return configured counterpart sources absent from same-song candidates (for playlists/albums/imports)."""
+        """Return configured counterpart sources absent from same-song candidates (e.g. album tracklists)."""
         configured = self.resolve_search_sources(self.settings.gd_source_mode)
         present = {selected.source}
         for cand in all_candidates:
@@ -620,7 +700,7 @@ class MusicPipeline:
                     item_cb(emit_idx, (probed, False))
                     emit_idx += 1
 
-        # Step 2 (P1): Cross-source rescue when candidate pool lacks a configured counterpart source (playlists/albums/JSON)
+        # Step 2 (P1): Cross-source rescue when candidate pool lacks a configured counterpart source (e.g. albums)
         if not had_transient and br == 999:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelledError("已取消")

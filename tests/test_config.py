@@ -225,3 +225,22 @@ def test_cleanup_legacy_external_caches_respects_age_readonly_and_standalone_ldd
     (fake_local / "LDDC" / "Cache" / "keep.db").write_bytes(b"KEEP")
     config.cleanup_legacy_external_caches(app_root=app_dir, temp_root=legacy_tmp)
     assert (fake_local / "LDDC" / "Cache" / "keep.db").is_file()
+
+
+def test_close_behavior_defaults_to_ask_and_preserves_existing_user_choice_on_upgrade(tmp_path: Path) -> None:
+    from music_toolbox.models import CloseBehavior
+
+    # 1. Fresh install (missing settings.json) defaults to CloseBehavior.ASK ("每次詢問")
+    fresh_path = tmp_path / "fresh_settings.json"
+    fresh = config.load_settings(path=fresh_path)
+    assert fresh.close_behavior == CloseBehavior.ASK
+
+    # 2. Upgrading existing user settings preserves explicit minimize_to_tray / exit choice untouched
+    for kept in (CloseBehavior.MINIMIZE_TO_TRAY, CloseBehavior.EXIT, CloseBehavior.ASK):
+        p = tmp_path / f"upgrade_{kept.value}.json"
+        p.write_text(
+            json.dumps({"schema_version": 1, "close_behavior": kept.value}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        loaded = config.load_settings(path=p)
+        assert loaded.close_behavior == kept

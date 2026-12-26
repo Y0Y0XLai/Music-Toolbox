@@ -26,6 +26,8 @@ from .dpi_utils import render_hidpi_cover_pixmap
 from .icons import make_icon
 from .theme import lyric_highlight_colors
 
+PREVIEW_URL_STALE_SEC = 480.0  # Proactively refresh remote GD stream URLs after 8 min idle (before 10-15 min CDN expiry)
+
 
 class _InspectorMixin:
     """Right-side track detail editor, live preview playback sync, cover actions, and lyrics editor."""
@@ -73,6 +75,9 @@ class _InspectorMixin:
             dur = bundle.selected_track.quality.duration_sec if bundle.selected_track.quality else None
             ckey = PreviewAudioCache.make_key(t.source, t.id, self.settings.gd_audio_br)
             ext = (t.quality.extension if t.quality and t.quality.extension else ".flac")
+            for cp in bundle.probed_counterparts:
+                if cp.audio_url:
+                    self._mark_preview_url_fresh(cp.audio_url, force=False)
             self._update_preview_source(t.audio_url or "", dur, cache_key=ckey, ext=ext)
             if self._effective_inspector_mode() == "gd":
                 self._sync_candidate_table_selection(bundle.selected_track)
@@ -485,6 +490,211 @@ class _InspectorMixin:
             if autoplay and self._preview_source:
                 self._start_preview_playback(self._preview_source)
 
+    def _mark_preview_url_fresh(self, url: str, *, force: bool = False) -> None:
+        clean = str(url or "").strip()
+        if not clean.startswith(("http://", "https://")):
+            return
+        store = getattr(self, "_preview_url_fetched_at", None)
+        if store is None:
+            store = {}
+            self._preview_url_fetched_at = store
+        if force or clean not in store:
+            store[clean] = time.monotonic()
+            if len(store) > 64:
+                oldest = min(store, key=store.__getitem__)
+                store.pop(oldest, None)
+
+    def _is_preview_url_stale(self, url: str) -> bool:
+        clean = str(url or "").strip()
+        if not clean.startswith(("http://", "https://")):
+            return False
+        store = getattr(self, "_preview_url_fetched_at", None)
+        if not store or clean not in store:
+            return False
+        return (time.monotonic() - store[clean]) >= PREVIEW_URL_STALE_SEC
+
+    def _resolve_preview_track(self, source_url: str) -> GDTrack | None:
+        clean = str(source_url or "").strip()
+        if not clean.startswith(("http://", "https://")):
+            return None
+        playing_tr = getattr(self, "_playing_track", None)
+        if playing_tr is not None and playing_tr.audio_url == clean:
+            return playing_tr
+        bundle = self._current_bundle
+        if bundle is not None and bundle.local_audio_path is None:
+            if bundle.selected_track.audio_url == clean:
+                return bundle.selected_track
+            for cand in bundle.probed_counterparts:
+                if cand.audio_url == clean:
+                    return cand
+        gd_st = self._workspace_states.get("gd") if hasattr(self, "_workspace_states") else None
+        if gd_st is not None and gd_st.bundle is not None and gd_st.bundle.local_audio_path is None:
+            if gd_st.bundle.selected_track.audio_url == clean:
+                return gd_st.bundle.selected_track
+            for cand in gd_st.bundle.probed_counterparts:
+                if cand.audio_url == clean:
+                    return cand
+        if clean == self._playing_source and playing_tr is not None:
+            return playing_tr
+        if clean == self._preview_source and bundle is not None and bundle.local_audio_path is None:
+            return bundle.selected_track
+        return None
+
+    def _apply_refreshed_preview_track(self, old_url: str, old_track: GDTrack, refreshed: GDTrack) -> None:
+        """Propagate freshly fetched same-source stream URL/metadata back into inspector, table, and playback state."""
+        new_url = (refreshed.audio_url or "").strip()
+        if not new_url:
+            return
+        self._mark_preview_url_fresh(new_url, force=True)
+        old_key = (old_track.source, old_track.id)
+        new_ckey = PreviewAudioCache.make_key(refreshed.source, refreshed.id, self.settings.gd_audio_br)
+        new_ext = (refreshed.quality.extension if refreshed.quality and refreshed.quality.extension else ".flac")
+        new_dur = (
+            float(refreshed.quality.duration_sec)
+            if (refreshed.quality and refreshed.quality.duration_sec and refreshed.quality.duration_sec > 0)
+            else 0.0
+        )
+
+        def _patch_bundle(b: TrackBundle | None) -> bool:
+            if b is None or b.local_audio_path is not None:
+                return False
+            changed = False
+            new_counterparts: list[GDTrack] = []
+            replaced_cp = False
+            for c in b.probed_counterparts:
+                if (c.source, c.id) == old_key or (old_url and c.audio_url == old_url):
+                    new_counterparts.append(refreshed)
+                    replaced_cp = True
+                    changed = True
+                else:
+                    new_counterparts.append(c)
+            if replaced_cp:
+                b.probed_counterparts = new_counterparts
+            if (b.selected_track.source, b.selected_track.id) == old_key or (
+                old_url and b.selected_track.audio_url == old_url
+            ):
+                b.selected_track = refreshed
+                changed = True
+            return changed
+
+        cur_patched = _patch_bundle(self._current_bundle)
+        gd_st = self._workspace_states.get("gd") if hasattr(self, "_workspace_states") else None
+        if gd_st is not None:
+            if gd_st.bundle is not self._current_bundle:
+                _patch_bundle(gd_st.bundle)
+            if gd_st.preview_source == old_url:
+                gd_st.preview_source = new_url
+                gd_st.preview_cache_key = new_ckey
+                gd_st.preview_ext = new_ext
+                if new_dur > 0:
+                    gd_st.preview_duration = new_dur
+            for idx, cand in enumerate(gd_st.candidates):
+                if (cand.source, cand.id) == old_key:
+                    gd_st.candidates[idx] = refreshed
+                    break
+
+        for idx, cand in enumerate(self._candidates):
+            if (cand.source, cand.id) == old_key:
+                self._candidates[idx] = refreshed
+                break
+
+        if self._playing_source == old_url or (
+            self._playing_track is not None and (self._playing_track.source, self._playing_track.id) == old_key
+        ):
+            self._playing_track = refreshed
+            self._playing_source = new_url
+            self._playing_cache_key = new_ckey
+            self._playing_ext = new_ext
+            if new_dur > 0:
+                self._playing_duration = new_dur
+
+        if self._preview_source == old_url:
+            self._preview_source = new_url
+            self._preview_cache_key = new_ckey
+            self._preview_ext = new_ext
+            if new_dur > 0:
+                self._preview_duration = new_dur
+                self.preview_total_label.setText(format_mmss_hundredths(new_dur))
+
+        if cur_patched and self._current_bundle is not None:
+            self._record_bundle_probed_qualities(self._current_bundle)
+            self._populate_audio_source_switcher(self._current_bundle)
+            self._refresh_quality_badge(self._current_bundle)
+
+    def _refresh_preview_and_play(
+        self,
+        track: GDTrack,
+        old_url: str,
+        *,
+        start_pos_sec: float = 0.0,
+    ) -> bool:
+        """Re-request fresh same-source track stream in background and seamlessly resume playback."""
+        if self._is_closing or not hasattr(self.pipeline, "refresh_track_audio_for_preview"):
+            return False
+        self._preview_refreshing_url = True
+        if self.audio_player.state != "stopped":
+            self.audio_player.stop()
+        self.status_label.setText(f"串流連結可能已過期，正在重新取得 {track.source_label} 曲目資料...")
+        self._refresh_preview_transport_state()
+        self._refresh_now_playing_bar()
+
+        def _on_ok(refreshed: GDTrack) -> None:
+            self._preview_refreshing_url = False
+            if self._is_closing:
+                return
+            self._apply_refreshed_preview_track(old_url, track, refreshed)
+            new_ckey = PreviewAudioCache.make_key(refreshed.source, refreshed.id, self.settings.gd_audio_br)
+            new_ext = (refreshed.quality.extension if refreshed.quality and refreshed.quality.extension else ".flac")
+            self.status_label.setText(f"已重新取得 {refreshed.source_label} 串流，繼續播放")
+            self._start_preview_playback(
+                refreshed.audio_url,
+                cache_key=new_ckey,
+                ext=new_ext,
+                start_pos_sec=max(0.0, float(start_pos_sec)),
+                reset_retries=False,
+                skip_staleness_check=True,
+            )
+
+        def _on_err(msg: str) -> None:
+            self._preview_refreshing_url = False
+            if self._is_closing:
+                return
+            self._refresh_preview_transport_state()
+            self._refresh_now_playing_bar()
+            self.status_label.setText(msg)
+            self.toast.show_toast(msg, level="error")
+
+        self._workers.launch_preview_refresh(
+            self.pipeline.refresh_track_audio_for_preview,
+            track,
+            br=self.settings.gd_audio_br,
+            on_success=_on_ok,
+            on_error=_on_err,
+        )
+        return True
+
+    def _resume_paused_preview(self) -> None:
+        """Resume paused playback, upgrading to local cache or refreshing stale remote stream URLs."""
+        cur_src = self.audio_player.current_source
+        if cur_src.lower().startswith(("http://", "https://")):
+            cached_path = self.preview_cache.get(self._playing_cache_key) if self._playing_cache_key else None
+            resume_pos = max(0.0, float(getattr(self, "_preview_position", 0.0)))
+            if cached_path is not None:
+                self.preview_cache.set_protected_path(cached_path)
+                self.audio_player.play(str(cached_path), start_pos_sec=resume_pos)
+                self._refresh_preview_transport_state()
+                self._refresh_now_playing_bar()
+                return
+            if self._playing_source and self._is_preview_url_stale(self._playing_source):
+                self._start_preview_playback(
+                    self._playing_source,
+                    cache_key=self._playing_cache_key,
+                    ext=self._playing_ext,
+                    start_pos_sec=resume_pos,
+                )
+                return
+        self.audio_player.resume()
+
     def _start_preview_playback(
         self,
         source: str,
@@ -493,20 +703,29 @@ class _InspectorMixin:
         ext: str = ".flac",
         start_pos_sec: float = 0.0,
         reset_retries: bool = True,
+        skip_staleness_check: bool = False,
     ) -> None:
-        """Start the single global AudioPreviewPlayer, using 5-track LRU local cache when available."""
+        """Start the single global AudioPreviewPlayer, using 5-track LRU local cache or refreshing stale URLs."""
         clean_src = str(source or "").strip()
         if not clean_src:
             return
+        self._workers.cancel_preview_refresh()
+        self._preview_refreshing_url = False
+
         self._playing_source = clean_src
         self._playing_cache_key = cache_key
         self._playing_ext = ext or ".flac"
         self._playing_mode = self._effective_inspector_mode()
         self._playing_duration = self._preview_duration
+        resolved_tr = self._resolve_preview_track(clean_src)
         self._playing_track = (
-            self._current_bundle.selected_track
-            if (self._current_bundle is not None and self._current_bundle.local_audio_path is None)
-            else None
+            resolved_tr
+            if resolved_tr is not None
+            else (
+                self._current_bundle.selected_track
+                if (self._current_bundle is not None and self._current_bundle.local_audio_path is None)
+                else None
+            )
         )
         title_txt = self.title_edit.text().strip()
         artist_txt = self.artist_edit.text().strip()
@@ -519,8 +738,10 @@ class _InspectorMixin:
         self._playing_title = title_txt
         self._playing_artist = artist_txt
         self._playing_batch_idx = self._active_batch_idx if self._playing_mode == "batch" else None
+        self._preview_last_start_pos = max(0.0, float(start_pos_sec or 0.0))
         if reset_retries:
             self._preview_stall_retries = 0
+            self._preview_url_refresh_retries = 0
 
         self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
         cached_path = self.preview_cache.get(cache_key) if cache_key else None
@@ -528,6 +749,20 @@ class _InspectorMixin:
             self.preview_cache.set_protected_path(cached_path)
             target = str(cached_path)
         else:
+            if (
+                not skip_staleness_check
+                and clean_src.startswith(("http://", "https://"))
+                and self._is_preview_url_stale(clean_src)
+                and self._preview_url_refresh_retries < 1
+                and self._playing_track is not None
+            ):
+                self._preview_url_refresh_retries += 1
+                if self._refresh_preview_and_play(
+                    self._playing_track,
+                    clean_src,
+                    start_pos_sec=self._preview_last_start_pos,
+                ):
+                    return
             self.preview_cache.set_protected_path(None)
             target = clean_src
             if cache_key and clean_src.startswith(("http://", "https://")):
@@ -550,7 +785,9 @@ class _InspectorMixin:
         if wrap is None:
             return
         state = self.audio_player.state
-        active = bool(self._playing_source) and state in ("playing", "paused", "loading")
+        active = bool(self._playing_source) and (
+            state in ("playing", "paused", "loading") or getattr(self, "_preview_refreshing_url", False)
+        )
         wrap.setVisible(active)
         sep = getattr(self, "_status_now_playing_sep", None)
         if sep is not None:
@@ -580,13 +817,13 @@ class _InspectorMixin:
         self.now_playing_label_btn.setToolTip(f"{full}\n定位目前曲目" if full else "定位目前曲目")
 
     def _toggle_global_now_playing(self) -> None:
-        if not self._playing_source:
+        if not self._playing_source or getattr(self, "_preview_refreshing_url", False):
             return
         state = self.audio_player.state
         if state == "playing":
             self.audio_player.pause()
         elif state == "paused":
-            self.audio_player.resume()
+            self._resume_paused_preview()
         else:
             self._start_preview_playback(
                 self._playing_source,
@@ -667,8 +904,15 @@ class _InspectorMixin:
                 ext=self._playing_ext,
                 start_pos_sec=max(0.0, float(pos_sec)),
                 reset_retries=False,
+                skip_staleness_check=True,
             )
             return
+        if src.startswith(("http://", "https://")) and self._preview_url_refresh_retries < 1:
+            track = self._resolve_preview_track(src)
+            if track is not None:
+                self._preview_url_refresh_retries += 1
+                if self._refresh_preview_and_play(track, src, start_pos_sec=max(0.0, float(pos_sec))):
+                    return
         if self._preview_stall_retries < 1:
             self._preview_stall_retries += 1
             self._start_preview_playback(
@@ -677,6 +921,7 @@ class _InspectorMixin:
                 ext=self._playing_ext,
                 start_pos_sec=max(0.0, float(pos_sec)),
                 reset_retries=False,
+                skip_staleness_check=True,
             )
             return
         self.status_label.setText("試聽串流中斷，請重新點擊播放")
@@ -698,12 +943,12 @@ class _InspectorMixin:
         rows = self._visible_playable_rows(eff_mode)
         if len(rows) < 2:
             return
-        is_playlist_or_album = (
+        is_album_mode = (
             eff_mode == "gd"
             and hasattr(self, "search_mode_bar")
-            and self.search_mode_bar.current_mode in ("album", "playlist")
+            and self.search_mode_bar.current_mode == "album"
         )
-        if rep == "all" or getattr(self, "_preview_shuffle", False) or is_playlist_or_album:
+        if rep == "all" or getattr(self, "_preview_shuffle", False) or is_album_mode:
             if rep != "all" and not getattr(self, "_preview_shuffle", False):
                 cur = self.candidate_table.currentRow() if eff_mode in ("gd", "local") else self.batch_table.currentRow()
                 if cur in rows and rows.index(cur) == len(rows) - 1:
@@ -720,6 +965,9 @@ class _InspectorMixin:
         stop_playback: bool = False,
     ) -> None:
         clean_src = source.strip()
+        if stop_playback:
+            self._workers.cancel_preview_refresh()
+            self._preview_refreshing_url = False
         if stop_playback and self.audio_player.state != "stopped":
             self._playing_source = ""
             self._playing_cache_key = ""
@@ -729,6 +977,8 @@ class _InspectorMixin:
         self._preview_source = clean_src
         self._preview_cache_key = cache_key
         self._preview_ext = ext or ".flac"
+        if clean_src.startswith(("http://", "https://")):
+            self._mark_preview_url_fresh(clean_src, force=False)
 
         if (
             clean_src
@@ -776,12 +1026,14 @@ class _InspectorMixin:
                 self._step_preview_track(0, autoplay=True)
             return
         if self._is_preview_showing_playing():
+            if getattr(self, "_preview_refreshing_url", False):
+                return
             state = self.audio_player.state
             if state == "playing":
                 self.audio_player.pause()
                 return
             if state == "paused":
-                self.audio_player.resume()
+                self._resume_paused_preview()
                 return
         self._start_preview_playback(
             self._preview_source,
@@ -796,7 +1048,7 @@ class _InspectorMixin:
         if not self._is_preview_showing_playing():
             self._refresh_preview_transport_state()
             return
-        if state in ("playing", "paused"):
+        if state in ("playing", "paused") or getattr(self, "_preview_refreshing_url", False):
             self._refresh_preview_transport_state()
         else:
             self._reset_preview_controls(has_src=bool(self._preview_source))
@@ -888,6 +1140,15 @@ class _InspectorMixin:
             self._commit_preview_seek(target)
 
     def _on_preview_error(self, msg: str) -> None:
+        if not any(kw in msg for kw in ("不支援 Windows 內建試聽", "找不到可用的音訊輸出裝置")):
+            src = self._playing_source or self._preview_source
+            if src.startswith(("http://", "https://")) and self._preview_url_refresh_retries < 1:
+                track = self._resolve_preview_track(src)
+                if track is not None:
+                    self._preview_url_refresh_retries += 1
+                    resume_pos = self._preview_position if self._preview_position > 0.0 else self._preview_last_start_pos
+                    if self._refresh_preview_and_play(track, src, start_pos_sec=resume_pos):
+                        return
         self.status_label.setText(msg)
         self.toast.show_toast(msg, level="error")
 

@@ -453,7 +453,7 @@ def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypa
     win.show()
     app.processEvents()
 
-    # Full-height collapsible sidebar + right-hand top toolbar + static brand header + zero right-pane jump
+    # Full-height collapsible sidebar with top-left App Logo + icon-only collapsed rail + zero icon/right-pane jump
     assert win.windowTitle() == "Music Toolbox"
     assert not hasattr(win, "app_menu_btn")
     assert not hasattr(win, "_build_app_menu")
@@ -466,12 +466,14 @@ def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypa
     assert not hasattr(win, "cmd_palette_btn")
     assert win.view_toggle_btn.size() == QSize(32, 32)
     assert win.view_toggle_btn.isCheckable() is True
-    assert win.brand_header_wrap.isVisible() is True
+    assert win.brand_logo_btn.isVisible() is True
+    assert win.brand_title_label.isVisible() is True
     assert win.brand_title_label.text() == "Music Toolbox"
     assert win.brand_title_label.width() >= 116
-    assert not win.nav_logo_label.pixmap().isNull()
-    toggle_pos_before = win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0))
-    brand_x_before = win.nav_logo_label.mapTo(win, QPoint(0, 0)).x()
+    assert not win.brand_logo_btn.pixmap().isNull()
+    assert win.sidebar_toggle_btn.isVisible() is True
+    logo_pos_before = win.brand_logo_btn.mapTo(win, QPoint(0, 0))
+    nav_icon_pos_before = [btn.icon_label.mapTo(win, QPoint(0, 0)) for btn in win._nav_buttons]
     insp_w_before = win.inspector_pane.width()
     insp_left_before = win.inspector_pane.mapTo(win, QPoint(0, 0)).x()
     insp_right_before = win.inspector_pane.mapTo(win, QPoint(insp_w_before - 1, 0)).x()
@@ -480,11 +482,15 @@ def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypa
     app.processEvents()
     assert win.nav_sidebar.width() == NAV_COLLAPSED_WIDTH
     assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(NAV_COLLAPSED_WIDTH, 0)
-    assert win.brand_header_wrap.isVisible() is True
-    assert win.brand_title_label.text() == "Music Toolbox"
-    assert win.brand_title_label.width() >= 116
-    assert win.nav_logo_label.mapTo(win, QPoint(0, 0)).x() == brand_x_before
-    assert win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0)) == toggle_pos_before
+    assert win.brand_logo_btn.isVisible() is True
+    assert win.brand_title_label.isVisible() is False
+    assert win.sidebar_toggle_btn.isVisible() is False
+    assert win.brand_logo_btn.mapTo(win, QPoint(0, 0)) == logo_pos_before
+    assert win.brand_logo_btn.toolTip() == "展開側欄 · Ctrl+B"
+    for btn, before_pt in zip(win._nav_buttons, nav_icon_pos_before, strict=True):
+        assert btn.icon_label.mapTo(win, QPoint(0, 0)) == before_pt
+        assert btn.title_label.isVisible() is False
+        assert bool(btn.toolTip())
     assert win.settings.sidebar_visible is False
     assert abs(win.inspector_pane.width() - insp_w_before) <= 1
     assert abs(win.inspector_pane.mapTo(win, QPoint(0, 0)).x() - insp_left_before) <= 1
@@ -493,9 +499,13 @@ def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypa
     win.toggle_sidebar()
     app.processEvents()
     assert win.nav_sidebar.width() == NAV_EXPANDED_WIDTH
-    assert win.brand_header_wrap.isVisible() is True
-    assert win.nav_logo_label.mapTo(win, QPoint(0, 0)).x() == brand_x_before
-    assert win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0)) == toggle_pos_before
+    assert win.brand_logo_btn.isVisible() is True
+    assert win.brand_title_label.isVisible() is True
+    assert win.sidebar_toggle_btn.isVisible() is True
+    assert win.brand_logo_btn.mapTo(win, QPoint(0, 0)) == logo_pos_before
+    for btn, before_pt in zip(win._nav_buttons, nav_icon_pos_before, strict=True):
+        assert btn.icon_label.mapTo(win, QPoint(0, 0)) == before_pt
+        assert btn.title_label.isVisible() is True
     assert win.settings.sidebar_visible is True
     assert abs(win.inspector_pane.width() - insp_w_before) <= 1
     assert abs(win.inspector_pane.mapTo(win, QPoint(0, 0)).x() - insp_left_before) <= 1
@@ -570,8 +580,14 @@ def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypa
     dlg.search_settings_edit.setText("主題色彩")
     app.processEvents()
     assert dlg.page_stack.currentIndex() == 3
+    assert not dlg.search_settings_box.icon_btn.icon().isNull()
+    assert dlg.search_empty_label.isVisibleTo(dlg) is False
+    dlg.search_settings_edit.setText("不存在的設定關鍵字xyz")
+    app.processEvents()
+    assert dlg.search_empty_label.isVisibleTo(dlg) is True
     dlg.search_settings_edit.clear()
     app.processEvents()
+    assert dlg.search_empty_label.isVisibleTo(dlg) is False
     dlg.theme_combo.setCurrentIndex(dlg.theme_combo.findData("nord"))
     app.processEvents()
     assert applied_changes and applied_changes[-1][:2] == ("dark", "nord")
@@ -753,7 +769,7 @@ def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypa
         "主視窗",
         "線上搜尋",
         "本地補全",
-        "批次補全",
+        "批量補全",
         "下載佇列",
         "開啟輸出資料夾",
         "設定",
@@ -773,8 +789,10 @@ def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypa
     win.set_mode("gd")
     app.processEvents()
 
-    # Distinct vector glyphs across core UI icons (including Apple SF 4-point sparkles & twin-bar pause)
+    # Distinct vector glyphs across core UI icons (including local_repair, batch_repair, sparkles & twin-bar pause)
     glyph_names = (
+        "local_repair",
+        "batch_repair",
         "file_audio",
         "folder_plus",
         "queue",
@@ -809,8 +827,10 @@ def test_workspace_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypa
             if sample_widget is not None:
                 widths.append(sample_widget.width())
             if check_brand:
-                assert win.brand_header_wrap.isVisible() is True
-                assert win.nav_logo_label.mapTo(win, QPoint(0, 0)).x() == brand_x_before
+                assert win.brand_logo_btn.isVisible() is True
+                assert win.brand_logo_btn.mapTo(win, QPoint(0, 0)) == logo_pos_before
+                for btn, before_pt in zip(win._nav_buttons, nav_icon_pos_before, strict=True):
+                    assert btn.icon_label.mapTo(win, QPoint(0, 0)) == before_pt
             QTest.qWait(20)
             elapsed += 20
         assert getattr(win, attr_name) is None, f"{attr_name} did not finish within {timeout_ms}ms"

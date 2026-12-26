@@ -43,7 +43,7 @@ class _BatchMixin:
 
     def _pick_batch_folder(self) -> None:
         start_dir = str(self._batch_folder) if self._batch_folder else ""
-        chosen = QFileDialog.getExistingDirectory(self, "選擇要批次補全的音訊資料夾", start_dir)
+        chosen = QFileDialog.getExistingDirectory(self, "選擇要批量補全的音訊資料夾", start_dir)
         if chosen:
             self.load_batch_folder(Path(chosen))
 
@@ -246,7 +246,7 @@ class _BatchMixin:
             )
 
         if self._mode == "batch":
-            prefix = "批次覆寫" if self.settings.local_overwrite_in_place else "批次輸出"
+            prefix = "批量覆寫" if self.settings.local_overwrite_in_place else "批量輸出"
             self.export_btn.setText(f"{prefix} ({checked})")
 
     def _update_batch_counts(self) -> None:
@@ -440,7 +440,7 @@ class _BatchMixin:
             self.pipeline.run_batch_match,
             self._batch_items,
             on_success=self._on_batch_match_finished,
-            status_text="正在批次匹配歌曲資訊與逐字歌詞...",
+            status_text="正在批量匹配歌曲資訊與逐字歌詞...",
             use_worker_callbacks=True,
             use_item_callback=True,
             job_kind="batch_match",
@@ -583,12 +583,12 @@ class _BatchMixin:
             self._apply_batch_item_to_right_pane(self._batch_items[0])
         if failed > 0:
             msg = (
-                f"批次匹配完成：成功 {ok} 首，失敗 {failed} 首"
+                f"批量匹配完成：成功 {ok} 首，失敗 {failed} 首"
                 + (f"（已自動取消勾選 {auto_unchecked} 首）" if auto_unchecked else "")
             )
             self.status_label.setText(msg)
             self.toast.show_toast(msg, level="warning")
         else:
-            msg = f"批次匹配完成：共 {ok} 首已備妥"
+            msg = f"批量匹配完成：共 {ok} 首已備妥"
             self.status_label.setText(msg)
             self.toast.show_toast(msg, level="success")

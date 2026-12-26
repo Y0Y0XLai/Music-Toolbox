@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import Callable
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
@@ -46,7 +46,7 @@ from .theme import (
     settings_from_theme_id,
     theme_id_from_settings,
 )
-from .widgets import AccentSwatchRow, SafeComboBox, SafeDoubleSpinBox, ThemedDialog, ToggleSwitch
+from .widgets import AccentSwatchRow, SafeComboBox, SafeDoubleSpinBox, SearchBox, ThemedDialog, ToggleSwitch
 
 
 SETTINGS_CONTROL_WIDTH = 240
@@ -177,13 +177,29 @@ class SettingsDialog(ThemedDialog):
         side_vbox.setContentsMargins(12, 16, 12, 16)
         side_vbox.setSpacing(8)
 
-        self.search_settings_edit = QLineEdit()
-        self.search_settings_edit.setFixedHeight(32)
-        self.search_settings_edit.setPlaceholderText("搜尋設定")
-        self.search_settings_edit.setAccessibleName("搜尋設定項目")
-        self.search_settings_edit.setClearButtonEnabled(True)
+        self.search_settings_box = SearchBox(
+            "搜尋設定",
+            shortcut_hint="",
+            accessible_name="搜尋設定項目",
+            filter_mode=True,
+            min_width=0,
+            max_width=16777215,
+        )
+        # Align magnifying-glass icon center (x=33px) flush with category icons below
+        sbox_lay = self.search_settings_box.layout()
+        if sbox_lay is not None:
+            sbox_lay.setContentsMargins(10, 0, 8, 0)
+        self.search_settings_box.set_icon_color(pal.muted)
+        self.search_settings_edit = self.search_settings_box.edit
         self.search_settings_edit.textChanged.connect(self._filter_settings)
-        side_vbox.addWidget(self.search_settings_edit)
+        side_vbox.addWidget(self.search_settings_box)
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_settings_search)
+
+        self.search_empty_label = QLabel("找不到相符設定")
+        self.search_empty_label.setObjectName("MutedLabel")
+        self.search_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.search_empty_label.setContentsMargins(0, 12, 0, 0)
+        self.search_empty_label.setVisible(False)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
@@ -191,6 +207,7 @@ class SettingsDialog(ThemedDialog):
         self._nav_icon_names: list[str] = []
 
         self.page_stack = QStackedWidget()
+        self._page_headers: list[QLabel] = []
         self._searchable_rows: list[tuple[int, str, QFrame]] = []
         self._group_cards: list[tuple[QWidget, list[QFrame]]] = []
         self._switches: list[ToggleSwitch] = []
@@ -571,6 +588,7 @@ class SettingsDialog(ThemedDialog):
 
         for btn in self.nav_buttons:
             side_vbox.addWidget(btn)
+        side_vbox.addWidget(self.search_empty_label)
         side_vbox.addStretch(1)
 
         if self.nav_buttons:
@@ -599,6 +617,9 @@ class SettingsDialog(ThemedDialog):
         outer.addWidget(footer)
 
         self._connect_change_signals()
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        # Keep search box calm on open (matching macOS System Settings); click or Ctrl+F focuses it
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _connect_change_signals(self) -> None:
         self.theme_combo.currentIndexChanged.connect(self._on_appearance_changed)
@@ -677,6 +698,7 @@ class SettingsDialog(ThemedDialog):
         self.apply_titlebar_theme(pal)
         for sw in self._switches:
             sw.set_theme_colors(accent_hex=pal.accent, is_dark=pal.is_dark)
+        self.search_settings_box.set_icon_color(pal.muted)
         self._refresh_nav_icons()
         self._base_settings = replace(
             self._base_settings,
@@ -723,6 +745,7 @@ class SettingsDialog(ThemedDialog):
         head_title = QLabel(title)
         head_title.setStyleSheet("font-size: 20px; font-weight: 700;")
         vbox.addWidget(head_title)
+        self._page_headers.append(head_title)
 
         for grp_title, row_pairs in groups:
             row_widgets = [rw for rw, _ in row_pairs]
@@ -748,6 +771,10 @@ class SettingsDialog(ThemedDialog):
             self.page_stack.setCurrentIndex(index)
             self._refresh_nav_icons()
 
+    def _focus_settings_search(self) -> None:
+        self.search_settings_edit.setFocus()
+        self.search_settings_edit.selectAll()
+
     def _filter_settings(self, query: str) -> None:
         q = query.strip().lower()
         if not q:
@@ -757,6 +784,9 @@ class SettingsDialog(ThemedDialog):
                 card_wrap.setVisible(True)
             for btn in self.nav_buttons:
                 btn.setVisible(True)
+            for hdr in self._page_headers:
+                hdr.setVisible(True)
+            self.search_empty_label.setVisible(False)
             return
 
         matched_pages: set[int] = set()
@@ -773,7 +803,10 @@ class SettingsDialog(ThemedDialog):
 
         for idx, btn in enumerate(self.nav_buttons):
             btn.setVisible(idx in matched_pages)
+        for idx, hdr in enumerate(self._page_headers):
+            hdr.setVisible(idx in matched_pages)
 
+        self.search_empty_label.setVisible(not matched_pages)
         if matched_pages and self.page_stack.currentIndex() not in matched_pages:
             self.select_category(min(matched_pages))
 

@@ -34,7 +34,7 @@ from .icons import (
     make_menu_color_dot_icon,
     make_text_check_icon,
 )
-from .main_window_builders import BRAND_SLOT_WIDTH, NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH
+from .main_window_builders import NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH
 from .theme_accent import compose_fast_theme_qss
 from .theme import (
     ACCENT_COLOR_OPTIONS,
@@ -81,36 +81,32 @@ class _ChromeMixin:
             return bool(animate)
         return self.isVisible() and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
 
-    def _set_sidebar_labels_visible(self, show_labels: bool) -> None:
-        if hasattr(self, "_side_vbox"):
-            if show_labels:
-                self._side_vbox.setContentsMargins(8, 4, 8, 12)
-            else:
-                self._side_vbox.setContentsMargins(4, 4, 4, 12)
+    def _on_brand_logo_clicked(self) -> None:
+        if not self._sidebar_expanded:
+            self.toggle_sidebar()
+
+    def _set_sidebar_labels_visible(self, show_labels: bool, *, show_toggle: bool | None = None) -> None:
+        toggle_vis = show_labels if show_toggle is None else bool(show_toggle)
+        if hasattr(self, "brand_logo_btn"):
+            self.brand_logo_btn.set_collapsed(not show_labels)
+        if hasattr(self, "brand_title_label"):
+            self.brand_title_label.setVisible(show_labels)
+        if hasattr(self, "sidebar_toggle_btn"):
+            self.sidebar_toggle_btn.setVisible(toggle_vis)
         for btn in self._nav_buttons:
             btn.set_collapsed(not show_labels)
-
-    def _sync_brand_placement(self, sidebar_width: int) -> None:
-        """Keep the persistent brand overlay pinned at x=NAV_COLLAPSED_WIDTH and lock the fixed search box."""
-        slot_w = max(0, NAV_EXPANDED_WIDTH - int(sidebar_width))
-        if hasattr(self, "toolbar_brand_slot"):
-            self.toolbar_brand_slot.setFixedWidth(slot_w)
-        if hasattr(self, "brand_header_wrap"):
-            self.brand_header_wrap.setGeometry(NAV_COLLAPSED_WIDTH, 0, BRAND_SLOT_WIDTH, 48)
-            self.brand_header_wrap.raise_()
 
     def _apply_sidebar_state(self) -> None:
         target_w = NAV_EXPANDED_WIDTH if self._sidebar_expanded else NAV_COLLAPSED_WIDTH
         self.nav_sidebar.setFixedWidth(target_w)
         self._set_sidebar_labels_visible(self._sidebar_expanded)
-        self._sync_brand_placement(target_w)
 
     def _save_persisted_settings(self, **updates: Any) -> None:
         self.settings = replace(self.settings, **updates)
         save_settings(self.settings, path=self._settings_path)
 
     def toggle_sidebar(self, _checked: bool = False, *, animate: bool | None = None) -> None:
-        """Toggle full-height left navigation between expanded (240px) and mini-rail (76px) with zero search/inspector jump."""
+        """Toggle full-height left navigation between expanded (240px) and icon-only rail (64px) with zero icon jump."""
         if self._sidebar_anim is not None:
             self._sidebar_anim.stop()
             self._sidebar_anim = None
@@ -123,10 +119,7 @@ class _ChromeMixin:
         cur_w = self.nav_sidebar.width()
         self._sidebar_expanded = not self._sidebar_expanded
         target_w = NAV_EXPANDED_WIDTH if self._sidebar_expanded else NAV_COLLAPSED_WIDTH
-        self.sidebar_toggle_btn.setChecked(self._sidebar_expanded)
-        self.sidebar_toggle_btn.setIcon(
-            make_icon("sidebar", self._palette.text if self._sidebar_expanded else self._palette.muted, size=20)
-        )
+        self.sidebar_toggle_btn.setIcon(make_icon("sidebar", self._palette.muted, size=20))
 
         if self.settings.sidebar_visible != self._sidebar_expanded:
             self._save_persisted_settings(sidebar_visible=self._sidebar_expanded)
@@ -141,10 +134,12 @@ class _ChromeMixin:
             return
 
         expanding = target_w > cur_w
-        # Keep horizontal layout throughout the slide so nav icons stay locked at x=37px (within 1px of collapsed 38px)
-        # instead of jumping to center when collapsing or drifting rightward when expanding.
         if expanding:
-            self._set_sidebar_labels_visible(True)
+            # Show text immediately (Ignored sizePolicy prevents layout push); defer right toggle until width fits
+            self._set_sidebar_labels_visible(True, show_toggle=False)
+        else:
+            # Hide text and right toggle before sliding closed so every icon stays locked at its exact (x, y)
+            self._set_sidebar_labels_visible(False, show_toggle=False)
 
         anim = QVariantAnimation(self)
         anim.setDuration(180)
@@ -155,7 +150,8 @@ class _ChromeMixin:
         def _on_step(val: Any) -> None:
             w = int(val)
             self.nav_sidebar.setFixedWidth(w)
-            self._sync_brand_placement(w)
+            if expanding and w >= 180 and not self.sidebar_toggle_btn.isVisible():
+                self.sidebar_toggle_btn.setVisible(True)
             self._lock_inspector_width(kept_w)
 
         def _on_done() -> None:
@@ -257,7 +253,7 @@ class _ChromeMixin:
         menu.addSeparator()
         act_search = menu.addAction("線上搜尋")
         act_local = menu.addAction("本地補全")
-        act_batch = menu.addAction("批次補全")
+        act_batch = menu.addAction("批量補全")
         act_queue = menu.addAction("下載佇列")
         menu.addSeparator()
         act_output = menu.addAction("開啟輸出資料夾")
@@ -279,8 +275,8 @@ class _ChromeMixin:
         self._tray_actions = [
             (act_main, "app_window"),
             (act_search, "search"),
-            (act_local, "music"),
-            (act_batch, "folder"),
+            (act_local, "local_repair"),
+            (act_batch, "batch_repair"),
             (act_queue, "queue"),
             (act_output, "folder_open"),
             (act_settings, "settings"),
@@ -969,17 +965,19 @@ class _ChromeMixin:
             return pal.accent if active else pal.muted
 
         self.gd_mode_btn.set_icon("search", _nav_color(self._mode == "gd"), size=20)
-        self.local_mode_btn.set_icon("music", _nav_color(self._mode == "local"), size=20)
-        self.batch_mode_btn.set_icon("folder", _nav_color(self._mode == "batch"), size=20)
+        self.local_mode_btn.set_icon("local_repair", _nav_color(self._mode == "local"), size=20)
+        self.batch_mode_btn.set_icon("batch_repair", _nav_color(self._mode == "batch"), size=20)
         self.queue_mode_btn.set_icon("queue", _nav_color(self._mode == "queue"), size=20)
 
     def _refresh_icons(self, pal: ThemePalette) -> None:
         self._refresh_nav_icons(pal)
         self.settings_btn.set_icon("settings", pal.muted, size=20)
+        if hasattr(self, "brand_logo_btn"):
+            self.brand_logo_btn.set_hover_icon_color(pal.text)
 
         primary_fg = accent_fg_hex(pal.accent)
         insp_active = not self._inspector_hidden_by_user
-        self.sidebar_toggle_btn.setIcon(make_icon("sidebar", pal.text if self._sidebar_expanded else pal.muted, size=20))
+        self.sidebar_toggle_btn.setIcon(make_icon("sidebar", pal.muted, size=20))
         self.view_toggle_btn.setIcon(make_icon("panel_right", pal.text if insp_active else pal.muted, size=18))
         self.search_btn.setIcon(make_icon("search", primary_fg, size=15))
         self.pick_local_btn.setIcon(make_icon("file_audio", primary_fg, size=16))

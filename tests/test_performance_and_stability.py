@@ -608,30 +608,52 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
     win.show()
     app.processEvents()
     try:
-        # 1. Full-height sidebar + static [Icon] Music Toolbox brand (no dropdown) + centered toggle/nav icon alignment
+        # 1. Full-height sidebar with top-left App Icon + zero vertical/horizontal icon jump + icon-only collapsed rail
         assert win.windowTitle() == "Music Toolbox"
         assert not hasattr(win, "app_menu_btn")
         assert win.nav_sidebar.mapTo(win, QPoint(0, 0)) == QPoint(0, 0)
         assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(win.nav_sidebar.width(), 0)
-        assert win.brand_header_wrap.isVisible() is True
+        assert win.brand_logo_btn.isVisible() is True
+        assert win.brand_title_label.isVisible() is True
         assert win.brand_title_label.text() == "Music Toolbox"
-        toggle_cx = win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0)).x() + win.sidebar_toggle_btn.width() / 2.0
-        exp_icon_cx = win.gd_mode_btn.icon_label.mapTo(win, QPoint(0, 0)).x() + win.gd_mode_btn.icon_label.width() / 2.0
-        brand_x_exp = win.nav_logo_label.mapTo(win, QPoint(0, 0)).x()
-        assert abs(exp_icon_cx - toggle_cx) <= 1.0
+        assert win.sidebar_toggle_btn.isVisible() is True
+        logo_center_exp = win.brand_logo_btn.mapTo(win, QPoint(0, 0)) + QPoint(
+            win.brand_logo_btn.width() // 2, win.brand_logo_btn.height() // 2
+        )
+        nav_centers_exp = [
+            btn.icon_label.mapTo(win, QPoint(0, 0)) + QPoint(btn.icon_label.width() // 2, btn.icon_label.height() // 2)
+            for btn in win._nav_buttons
+        ]
+        for pt in nav_centers_exp:
+            assert abs(pt.x() - logo_center_exp.x()) <= 1
         assert win.gd_mode_btn.title_label.isVisible() is True
+
         win.toggle_sidebar(animate=False)
         app.processEvents()
         assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(win.nav_sidebar.width(), 0)
-        assert win.brand_header_wrap.isVisible() is True
-        assert win.nav_logo_label.mapTo(win, QPoint(0, 0)).x() == brand_x_exp
-        col_icon_cx = win.gd_mode_btn.icon_label.mapTo(win, QPoint(0, 0)).x() + win.gd_mode_btn.icon_label.width() / 2.0
-        assert abs(col_icon_cx - toggle_cx) <= 1.0
-        assert win.gd_mode_btn.title_label.isVisible() is True
-        win.toggle_sidebar(animate=False)
-        app.processEvents()
+        assert win.brand_logo_btn.isVisible() is True
+        assert win.brand_title_label.isVisible() is False
+        assert win.sidebar_toggle_btn.isVisible() is False
+        logo_center_col = win.brand_logo_btn.mapTo(win, QPoint(0, 0)) + QPoint(
+            win.brand_logo_btn.width() // 2, win.brand_logo_btn.height() // 2
+        )
+        assert logo_center_col == logo_center_exp
+        for btn, exp_pt in zip(win._nav_buttons, nav_centers_exp, strict=True):
+            col_pt = btn.icon_label.mapTo(win, QPoint(0, 0)) + QPoint(
+                btn.icon_label.width() // 2, btn.icon_label.height() // 2
+            )
+            assert col_pt == exp_pt, f"Nav icon moved on collapse: {exp_pt} -> {col_pt}"
+            assert btn.title_label.isVisible() is False
+            assert bool(btn.toolTip())
 
-        # 2. Search box stays at the exact same (x, y, w, h) across all 4 modes and sidebar toggles
+        # Clicking the collapsed top-left App Logo expands the sidebar back cleanly
+        win.brand_logo_btn.click()
+        app.processEvents()
+        assert win.nav_sidebar.width() == 240
+        assert win.brand_title_label.isVisible() is True
+        assert win.sidebar_toggle_btn.isVisible() is True
+
+        # 2. Search box stays at the exact same (x, y, w, h) across all 4 modes
         rects = []
         for mode_name, attr in (
             ("gd", "gd_search_box"),
@@ -647,21 +669,11 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
         assert len(set(rects)) == 1, f"Search box jumped across modes: {rects}"
         win.set_mode("gd")
         app.processEvents()
-        gd_rect_expanded = (
-            win.gd_search_box.mapTo(win, QPoint(0, 0)).x(),
-            win.gd_search_box.mapTo(win, QPoint(0, 0)).y(),
-            win.gd_search_box.width(),
-            win.gd_search_box.height(),
-        )
+        gd_y_expanded = win.gd_search_box.mapTo(win, QPoint(0, 0)).y()
         win.toggle_sidebar(animate=False)
         app.processEvents()
-        gd_rect_collapsed = (
-            win.gd_search_box.mapTo(win, QPoint(0, 0)).x(),
-            win.gd_search_box.mapTo(win, QPoint(0, 0)).y(),
-            win.gd_search_box.width(),
-            win.gd_search_box.height(),
-        )
-        assert gd_rect_collapsed == gd_rect_expanded
+        assert win.gd_search_box.mapTo(win, QPoint(0, 0)).y() == gd_y_expanded
+        assert win.gd_search_box.mapTo(win, QPoint(0, 0)).x() == win.nav_sidebar.width() + 12
         win.toggle_sidebar(animate=False)
         app.processEvents()
 
@@ -861,7 +873,7 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
 
         win.load_batch_folder(batch_dir)
         app.processEvents()
-        assert win.export_btn.text() == "批次輸出 (3)"
+        assert win.export_btn.text() == "批量輸出 (3)"
         assert win.batch_match_btn.text() == "自動匹配"
         assert win.pick_folder_btn.objectName() == "PrimaryButton"
         assert win.batch_match_btn.objectName() == "IconToolBtn"
@@ -885,7 +897,7 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
         assert win._batch_folder == batch_dir
         assert [it.checked for it in win._batch_items] == [True, False, False]
         assert [it.status for it in win._batch_items] == ["已備妥", "待處理", "待處理"]
-        assert win.export_btn.text() == "批次輸出 (1)"
+        assert win.export_btn.text() == "批量輸出 (1)"
         assert win.batch_match_btn.text() == "繼續匹配"
 
         # Toggling recursive preserves existing matched item & checked states while appending subfolder files
@@ -923,7 +935,7 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
         app.processEvents()
         assert f1 not in resumed_paths
         assert set(resumed_paths) == {f2, f3, f4}
-        assert win.export_btn.text() == "批次輸出 (4)"
+        assert win.export_btn.text() == "批量輸出 (4)"
         assert win.batch_match_btn.text() == "自動匹配"
         assert win.batch_match_btn.objectName() == "IconToolBtn"
 

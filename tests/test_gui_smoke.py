@@ -43,7 +43,7 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     win.set_mode("batch")
     assert win.mode_stack.currentIndex() == 2
     assert win.left_table_stack.currentIndex() == 1
-    assert "批次" in win.export_btn.text()
+    assert "批量" in win.export_btn.text()
 
     win.set_mode("local")
     assert win.mode_stack.currentIndex() == 1

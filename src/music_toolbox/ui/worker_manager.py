@@ -17,6 +17,7 @@ class WorkerManager:
         self.active_worker: Any = None
         self.queue_worker: TaskWorker | None = None
         self.probe_worker: TaskWorker | None = None
+        self.preview_refresh_worker: TaskWorker | None = None
         self.update_worker: TaskWorker | None = None
         self.health_worker: TaskWorker | None = None
         self.retired_workers: list[TaskWorker] = []
@@ -24,6 +25,7 @@ class WorkerManager:
         self.job_seq: int = 0
         self._queue_seq: int = 0
         self._probe_seq: int = 0
+        self._preview_refresh_seq: int = 0
         self._update_seq: int = 0
         self._health_seq: int = 0
         self._queue_job_seq: int | None = None
@@ -343,11 +345,52 @@ class WorkerManager:
         worker.start()
         return seq, worker
 
+    def cancel_preview_refresh(self) -> bool:
+        """Cancel any in-flight preview URL/track refresh worker."""
+        self._preview_refresh_seq += 1
+        prev = self.preview_refresh_worker
+        self.preview_refresh_worker = None
+        if prev is None:
+            return False
+        was_running = bool(prev.isRunning())
+        self._retire_worker(prev)
+        return was_running
+
+    def launch_preview_refresh(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        on_success: Callable[[Any], None],
+        on_error: Callable[[str], None],
+        **extra_kwargs: Any,
+    ) -> tuple[int, TaskWorker]:
+        """Start an isolated cancellable preview stream refresh without colliding with queue or foreground jobs."""
+        self.cancel_preview_refresh()
+        seq = self._preview_refresh_seq + 1
+        self._preview_refresh_seq = seq
+        worker = TaskWorker(fn, *args, parent=self._parent, **extra_kwargs)
+        worker.set_kwarg("cancel_event", worker.cancel_event)
+
+        def _release(w: TaskWorker = worker) -> None:
+            if self.preview_refresh_worker is w:
+                self.preview_refresh_worker = None
+            if w in self.retired_workers:
+                self.retired_workers.remove(w)
+            w.deleteLater()
+
+        worker.result_ready.connect(lambda res, s=seq: s == self._preview_refresh_seq and on_success(res))
+        worker.error_occurred.connect(lambda msg, s=seq: s == self._preview_refresh_seq and on_error(msg))
+        worker.finished.connect(_release)
+        self.preview_refresh_worker = worker
+        worker.start()
+        return seq, worker
+
     def shutdown(self, *, active_timeout_ms: int = 1500, retired_timeout_ms: int = 1000) -> bool:
-        """Cancel and join all active, probe, update, health, queue, and retired workers cleanly before window teardown."""
+        """Cancel and join all active, probe, preview-refresh, update, health, queue, and retired workers cleanly."""
         self.job_seq += 1
         self._queue_seq += 1
         self._probe_seq += 1
+        self._preview_refresh_seq += 1
         self._update_seq += 1
         self._health_seq += 1
         self._queue_job_seq = None
@@ -359,6 +402,7 @@ class WorkerManager:
                 (self.active_worker, active_timeout_ms),
                 (self.queue_worker, active_timeout_ms),
                 (self.probe_worker, retired_timeout_ms),
+                (self.preview_refresh_worker, retired_timeout_ms),
                 (self.update_worker, retired_timeout_ms),
                 (self.health_worker, retired_timeout_ms),
             ]
@@ -392,6 +436,7 @@ class WorkerManager:
         self.active_worker = None
         self.queue_worker = None
         self.probe_worker = None
+        self.preview_refresh_worker = None
         self.update_worker = None
         self.health_worker = None
         self.retired_workers.clear()

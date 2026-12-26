@@ -41,6 +41,7 @@ from .widgets import (
     RoundedSlider,
     SafeComboBox,
     SearchBox,
+    SidebarBrandButton,
     TableWithEmptyState,
     TaskProgressDelegate,
     TwoLineItemDelegate,
@@ -48,39 +49,12 @@ from .widgets import (
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 NAV_EXPANDED_WIDTH = 240
-NAV_COLLAPSED_WIDTH = 76
-BRAND_SLOT_WIDTH = NAV_EXPANDED_WIDTH - NAV_COLLAPSED_WIDTH
+NAV_COLLAPSED_WIDTH = 64
 TOOLBAR_SEARCH_WIDTH = 200
 
 
 class _WindowBuilderMixin:
     """Widget construction methods shared by MainWindow."""
-
-    def _make_brand_badge(self) -> tuple[QWidget, QLabel, QLabel]:
-        """Build single persistent [24x24 rounded App Icon] + 'Music Toolbox' overlay (zero flicker on sidebar slide)."""
-        wrap = QWidget()
-        wrap.setObjectName("BrandOverlay")
-        wrap.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        row = QHBoxLayout(wrap)
-        row.setContentsMargins(6, 0, 6, 0)
-        row.setSpacing(8)
-
-        logo_lbl = QLabel()
-        logo_lbl.setFixedSize(24, 24)
-        logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo_path = resolve_app_icon_path()
-        if logo_path is not None:
-            pm = load_rounded_icon_pixmap(logo_path, size=24, radius=6)
-            if not pm.isNull():
-                logo_lbl.setPixmap(pm)
-
-        title_lbl = QLabel("Music Toolbox")
-        title_lbl.setObjectName("AppBrandTitle")
-        title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-
-        row.addWidget(logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(title_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
-        return wrap, logo_lbl, title_lbl
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -116,13 +90,6 @@ class _WindowBuilderMixin:
         shell_vbox.addLayout(body_hbox, 1)
         shell_vbox.addWidget(self._build_status_bar())
 
-        # Single persistent brand overlay pinned at x=NAV_COLLAPSED_WIDTH so it never hides or flickers during sidebar slide
-        self.brand_header_wrap, self.nav_logo_label, self.brand_title_label = self._make_brand_badge()
-        self.brand_header_wrap.setParent(central)
-        self.brand_header_wrap.setGeometry(NAV_COLLAPSED_WIDTH, 0, BRAND_SLOT_WIDTH, 48)
-        self.brand_header_wrap.raise_()
-        self.brand_header_wrap.show()
-
         self._apply_sidebar_state()
         self._sync_gd_source_and_quality_controls()
         self._sync_style_combo_to_settings()
@@ -135,49 +102,54 @@ class _WindowBuilderMixin:
         outer_vbox.setContentsMargins(0, 0, 0, 0)
         outer_vbox.setSpacing(0)
 
-        # Full-height sidebar top header (48px, no bottom divider inside sidebar)
+        # Full-height sidebar top header (48px) with top-left app logo + title + right collapse toggle
         side_header = QWidget()
         side_header.setObjectName("ToolbarPage")
         side_header.setFixedHeight(48)
         sh_row = QHBoxLayout(side_header)
-        sh_row.setContentsMargins(0, 0, 0, 0)
-        sh_row.setSpacing(0)
+        sh_row.setContentsMargins(13, 6, 10, 6)
+        sh_row.setSpacing(6)
+        sh_row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
-        toggle_slot = QWidget()
-        toggle_slot.setObjectName("ToolbarPage")
-        toggle_slot.setFixedWidth(NAV_COLLAPSED_WIDTH - 1)
-        ts_row = QHBoxLayout(toggle_slot)
-        ts_row.setContentsMargins(0, 0, 0, 0)
-        ts_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.brand_logo_btn = SidebarBrandButton()
+        logo_path = resolve_app_icon_path()
+        if logo_path is not None:
+            pm = load_rounded_icon_pixmap(logo_path, size=24, radius=6)
+            if not pm.isNull():
+                self.brand_logo_btn.set_logo_pixmap(pm)
+        self.brand_logo_btn.clicked.connect(self._on_brand_logo_clicked)
+
+        self.brand_title_label = QLabel("Music Toolbox")
+        self.brand_title_label.setObjectName("AppBrandTitle")
+        self.brand_title_label.setMinimumWidth(0)
+        self.brand_title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.brand_title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self.sidebar_toggle_btn = QPushButton()
-        self.sidebar_toggle_btn.setObjectName("IconToolBtn")
-        self.sidebar_toggle_btn.setProperty("iconOnly", "true")
-        self.sidebar_toggle_btn.setProperty("large", "true")
+        self.sidebar_toggle_btn.setObjectName("SidebarToggleBtn")
         self.sidebar_toggle_btn.setFixedSize(36, 36)
         self.sidebar_toggle_btn.setIconSize(QSize(20, 20))
-        self.sidebar_toggle_btn.setCheckable(True)
-        self.sidebar_toggle_btn.setChecked(self._sidebar_expanded)
-        self.sidebar_toggle_btn.setToolTip("切換側欄 · Ctrl+B")
+        self.sidebar_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_toggle_btn.setToolTip("收合側欄 · Ctrl+B")
         self.sidebar_toggle_btn.setAccessibleName("收合或展開導覽側欄")
         self.sidebar_toggle_btn.clicked.connect(self.toggle_sidebar)
-        ts_row.addWidget(self.sidebar_toggle_btn)
 
-        sh_row.addWidget(toggle_slot)
-        sh_row.addStretch(1)
+        sh_row.addWidget(self.brand_logo_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        sh_row.addWidget(self.brand_title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        sh_row.addWidget(self.sidebar_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         outer_vbox.addWidget(side_header)
 
         side_nav_wrap = QWidget()
         side_nav_wrap.setObjectName("ToolbarPage")
         self._side_vbox = QVBoxLayout(side_nav_wrap)
-        self._side_vbox.setContentsMargins(8, 4, 8, 12)
+        self._side_vbox.setContentsMargins(8, 8, 9, 12)
         self._side_vbox.setSpacing(4)
         side_vbox = self._side_vbox
 
         self.gd_mode_btn = NavSidebarButton("線上搜尋", "search", tooltip="線上搜尋 · Ctrl+1")
         self.gd_mode_btn.setChecked(True)
-        self.local_mode_btn = NavSidebarButton("本地補全", "music", tooltip="本地補全 · Ctrl+2")
-        self.batch_mode_btn = NavSidebarButton("批次補全", "folder", tooltip="批次補全 · Ctrl+3")
+        self.local_mode_btn = NavSidebarButton("本地補全", "local_repair", tooltip="本地補全 · Ctrl+2")
+        self.batch_mode_btn = NavSidebarButton("批量補全", "batch_repair", tooltip="批量補全 · Ctrl+3")
         self.queue_mode_btn = NavSidebarButton("下載佇列", "queue", tooltip="下載佇列 · Ctrl+4")
 
         self.mode_group = QButtonGroup(self)
@@ -216,13 +188,6 @@ class _WindowBuilderMixin:
         tb_row = QHBoxLayout(self.top_toolbar)
         tb_row.setContentsMargins(0, 0, 12, 0)
         tb_row.setSpacing(0)
-
-        # Reserves exact space behind the persistent brand_header_wrap when sidebar is collapsed
-        # so the fixed search box never shifts horizontally during expand/collapse.
-        self.toolbar_brand_slot = QWidget()
-        self.toolbar_brand_slot.setObjectName("ToolbarPage")
-        self.toolbar_brand_slot.setFixedWidth(0)
-        tb_row.addWidget(self.toolbar_brand_slot)
 
         tb_content = QWidget()
         tb_content.setObjectName("ToolbarPage")
@@ -336,7 +301,7 @@ class _WindowBuilderMixin:
         batch_row.setSpacing(6)
         self.batch_search_box = SearchBox(
             "篩選音檔",
-            accessible_name="篩選批次清單",
+            accessible_name="篩選批量清單",
             filter_mode=True,
             min_width=TOOLBAR_SEARCH_WIDTH,
             max_width=TOOLBAR_SEARCH_WIDTH,
@@ -460,8 +425,6 @@ class _WindowBuilderMixin:
 
         self.search_mode_bar = SearchModeCapsuleBar()
         self.search_mode_bar.mode_changed.connect(self._on_gd_search_mode_changed)
-        self.search_mode_bar.import_json_requested.connect(self._prompt_import_gd_json)
-        self.search_mode_bar.json_file_dropped.connect(self._import_gd_json_file)
 
         self.cand_filter_bar = FilterPillBar()
         self.cand_filter_bar.setVisible(False)
@@ -479,7 +442,7 @@ class _WindowBuilderMixin:
         # Index 1: Batch folder completion
         self.batch_table = self._configure_table(
             ["選取", "音檔 / 匹配結果", "歌詞", "狀態"],
-            accessible_name="資料夾批次處理列表",
+            accessible_name="資料夾批量處理列表",
         )
         self.batch_table.setItemDelegateForColumn(1, self._two_line_delegate)
         self._batch_col_layout = AutoFitTableColumns(
@@ -518,7 +481,7 @@ class _WindowBuilderMixin:
         self.batch_table_wrap.set_content(
             "選擇或拖放資料夾",
             "支援 FLAC · MP3 · M4A · WAV · OGG · OPUS",
-            "folder",
+            "batch_repair",
             cta_text="選擇資料夾",
             on_cta=self._pick_batch_folder,
         )

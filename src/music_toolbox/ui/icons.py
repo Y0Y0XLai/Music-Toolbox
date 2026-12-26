@@ -273,6 +273,75 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         p.drawLine(QPointF(12.0, 7.5), QPointF(12.0, 12.0))
         p.drawLine(QPointF(12.0, 12.0), QPointF(15.2, 14.0))
 
+    elif name == "local_repair":
+        # Single local audio file with folded corner, musical note, and a 4-point completion sparkle
+        file_path = QPainterPath()
+        file_path.moveTo(4.0, 3.5)
+        file_path.lineTo(12.2, 3.5)
+        file_path.lineTo(16.2, 7.5)
+        file_path.lineTo(16.2, 12.2)
+        p.drawPath(file_path)
+        file_bot = QPainterPath()
+        file_bot.moveTo(4.0, 3.5)
+        file_bot.lineTo(4.0, 20.5)
+        file_bot.lineTo(13.0, 20.5)
+        p.drawPath(file_bot)
+        fold = QPainterPath()
+        fold.moveTo(12.2, 3.5)
+        fold.lineTo(12.2, 7.5)
+        fold.lineTo(16.2, 7.5)
+        p.drawPath(fold)
+        # Music note inside file
+        p.drawEllipse(QRectF(6.8, 14.4, 3.1, 2.4))
+        p.drawLine(QPointF(9.9, 15.5), QPointF(9.9, 10.2))
+        p.drawLine(QPointF(9.9, 10.2), QPointF(12.9, 11.2))
+        # Crisp 4-point completion sparkle at bottom-right
+        sp = QPainterPath()
+        sx, sy, ro, rm = 18.0, 17.5, 3.4, 0.95
+        sp.moveTo(sx, sy - ro)
+        sp.quadTo(sx + rm, sy - rm, sx + ro, sy)
+        sp.quadTo(sx + rm, sy + rm, sx, sy + ro)
+        sp.quadTo(sx - rm, sy + rm, sx - ro, sy)
+        sp.quadTo(sx - rm, sy - rm, sx, sy - ro)
+        sp.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color_hex))
+        p.drawPath(sp)
+
+    elif name == "batch_repair":
+        # Stacked multi-file folder with music note inside + top-right completion sparkle
+        # Subtle back-layer tab indicating multiple/batch items
+        back_layer = QPainterPath()
+        back_layer.moveTo(5.8, 4.2)
+        back_layer.lineTo(14.0, 4.2)
+        p.drawPath(back_layer)
+        # Main folder outline
+        folder_path = QPainterPath()
+        folder_path.moveTo(2.8, 7.0)
+        folder_path.lineTo(8.8, 7.0)
+        folder_path.lineTo(10.8, 9.0)
+        folder_path.lineTo(20.6, 9.0)
+        folder_path.lineTo(20.6, 19.6)
+        folder_path.lineTo(2.8, 19.6)
+        folder_path.closeSubpath()
+        p.drawPath(folder_path)
+        # Music note centered inside folder
+        p.drawEllipse(QRectF(8.4, 14.8, 3.2, 2.4))
+        p.drawLine(QPointF(11.6, 15.9), QPointF(11.6, 11.0))
+        p.drawLine(QPointF(11.6, 11.0), QPointF(14.8, 12.1))
+        # Crisp 4-point completion sparkle at top-right
+        sp = QPainterPath()
+        sx, sy, ro, rm = 18.8, 4.8, 3.0, 0.85
+        sp.moveTo(sx, sy - ro)
+        sp.quadTo(sx + rm, sy - rm, sx + ro, sy)
+        sp.quadTo(sx + rm, sy + rm, sx, sy + ro)
+        sp.quadTo(sx - rm, sy + rm, sx - ro, sy)
+        sp.quadTo(sx - rm, sy - rm, sx, sy - ro)
+        sp.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color_hex))
+        p.drawPath(sp)
+
     elif name == "file_audio":
         path = QPainterPath()
         path.moveTo(5.5, 3.5)

@@ -468,6 +468,16 @@ class AudioPreviewPlayer(QObject):
                                 if last_emitted_state != "playing":
                                     last_emitted_state = "playing"
                                     self.state_changed.emit("playing")
+                            elif active_is_remote:
+                                stall_pos = last_known_pos
+                                self._release_player(player)
+                                active_is_remote = False
+                                has_started_playing = False
+                                with self._lock:
+                                    self._state = "stopped"
+                                last_emitted_state = "stopped"
+                                self.state_changed.emit("stopped")
+                                self.stream_stalled.emit(stall_pos)
 
                     elif op == "seek":
                         if player.value and cmd[1] == active_seq:

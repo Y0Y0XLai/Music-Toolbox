@@ -1,4 +1,4 @@
-"""Tests for progressive quality probing, playlist cross-source rescue, quota reserve, download pause/resume, and rounded tooltips."""
+"""Tests for progressive quality probing, album cross-source rescue, quota reserve, download pause/resume, and rounded tooltips."""
 
 from __future__ import annotations
 
@@ -159,7 +159,7 @@ def test_no_downgrade_same_source_editions_and_cache_protection(tmp_path: Path, 
         client.close()
 
 
-def test_cross_source_rescue_for_playlist_tracks_across_auto_netease_and_joox_modes(
+def test_cross_source_rescue_for_album_tracks_across_auto_netease_and_joox_modes(
     tmp_path: Path,
 ) -> None:
     hdr16 = _fake_flac_header(bits=16, sr=44100)
@@ -214,7 +214,7 @@ def test_cross_source_rescue_for_playlist_tracks_across_auto_netease_and_joox_mo
     client = GDClient(min_interval_sec=0.0, api_client=api, cdn_client=api, rate_limit_state_path=tmp_path / "rl.json")
     t_pl = GDTrack(id="ne1", name="群青", artists=["YOASOBI"], album="THE BOOK", pic_id="", lyric_id="ne1", source="netease")
     try:
-        # 1. Default dual-source mode + single-source NetEase playlist candidate -> rescues JOOX 24-bit automatically
+        # 1. Default dual-source mode + single-source NetEase album candidate -> rescues JOOX 24-bit automatically
         pipe = MusicPipeline(
             settings=AppSettings(output_dir=str(tmp_path / "out"), gd_source_mode="auto", strict_24bit_only=True),
             gd_client=client,
@@ -225,7 +225,7 @@ def test_cross_source_rescue_for_playlist_tracks_across_auto_netease_and_joox_mo
         assert best.quality is not None and best.quality.is_24bit_lossless
         assert len(probed) == 2
 
-        # 2. Explicit 'netease' mode matches playlist track's native source -> skips cross-source rescue
+        # 2. Explicit 'netease' mode matches album track's native source -> skips cross-source rescue
         search_sources_hit.clear()
         client._cache.clear()
         pipe_ne = MusicPipeline(
@@ -236,7 +236,7 @@ def test_cross_source_rescue_for_playlist_tracks_across_auto_netease_and_joox_mo
         assert search_sources_hit == []
         assert best2.source == "netease"
 
-        # 3. Explicit 'joox' mode on a NetEase playlist track rescues onto JOOX (Option 2 playlist cross-source parity!)
+        # 3. Explicit 'joox' mode on a NetEase album track rescues onto JOOX
         search_sources_hit.clear()
         client._cache.clear()
         pipe_jx = MusicPipeline(
@@ -464,9 +464,9 @@ def test_ui_progressive_probe_option_a_upgrade_direct_export_queue_pause_and_rou
         win.show()
         app.processEvents()
 
-        # Verify source_combo stays enabled across track / album / playlist modes in Online Search!
+        # Verify source_combo stays enabled across track / album modes in Online Search
         win.set_mode("gd")
-        for sub_mode in ("track", "album", "playlist"):
+        for sub_mode in ("track", "album"):
             win.search_mode_bar.set_mode(sub_mode)
             app.processEvents()
             assert win.source_combo.isEnabled() is True

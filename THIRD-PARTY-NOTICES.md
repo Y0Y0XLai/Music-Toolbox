@@ -11,7 +11,7 @@
 ## 2. GD 音樂台公開 API (`music.gdstudio.xyz`)
 - **來源**：<https://music.gdstudio.xyz/> / <https://music-api.gdstudio.xyz/api.php>
 - **授權與聲明**：CC BY-NC 4.0（僅限個人學習研究用途，嚴禁商業使用或大量爬站）
-- **用途**：提供歌曲搜尋、高音質音訊串流（`joox` / `netease` 及自訂來源）、備援專輯封面圖，以及當 LDDC 全數查無歌詞時的原文歌詞備援。
+- **用途**：提供歌曲搜尋、高音質音訊串流（`joox` / `netease`）、備援專輯封面圖，以及當 LDDC 全數查無歌詞時的原文歌詞備援。
 - **出處標註**：使用本站 API 依作者要求註明出處「GD音樂台 (music.gdstudio.xyz)」。
 
 ## 3. 公開封面查詢（網易雲音樂／iTunes Search API）

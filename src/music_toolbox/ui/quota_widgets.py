@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -351,16 +349,13 @@ class MultiStageProgressBar(QFrame):
 
 
 class SearchModeCapsuleBar(QFrame):
-    """Segmented mode pills (`單曲` / `專輯` / `歌單`) plus GD JSON import button & drag-drop target."""
+    """Segmented mode pills (`單曲` / `專輯`) for Online Search."""
 
     mode_changed = Signal(str)
-    import_json_requested = Signal()
-    json_file_dropped = Signal(Path)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("SearchModeCapsuleBar")
-        self.setAcceptDrops(True)
         self._mode = "track"
 
         row = QHBoxLayout(self)
@@ -371,7 +366,7 @@ class SearchModeCapsuleBar(QFrame):
         self._group.setExclusive(True)
         self._buttons: dict[str, QPushButton] = {}
 
-        for key, label in (("track", "單曲"), ("album", "專輯"), ("playlist", "歌單")):
+        for key, label in (("track", "單曲"), ("album", "專輯")):
             btn = QPushButton(label)
             btn.setCheckable(True)
             btn.setFixedHeight(24)
@@ -383,13 +378,6 @@ class SearchModeCapsuleBar(QFrame):
 
         self._buttons["track"].setChecked(True)
         row.addStretch(1)
-
-        self.import_json_btn = QPushButton("匯入 JSON")
-        self.import_json_btn.setObjectName("ModeImportBtn")
-        self.import_json_btn.setFixedHeight(24)
-        self.import_json_btn.setToolTip("匯入歌單 JSON · 支援拖放")
-        self.import_json_btn.clicked.connect(self.import_json_requested.emit)
-        row.addWidget(self.import_json_btn)
 
     @property
     def current_mode(self) -> str:
@@ -403,21 +391,3 @@ class SearchModeCapsuleBar(QFrame):
         self._buttons[mode].setChecked(True)
         if changed:
             self.mode_changed.emit(mode)
-
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        md = event.mimeData()
-        if md is not None and md.hasUrls():
-            if any(u.isLocalFile() and u.toLocalFile().lower().endswith(".json") for u in md.urls()):
-                event.acceptProposedAction()
-                return
-        event.ignore()
-
-    def dropEvent(self, event: QDropEvent) -> None:
-        md = event.mimeData()
-        if md is None or not md.hasUrls():
-            return
-        for u in md.urls():
-            if u.isLocalFile() and u.toLocalFile().lower().endswith(".json"):
-                self.json_file_dropped.emit(Path(u.toLocalFile()))
-                event.acceptProposedAction()
-                return

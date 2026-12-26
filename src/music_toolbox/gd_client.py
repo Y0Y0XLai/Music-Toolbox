@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 
 from .audio_probe import probe_remote_audio
 from .formatting import format_bytes
-from .gd_import import extract_netease_playlist_id
 from .image_ops import validate_and_probe_image
 from .io_utils import atomic_write_json
 from .matcher import normalize_compact, score_gd_candidate
@@ -964,6 +963,7 @@ class GDClient:
         max_rate_limit_retries: int | None = None,
         reserve_slots: int = 0,
         bypass_health_guard: bool = False,
+        bypass_cache: bool = False,
     ) -> list[GDTrack]:
         """Search songs on a single GD source (e.g. `joox`, `netease`, `bilibili`, `qobuz`)."""
         clean_kw = unicodedata.normalize("NFC", keyword).strip()
@@ -987,6 +987,7 @@ class GDClient:
             max_rate_limit_retries=max_rate_limit_retries,
             reserve_slots=reserve_slots,
             bypass_health_guard=bypass_health_guard,
+            bypass_cache=bypass_cache,
         )
         if not isinstance(data, list):
             return []
@@ -1010,8 +1011,6 @@ class GDClient:
             fallback_source = clean_source
             if fallback_source.endswith("_album"):
                 fallback_source = fallback_source[:-6]
-            elif fallback_source.endswith("_playlist"):
-                fallback_source = fallback_source[:-9]
 
             tracks.append(
                 GDTrack(
@@ -1049,89 +1048,6 @@ class GDClient:
             wait_cb=wait_cb,
         )
 
-    def fetch_playlist(
-        self,
-        playlist_id_or_url: str,
-        *,
-        source: str = "netease",
-        count: int = 100,
-        page: int = 1,
-        cancel_event: threading.Event | None = None,
-        wait_cb: Callable[[float], None] | None = None,
-    ) -> list[GDTrack]:
-        """Fetch playlist tracks via GD API ``types=playlist`` (accepting URL or numeric ID)."""
-        clean_source = normalize_gd_source_id(source) or "netease"
-        playlist_id = extract_netease_playlist_id(playlist_id_or_url) or str(playlist_id_or_url or "").strip()
-        if not playlist_id:
-            return []
-        data = self._request_json(
-            {
-                "types": "playlist",
-                "source": clean_source,
-                "id": playlist_id,
-            },
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
-        raw_items: list[Any] = []
-        if isinstance(data, list):
-            raw_items = data
-        elif isinstance(data, dict):
-            pl = data.get("playlist")
-            if isinstance(pl, dict) and isinstance(pl.get("tracks"), list):
-                raw_items = pl["tracks"]
-            elif isinstance(data.get("tracks"), list):
-                raw_items = data["tracks"]
-
-        tracks: list[GDTrack] = []
-        limit = max(0, int(count))
-        for item in raw_items:
-            if not isinstance(item, dict):
-                continue
-            tid = str(item.get("id") or "").strip()
-            name = unicodedata.normalize("NFC", str(item.get("name") or "")).strip()
-            if not tid or not name:
-                continue
-
-            artists_raw = item.get("artist") if "artist" in item else (item.get("ar") or item.get("artists") or [])
-            artists: list[str] = []
-            if isinstance(artists_raw, str):
-                if artists_raw.strip():
-                    artists = [unicodedata.normalize("NFC", artists_raw).strip()]
-            elif isinstance(artists_raw, list):
-                for a in artists_raw:
-                    if isinstance(a, dict):
-                        nm = str(a.get("name") or "").strip()
-                    else:
-                        nm = str(a or "").strip()
-                    if nm:
-                        artists.append(unicodedata.normalize("NFC", nm))
-
-            al_raw = item.get("album") if "album" in item else item.get("al")
-            album_name = ""
-            pic_id = str(item.get("pic_id") or "").strip()
-            if isinstance(al_raw, dict):
-                album_name = unicodedata.normalize("NFC", str(al_raw.get("name") or "")).strip()
-                if not pic_id:
-                    pic_id = str(al_raw.get("pic_str") or al_raw.get("pic") or "").strip()
-            elif al_raw is not None:
-                album_name = unicodedata.normalize("NFC", str(al_raw)).strip()
-
-            tracks.append(
-                GDTrack(
-                    id=tid,
-                    name=name,
-                    artists=artists,
-                    album=album_name,
-                    pic_id=pic_id,
-                    lyric_id=str(item.get("lyric_id") or tid),
-                    source=str(item.get("source") or clean_source),
-                )
-            )
-            if limit > 0 and len(tracks) >= limit:
-                break
-        return tracks
-
     def search_sources(
         self,
         keyword: str,
@@ -1141,6 +1057,8 @@ class GDClient:
         expected_title: str | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
+        *,
+        bypass_cache: bool = False,
     ) -> list[GDTrack]:
         """Search across an ordered list of GD sources, score candidates, and rank studio matches first."""
         ordered: list[str] = []
@@ -1176,6 +1094,7 @@ class GDClient:
                     wait_cb=wait_cb,
                     max_server_retries=0 if host_err_count > 0 else 1,
                     bypass_health_guard=(idx == 0 and host_err_count == 0 and self._host_cooldown_remaining() <= 0),
+                    bypass_cache=bypass_cache,
                 )
                 combined_ranked.extend((track, rank) for rank, track in enumerate(batch))
             except DownloadCancelledError:

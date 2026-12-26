@@ -523,19 +523,43 @@ QPushButton#NavBtn {{
     max-height: 38px;
     text-align: left;
 }}
-QPushButton#NavBtn[collapsed="true"] {{
-    min-height: 60px;
-    max-height: 60px;
-    text-align: center;
+QPushButton#SidebarBrandBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: 18px;
+    padding: 0px;
+    min-width: 36px;
+    max-width: 36px;
+    min-height: 36px;
+    max-height: 36px;
+}}
+QPushButton#SidebarBrandBtn[collapsed="true"] {{
+    background-color: {pal.nav_hover};
+}}
+QPushButton#SidebarBrandBtn[collapsed="true"]:hover {{
+    background-color: {pal.nav_selected};
+}}
+QPushButton#SidebarToggleBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: 18px;
+    padding: 0px;
+    min-width: 36px;
+    max-width: 36px;
+    min-height: 36px;
+    max-height: 36px;
+}}
+QPushButton#SidebarToggleBtn:hover {{
+    background-color: {pal.nav_hover};
+}}
+QPushButton#SidebarToggleBtn:pressed {{
+    background-color: {pal.nav_selected};
 }}
 QLabel#AppBrandTitle {{
     background-color: transparent;
     color: {pal.text};
     font-size: 16px;
     font-weight: 600;
-}}
-QWidget#BrandOverlay {{
-    background-color: transparent;
 }}
 QPushButton#NavBtn:hover {{
     background-color: {pal.nav_hover};
@@ -546,10 +570,6 @@ QPushButton#NavBtn:checked {{
 QLabel#NavTitle {{
     background-color: transparent;
     color: {pal.text};
-    font-weight: 500;
-}}
-QLabel#NavTitle[collapsed="true"] {{
-    font-size: 12px;
     font-weight: 500;
 }}
 QPushButton#NavBtn QLabel#NavBadge, QPushButton#NavBtn:checked QLabel#NavBadge {{
@@ -584,21 +604,6 @@ QPushButton#FilterPill {{
 }}
 QPushButton#FilterPill:hover, QPushButton#ModePillBtn:hover {{
     background-color: {pal.nav_hover};
-    color: {pal.text};
-}}
-QPushButton#ModeImportBtn {{
-    background-color: {pal.card};
-    color: {pal.muted};
-    border: 1px solid {pal.border};
-    border-radius: {r_md}px;
-    padding: 0px 8px;
-    min-height: 24px;
-    max-height: 24px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#ModeImportBtn:hover {{
-    background-color: {pal.hover};
     color: {pal.text};
 }}
 QFrame#EmptyStatePane {{

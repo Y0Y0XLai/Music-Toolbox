@@ -13,7 +13,6 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTableWidg
 from ..audio_probe import parse_filename_query, read_local_audio_info
 from ..config import save_settings
 from ..duplicate_guard import build_local_search_query
-from ..gd_import import load_gd_export_file
 from ..lyrics_service import reset_lyric_source_health
 from ..matcher import audio_quality_rank
 from ..models import (
@@ -310,7 +309,6 @@ class _WorkspaceMixin:
                 empty_copy = {
                     "track": ("搜尋歌曲", "於上方輸入歌名或歌手"),
                     "album": ("搜尋專輯", "於上方輸入專輯名稱展開完整曲目"),
-                    "playlist": ("解析歌單", "於上方貼上網易雲歌單連結或 ID，或拖放 JSON"),
                 }
                 etitle, esub = empty_copy.get(sub_mode, ("搜尋歌曲", "於上方輸入歌名或歌手"))
                 self.cand_table_wrap.set_content(etitle, esub, "search")
@@ -342,17 +340,17 @@ class _WorkspaceMixin:
                     self.cand_table_wrap.set_content(
                         "查無相符歌曲",
                         "調整上方關鍵字重新搜尋，或直接編輯右側標籤與歌詞",
-                        "music",
+                        "local_repair",
                         cta_text="重試匹配",
                         on_cta=self._retry_local_match,
                     )
                 else:
-                    self.cand_table_wrap.set_content("已載入本地音檔", "於上方輸入關鍵字搜尋匹配封面與歌詞", "music")
+                    self.cand_table_wrap.set_content("已載入本地音檔", "於上方輸入關鍵字搜尋匹配封面與歌詞", "local_repair")
             else:
                 self.cand_table_wrap.set_content(
                     "選擇或拖放音檔",
                     "支援 FLAC · MP3 · M4A · WAV · OGG · OPUS",
-                    "music",
+                    "local_repair",
                     cta_text="選擇音檔",
                     on_cta=self._pick_local_file,
                 )
@@ -364,7 +362,7 @@ class _WorkspaceMixin:
                 self.batch_table_wrap.set_content(
                     "資料夾內無支援音檔",
                     "重新選擇資料夾或勾選「含子資料夾」",
-                    "folder",
+                    "batch_repair",
                     cta_text="選擇資料夾",
                     on_cta=self._pick_batch_folder,
                 )
@@ -372,7 +370,7 @@ class _WorkspaceMixin:
                 self.batch_table_wrap.set_content(
                     "選擇或拖放資料夾",
                     "支援 FLAC · MP3 · M4A · WAV · OGG · OPUS",
-                    "folder",
+                    "batch_repair",
                     cta_text="選擇資料夾",
                     on_cta=self._pick_batch_folder,
                 )
@@ -385,7 +383,7 @@ class _WorkspaceMixin:
                 self.export_btn.setText("覆寫原檔" if self.settings.local_overwrite_in_place else "輸出檔案")
             elif eff_insp == "batch":
                 checked = sum(1 for it in self._batch_items if it.checked)
-                prefix = "批次覆寫" if self.settings.local_overwrite_in_place else "批次輸出"
+                prefix = "批量覆寫" if self.settings.local_overwrite_in_place else "批量輸出"
                 self.export_btn.setText(f"{prefix} ({checked})")
 
         self.view_toggle_btn.setVisible(True)
@@ -616,15 +614,7 @@ class _WorkspaceMixin:
             self.source_combo.blockSignals(True)
             idx = self.source_combo.findData(target_mode)
             self.source_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            sub_mode = (
-                self.search_mode_bar.current_mode
-                if hasattr(self, "search_mode_bar") and self._mode == "gd"
-                else "track"
-            )
-            if sub_mode == "playlist":
-                self.source_combo.setToolTip("佇列音源 · 歌單解析自網易雲")
-            else:
-                self.source_combo.setToolTip("選擇音源")
+            self.source_combo.setToolTip("選擇音源")
             self.source_combo.blockSignals(False)
 
         if hasattr(self, "gd_quality_combo"):
@@ -711,7 +701,7 @@ class _WorkspaceMixin:
                         self.drop_overlay.show_hint(
                             "放開以載入資料夾",
                             p.name,
-                            icon_name="folder",
+                            icon_name="batch_repair",
                             icon_color=self._palette.accent,
                         )
                         return
@@ -733,16 +723,7 @@ class _WorkspaceMixin:
                         self.drop_overlay.show_hint(
                             "放開以載入音檔",
                             p.name,
-                            icon_name="music",
-                            icon_color=self._palette.accent,
-                        )
-                        return
-                    if ext == ".json":
-                        event.acceptProposedAction()
-                        self.drop_overlay.show_hint(
-                            "放開以匯入歌單 JSON",
-                            p.name,
-                            icon_name="queue",
+                            icon_name="local_repair",
                             icon_color=self._palette.accent,
                         )
                         return
@@ -768,10 +749,6 @@ class _WorkspaceMixin:
                     return
                 if ext in SUPPORTED_AUDIO_EXTS and p.is_file():
                     self.load_local_file(p)
-                    event.acceptProposedAction()
-                    return
-                if ext == ".json" and p.is_file():
-                    self._import_gd_json_file(p)
                     event.acceptProposedAction()
                     return
 
@@ -886,8 +863,6 @@ class _WorkspaceMixin:
             src_mode = str(self.source_combo.currentData() or "auto")
             if sub_mode == "album":
                 self._start_album_search(kw, src_mode)
-            elif sub_mode == "playlist":
-                self._start_playlist_fetch(kw)
             else:
                 self._start_search(kw, src_mode)
 
@@ -895,7 +870,6 @@ class _WorkspaceMixin:
         placeholders = {
             "track": "搜尋歌曲",
             "album": "搜尋專輯",
-            "playlist": "貼上網易雲歌單連結或 ID",
         }
         self.search_input.setPlaceholderText(placeholders.get(mode, "搜尋歌曲"))
         self._sync_gd_source_and_quality_controls()
@@ -920,58 +894,6 @@ class _WorkspaceMixin:
             use_cancel_callback=True,
             suppress_error_dialog=True,
         )
-
-    def _start_playlist_fetch(self, playlist_input: str) -> None:
-        self._searching_mode = "gd"
-        self._gd_last_error = ""
-        self._last_gd_search = ("playlist", playlist_input, "netease")
-        self.cand_filter_bar.setVisible(False)
-        self.cand_table_wrap.set_loading(True)
-        self._launch_worker(
-            self.pipeline.gd_client.fetch_playlist,
-            playlist_input,
-            on_success=lambda tracks: self._on_search_finished(tracks, target_mode="gd"),
-            on_error=lambda msg: self._on_search_failed(msg, target_mode="gd"),
-            status_text=f"正在解析歌單「{playlist_input}」...",
-            use_cancel_callback=True,
-            suppress_error_dialog=True,
-        )
-
-    def _prompt_import_gd_json(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(
-            self,
-            "匯入 GD 網頁版／Solara JSON",
-            str(Path.home()),
-            "JSON 檔案 (*.json);;所有檔案 (*.*)",
-        )
-        if chosen:
-            self._import_gd_json_file(Path(chosen))
-
-    def _import_gd_json_file(self, path: Path) -> None:
-        try:
-            tracks = load_gd_export_file(path)
-        except Exception as exc:
-            self.toast.show_toast(f"匯入失敗：{exc}", level="error")
-            return
-        if not tracks:
-            self.toast.show_toast("JSON 中未找到可匯入的曲目", level="warning")
-            return
-        self.set_mode("gd")
-        out_dir = Path(self.settings.output_dir)
-        self._output_dir_index.refresh_sync(out_dir)
-        dups = self._output_dir_index.lookup(
-            tracks,
-            output_dir=out_dir,
-            queued_items=self._gd_queue,
-        )
-        disk_dups = sum(1 for reason in dups.values() if reason == "已擁有")
-        self.populate_candidates(tracks)
-        added = self._add_tracks_to_gd_queue(tracks, candidate_pool=tracks)
-        if added > 0 and disk_dups > 0:
-            self.toast.show_toast(
-                f"已匯入 {added} 首至佇列（{disk_dups} 首已存在輸出目錄）",
-                level="info",
-            )
 
     def _on_search_aborted(self, target_mode: str | None = None) -> None:
         if target_mode is None or self._searching_mode == target_mode:

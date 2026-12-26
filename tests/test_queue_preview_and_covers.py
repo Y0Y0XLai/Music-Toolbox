@@ -66,7 +66,7 @@ def _make_wav_bytes(frames: int = 1200) -> bytes:
     return buf.getvalue()
 
 
-def test_gd_dual_window_rate_limiter_15m_ttl_playlist_and_error_messages(tmp_path: Path) -> None:
+def test_gd_dual_window_rate_limiter_15m_ttl_and_error_messages(tmp_path: Path) -> None:
     rl = RateLimiter(min_interval_sec=0.0, max_per_window=9, window_sec=60.0, burst_max=4, burst_window_sec=10.0)
     for _ in range(4):
         rl.acquire(bucket="gd")
@@ -75,50 +75,10 @@ def test_gd_dual_window_rate_limiter_15m_ttl_playlist_and_error_messages(tmp_pat
     assert 0.0 < cd <= 10.1
     assert 0.0 < rl.next_release_sec(bucket="gd") <= 10.1
 
-    seen: list[dict[str, str]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(dict(request.url.params))
-        return httpx.Response(
-            200,
-            json={
-                "code": 200,
-                "playlist": {
-                    "id": 3778678,
-                    "name": "熱歌榜",
-                    "tracks": [
-                        {
-                            "id": 287398,
-                            "name": "我不難過",
-                            "ar": [{"id": 9272, "name": "孫燕姿"}],
-                            "al": {"id": 28539, "name": "未完成", "pic_str": "109951169724216323"},
-                        },
-                        {
-                            "id": 1472480890,
-                            "name": "群青",
-                            "ar": [{"id": 1, "name": "YOASOBI"}],
-                            "al": {"id": 2, "name": "THE BOOK", "pic": 109951165251958014},
-                        },
-                    ],
-                },
-            },
-            request=request,
-        )
-
-    api = httpx.Client(transport=httpx.MockTransport(handler))
+    api = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[], request=req)))
     client = GDClient(min_interval_sec=0.0, api_client=api, cdn_client=api, rate_limit_state_path=tmp_path / "rl.json")
     try:
         assert client.url_cache_ttl_sec == 900.0
-        tracks = client.fetch_playlist("https://music.163.com/#/playlist?id=3778678")
-        assert len(tracks) == 2
-        assert seen[0]["types"] == "playlist"
-        assert seen[0]["source"] == "netease"
-        assert seen[0]["id"] == "3778678"
-        assert tracks[0].id == "287398"
-        assert tracks[0].artists == ["孫燕姿"]
-        assert tracks[0].album == "未完成"
-        assert tracks[0].pic_id == "109951169724216323"
-        assert tracks[1].pic_id == "109951165251958014"
     finally:
         client.close()
 
@@ -958,5 +918,189 @@ def test_queue_context_menu_splits_download_and_retry_with_unified_labels(tmp_pa
         assert win._gd_queue[1].status == "待下載"
         assert win._gd_queue[1].error == ""
         assert started == [("正在重試：FailedTrack...", {1})]
+    finally:
+        win._quit_completely()
+
+
+def test_idle_preview_auto_refreshes_same_source_track_on_stale_error_and_stall(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """After long idle, stale/expired preview URLs proactively or reactively refresh same-source track data and play."""
+    from music_toolbox.ui.inspector_controller import PREVIEW_URL_STALE_SEC
+
+    app = _app()
+    settings = AppSettings(
+        output_dir=str(tmp_path / "out"),
+        close_behavior=CloseBehavior.EXIT,
+        check_update_on_startup=False,
+    )
+    win = MainWindow(settings=settings, settings_path=tmp_path / "s.json", tasks_path=tmp_path / "t.json")
+    try:
+        old_url = "https://cdn.example/expired_v1.flac"
+        fresh_url_1 = "https://cdn.example/fresh_v2.flac"
+        fresh_url_2 = "https://cdn.example/fresh_v3.flac"
+        fresh_url_3 = "https://cdn.example/fresh_v4.flac"
+        q_24 = AudioQualityInfo(
+            is_flac=True,
+            bits_per_sample=24,
+            sample_rate_hz=96000,
+            duration_sec=210.0,
+            extension=".flac",
+        )
+        orig_track = GDTrack(
+            id="t100",
+            name="群青",
+            artists=["YOASOBI"],
+            album="THE BOOK",
+            pic_id="p1",
+            lyric_id="t100",
+            source="joox",
+            audio_url=old_url,
+            quality=q_24,
+        )
+        win.populate_candidates([orig_track])
+        win.apply_bundle_to_ui(TrackBundle(selected_track=orig_track))
+        # Simulate user editing metadata before idle — auto-refresh must preserve user edits
+        win.title_edit.setText("群青 (自訂標題)")
+
+        played_calls: list[tuple[str, float]] = []
+
+        def _fake_play(src: str, **kw) -> None:
+            played_calls.append((src, float(kw.get("start_pos_sec", 0.0) or 0.0)))
+            win.audio_player._state = "playing"
+            win.audio_player._current_source = src
+            win._on_preview_state_changed("playing")
+
+        monkeypatch.setattr(win.audio_player, "play", _fake_play)
+        monkeypatch.setattr(win.preview_cache, "prefetch_async", lambda *a, **kw: None)
+
+        refreshed_queue = [
+            GDTrack(
+                id="t100",
+                name="群青",
+                artists=["YOASOBI"],
+                album="THE BOOK",
+                pic_id="p1",
+                lyric_id="t100",
+                source="joox",
+                audio_url=fresh_url_1,
+                quality=q_24,
+            ),
+            GDTrack(
+                id="t100",
+                name="群青",
+                artists=["YOASOBI"],
+                album="THE BOOK",
+                pic_id="p1",
+                lyric_id="t100",
+                source="joox",
+                audio_url=fresh_url_2,
+                quality=q_24,
+            ),
+            GDTrack(
+                id="t100_new",
+                name="群青",
+                artists=["YOASOBI"],
+                album="THE BOOK",
+                pic_id="p2",
+                lyric_id="t100_new",
+                source="joox",
+                audio_url=fresh_url_3,
+                quality=q_24,
+            ),
+        ]
+        refresh_sources: list[str] = []
+
+        def _fake_refresh(track: GDTrack, *, br=None, cancel_event=None) -> GDTrack:
+            refresh_sources.append(track.source)
+            return refreshed_queue.pop(0)
+
+        monkeypatch.setattr(win.pipeline, "refresh_track_audio_for_preview", _fake_refresh)
+
+        def _wait_plays(expected: int) -> None:
+            deadline = time.monotonic() + 3.0
+            while len(played_calls) < expected and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+
+        # 1. Proactive refresh: URL aged beyond PREVIEW_URL_STALE_SEC refreshes before playing
+        win._preview_url_fetched_at[old_url] = time.monotonic() - (PREVIEW_URL_STALE_SEC + 60.0)
+        win._toggle_preview_play()
+        _wait_plays(1)
+        assert played_calls[-1] == (fresh_url_1, 0.0)
+        assert refresh_sources == ["joox"]
+        assert win._preview_source == fresh_url_1
+        assert win._current_bundle is not None and win._current_bundle.selected_track.audio_url == fresh_url_1
+        assert win.title_edit.text() == "群青 (自訂標題)"
+
+        # 2. Reactive refresh on mid-stream stall resumes from exact stalled position with fresh URL
+        win._preview_url_refresh_retries = 0
+        win._on_preview_stream_stalled(42.5)
+        _wait_plays(2)
+        assert played_calls[-1] == (fresh_url_2, 42.5)
+        assert refresh_sources == ["joox", "joox"]
+        assert win._playing_source == fresh_url_2
+
+        # 3. Reactive refresh on playback error (e.g. HTTP 403/410) updates even rotated same-source track ID
+        win._preview_url_refresh_retries = 0
+        win._preview_position = 18.25
+        win._on_preview_error("無法連線至音訊串流（連結可能已過期或網路中斷）")
+        _wait_plays(3)
+        assert played_calls[-1] == (fresh_url_3, 18.25)
+        assert win._current_bundle is not None and win._current_bundle.selected_track.id == "t100_new"
+        assert win._candidates[0].id == "t100_new"
+
+        # 4. Pipeline same-source re-search fallback when old ID returns empty URL
+        probed_ids: list[str] = []
+
+        def _fake_probe(tr: GDTrack, **kw) -> GDTrack:
+            probed_ids.append(tr.id)
+            if tr.id == "stale_id":
+                return GDTrack(
+                    id=tr.id, name=tr.name, artists=tr.artists, album=tr.album,
+                    pic_id=tr.pic_id, lyric_id=tr.lyric_id, source=tr.source,
+                    audio_url="", quality=None,
+                )
+            return GDTrack(
+                id=tr.id, name=tr.name, artists=tr.artists, album=tr.album,
+                pic_id=tr.pic_id, lyric_id=tr.lyric_id, source=tr.source,
+                audio_url="https://cdn.example/researched.flac", quality=q_24,
+            )
+
+        monkeypatch.setattr(win.pipeline.gd_client, "probe_track_audio", _fake_probe)
+        monkeypatch.setattr(
+            win.pipeline.gd_client,
+            "search_sources",
+            lambda kw, srcs, **kwargs: [
+                GDTrack(
+                    id="fresh_same_src_id",
+                    name="群青",
+                    artists=["YOASOBI"],
+                    album="THE BOOK",
+                    pic_id="p_new",
+                    lyric_id="fresh_same_src_id",
+                    source=srcs[0],
+                )
+            ],
+        )
+        # Call real pipeline method directly
+        from music_toolbox.pipeline import MusicPipeline
+
+        stale_tr = GDTrack(
+            id="stale_id",
+            name="群青",
+            artists=["YOASOBI"],
+            album="THE BOOK",
+            pic_id="p1",
+            lyric_id="stale_id",
+            source="joox",
+            audio_url=old_url,
+            quality=q_24,
+        )
+        recovered = MusicPipeline.refresh_track_audio_for_preview(win.pipeline, stale_tr)
+        assert probed_ids == ["stale_id", "fresh_same_src_id"]
+        assert recovered.source == "joox"
+        assert recovered.id == "fresh_same_src_id"
+        assert recovered.audio_url == "https://cdn.example/researched.flac"
     finally:
         win._quit_completely()

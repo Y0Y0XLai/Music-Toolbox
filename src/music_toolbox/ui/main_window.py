@@ -203,6 +203,10 @@ class MainWindow(
         self._playing_artist = ""
         self._playing_batch_idx: int | None = None
         self._preview_stall_retries = 0
+        self._preview_url_refresh_retries = 0
+        self._preview_refreshing_url = False
+        self._preview_last_start_pos = 0.0
+        self._preview_url_fetched_at: dict[str, float] = {}
         self._last_nonzero_volume = 80
         self._slider_dragging = False
         self._preview_shuffle = False
@@ -638,7 +642,7 @@ class MainWindow(
             if self.settings.local_overwrite_in_place:
                 ans = QMessageBox.question(
                     self,
-                    "確認批次覆寫原檔",
+                    "確認批量覆寫原檔",
                     f"即將直接覆寫 {checked_count} 個原始音檔的標籤、封面與歌詞。\n確定繼續？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 )
@@ -651,7 +655,7 @@ class MainWindow(
                 self._batch_items,
                 folder_name,
                 on_success=self._on_batch_export_finished,
-                status_text=f"正在批次處理 {checked_count} 首音檔...",
+                status_text=f"正在批量處理 {checked_count} 首音檔...",
                 use_worker_callbacks=True,
                 use_item_callback=True,
                 job_kind="batch_export",
@@ -846,10 +850,10 @@ class MainWindow(
         self._populate_batch_table()
         self._update_batch_counts()
         self._update_export_enabled()
-        msg = f"批次完成：成功 {ok} 首，失敗 {failed} 首"
+        msg = f"批量完成：成功 {ok} 首，失敗 {failed} 首"
         self.status_label.setText(msg)
         self.toast.show_toast(msg, level="success" if failed == 0 else "warning")
-        self._notify_tray("批次輸出完成", msg)
+        self._notify_tray("批量輸出完成", msg)
 
     # --- Software Updates & Window Lifecycle ---
 
@@ -1219,6 +1223,8 @@ class MainWindow(
 
         self._in_tray_sleep = True
         self._workers.cancel_background_probe()
+        self._workers.cancel_preview_refresh()
+        self._preview_refreshing_url = False
         self._clear_probing_track_keys()
         self._quota_decay_timer.stop()
         self._adaptive_theme_timer.stop()

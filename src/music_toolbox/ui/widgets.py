@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPaintEvent,
     QPen,
+    QPixmap,
     QResizeEvent,
     QValidator,
     QWheelEvent,
@@ -89,8 +90,65 @@ ROLE_PROGRESS = int(Qt.ItemDataRole.UserRole) + 20
 ROLE_TASK_STATE = int(Qt.ItemDataRole.UserRole) + 21
 
 
+class SidebarBrandButton(QPushButton):
+    """Top-left app logo button: static emblem when expanded, circular expand trigger with hover affordance when collapsed."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("SidebarBrandBtn")
+        self.setProperty("collapsed", "false")
+        self.setFixedSize(36, 36)
+        self.setIconSize(QSize(24, 24))
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._collapsed = False
+        self._hovered = False
+        self._logo_pixmap = QPixmap()
+        self._hover_color = "#FFFFFF"
+
+    def set_logo_pixmap(self, pm: QPixmap) -> None:
+        self._logo_pixmap = pm
+        self._sync_visual()
+
+    def pixmap(self) -> QPixmap:
+        return self._logo_pixmap
+
+    def set_hover_icon_color(self, color_hex: str) -> None:
+        self._hover_color = color_hex
+        self._sync_visual()
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = bool(collapsed)
+        if not self._collapsed:
+            self._hovered = False
+        set_widget_prop(self, "collapsed", "true" if self._collapsed else "false")
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self._collapsed else Qt.CursorShape.ArrowCursor)
+        self.setToolTip("展開側欄 · Ctrl+B" if self._collapsed else "")
+        self.setAccessibleName("展開導覽側欄" if self._collapsed else "Music Toolbox")
+        self._sync_visual()
+
+    def _sync_visual(self) -> None:
+        if self._collapsed and self._hovered:
+            self.setIconSize(QSize(20, 20))
+            self.setIcon(make_icon("sidebar", self._hover_color, size=20))
+        else:
+            self.setIconSize(QSize(24, 24))
+            self.setIcon(QIcon(self._logo_pixmap) if not self._logo_pixmap.isNull() else QIcon())
+
+    def enterEvent(self, event: Any) -> None:
+        super().enterEvent(event)
+        if self._collapsed:
+            self._hovered = True
+            self._sync_visual()
+
+    def leaveEvent(self, event: Any) -> None:
+        super().leaveEvent(event)
+        if self._hovered:
+            self._hovered = False
+            self._sync_visual()
+
+
 class NavSidebarButton(QPushButton):
-    """YouTube-style collapsible left-rail navigation button (horizontal when expanded, icon-over-label when collapsed)."""
+    """Collapsible left-rail navigation button keeping icons fixed at identical (x, y) across expanded and icon-only states."""
 
     def __init__(
         self,
@@ -117,8 +175,9 @@ class NavSidebarButton(QPushButton):
         self._icon_name = icon_name
 
         self._row = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
-        self._row.setContentsMargins(17, 0, 12, 0)
-        self._row.setSpacing(14)
+        self._row.setContentsMargins(11, 0, 11, 0)
+        self._row.setSpacing(12)
+        self._row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self.icon_label = QLabel()
         self.icon_label.setFixedSize(24, 24)
@@ -127,7 +186,9 @@ class NavSidebarButton(QPushButton):
 
         self.title_label = QLabel(title)
         self.title_label.setObjectName("NavTitle")
-        self.title_label.setProperty("collapsed", "false")
+        self.title_label.setMinimumWidth(0)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self.badge_label = QLabel("")
@@ -158,29 +219,9 @@ class NavSidebarButton(QPushButton):
 
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = bool(collapsed)
-        prop_val = "true" if self._collapsed else "false"
-        set_widget_prop(self, "collapsed", prop_val)
-        set_widget_prop(self.title_label, "collapsed", prop_val)
-        self.title_label.setVisible(True)
+        set_widget_prop(self, "collapsed", "true" if self._collapsed else "false")
+        self.title_label.setVisible(not self._collapsed)
         self.badge_label.setVisible((not self._collapsed) and self._badge_count > 0)
-        if self._collapsed:
-            self.setFixedHeight(62)
-            self._row.setDirection(QBoxLayout.Direction.TopToBottom)
-            self._row.setContentsMargins(2, 8, 2, 8)
-            self._row.setSpacing(4)
-            self._row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._row.setAlignment(self.icon_label, Qt.AlignmentFlag.AlignHCenter)
-            self._row.setStretchFactor(self.title_label, 0)
-            self.title_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-        else:
-            self.setFixedHeight(40)
-            self._row.setDirection(QBoxLayout.Direction.LeftToRight)
-            self._row.setContentsMargins(17, 0, 12, 0)
-            self._row.setSpacing(14)
-            self._row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            self._row.setAlignment(self.icon_label, Qt.AlignmentFlag.AlignVCenter)
-            self._row.setStretchFactor(self.title_label, 1)
-            self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
 
 class FilterPillBar(QFrame):
